@@ -306,11 +306,11 @@ def run_phase3b(device, images_path, mo, phase3b_button, progress_view, root, st
 
     p3b_result = phase3b.train(
         root,
-        run="phase3b-s2",
+        run="phase3b-s3",
         phase3b_source="phase3b-s1",
         upload=store.remote,
         images_path=images_path,
-        progress=progress_view("phase3b-s2"),
+        progress=progress_view("phase3b-s3"),
         device=device,
     )
     p3b_result
