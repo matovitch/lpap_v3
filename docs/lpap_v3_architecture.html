@@ -809,7 +809,7 @@
     <div class="sec-head">
       <div>
         <h2><span class="sec-num">03</span> Inside One Lossy Pass: Forward vs. Backward Gradient Routing</h2>
-        <p class="sec-sub">Exact <code>FOUNDATION §3</code> contract preserved from <code>lpap_v2</code> (plus <code>a²</code>-weighted CEs and <code>resolver</code> with <code>rms_eps=None, pos=False</code>).</p>
+        <p class="sec-sub">Exact <code>FOUNDATION §3</code> contract preserved from <code>lpap_v2</code> (plus <code>a²</code>-weighted CEs and raw-amplitude, position-free <code>resolver</code>).</p>
       </div>
       <div class="btn-group" id="grad-toggle">
         <button class="btn active" data-mode="both">Both</button>
@@ -861,7 +861,7 @@
         <rect x="548" y="108" width="160" height="86" rx="8" fill="#1f2634" stroke="#58a6ff" stroke-width="1.5"/>
         <text x="628" y="129" text-anchor="middle" fill="#58a6ff" font-size="12" font-weight="700">resolver_through</text>
         <text x="628" y="145" text-anchor="middle" fill="#cbd5e1" font-size="10" font-family="var(--mono)">θ_res DETACHED</text>
-        <text x="628" y="162" text-anchor="middle" fill="#93a1b8" font-size="9.5">rms_eps=None, pos=False</text>
+        <text x="628" y="162" text-anchor="middle" fill="#93a1b8" font-size="9.5">raw a, no pos emb</text>
         <text x="628" y="179" text-anchor="middle" fill="#2dd4bf" font-size="9.5" font-family="var(--mono)">+ soft scatter → ê (B,1024)</text>
 
         <!-- Restorer -->

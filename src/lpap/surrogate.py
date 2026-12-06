@@ -11,13 +11,14 @@ from torch import nn
 from lpap.geometry import PairGeometry
 from lpap.transformer import TransformerBlock
 
+RMS_EPS = 1e-6
+
 
 @dataclass(frozen=True)
 class SurrogateConfig:
     hidden_dim: int
     layer_count: int
     head_count: int
-    rms_eps: float
 
 
 class Surrogate(nn.Module):
@@ -27,7 +28,6 @@ class Surrogate(nn.Module):
         super().__init__()
         if geometry.is_lossless:
             raise ValueError("the lossless pair has no surrogate")
-        self.rms_eps = config.rms_eps
         self.input = nn.Linear(geometry.probe_count, config.hidden_dim)
         self.blocks = nn.ModuleList(
             TransformerBlock(config.hidden_dim, config.head_count) for _ in range(config.layer_count)
@@ -39,7 +39,7 @@ class Surrogate(nn.Module):
         self.register_buffer("attention_mask", None if bool(mask.all()) else mask, persistent=False)
 
     def forward(self, tokens: Float[torch.Tensor, "batch c p"]) -> Float[torch.Tensor, "batch c classes"]:
-        rms = tokens.square().mean(dim=(-2, -1), keepdim=True).add(self.rms_eps).sqrt()
+        rms = tokens.square().mean(dim=(-2, -1), keepdim=True).add(RMS_EPS).sqrt()
         hidden = self.input(tokens / rms)
         for block in self.blocks:
             hidden = block(hidden, self.attention_mask)

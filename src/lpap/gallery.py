@@ -14,14 +14,9 @@ from lpap.data import hilbert_unflatten
 ENERGY_DISPLAY_SCALE = 0.4
 
 
-def signal_tiles(
-    values: Float[torch.Tensor, "batch n"], *, mean: float = 0.0, std: float = 1.0
-) -> Float[torch.Tensor, "batch side side"]:
-    """Flat ``(B, N)`` Hilbert-order pixels (denormalized) → square tiles in ``[0, 1]``."""
-    pixels = values.detach().float().cpu()
-    if mean != 0.0 or std != 1.0:
-        pixels = pixels * std + mean
-    return hilbert_unflatten(pixels).clamp(0.0, 1.0)
+def signal_tiles(values: Float[torch.Tensor, "batch n"]) -> Float[torch.Tensor, "batch side side"]:
+    """Flat ``(B, N)`` Hilbert-order pixels → square tiles in ``[0, 1]``."""
+    return hilbert_unflatten(values.detach().float().cpu()).clamp(0.0, 1.0)
 
 
 def energy_tiles(values: Float[torch.Tensor, "batch n"]) -> Float[torch.Tensor, "batch side side"]:

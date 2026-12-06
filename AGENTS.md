@@ -19,7 +19,7 @@
 ## Precision & checkpoint invariants
 
 - `ResMLP` / `LifterStack` residual streams and outputs stay **fp32** under CUDA `bf16` autocast; `exact_code`, `frontend`, and `decoded_energy` always run in **fp32**.
-- `state_dict()` (`last.pt`) saves raw train-mode weights so `adamw` and `schedulefree` resume bit-exact; `weights()` (`best.pt`) saves eval-mode weights.
+- `last.pt` (`state_dict()`) saves weights + AdamW optimizer + step + RNG state for exact resume; `best.pt` (`weights()`) saves weights + embedded `model` config for evaluation and handoffs.
 - All upstream and resume checkpoint loads check `verify_model_match(...)` against the active `ModelConfig`.
 
 ## molab operational rules (strict — account ban risk)

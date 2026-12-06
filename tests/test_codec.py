@@ -22,7 +22,7 @@ def test_frontend_exact_forward_and_ste_gradient() -> None:
     tokens = geom.fold(energy)
     code = exact_code(energy, geom, use_triton=False)
 
-    surrogate = Surrogate(geom, SurrogateConfig(hidden_dim=16, layer_count=1, head_count=2, rms_eps=1e-6))
+    surrogate = Surrogate(geom, SurrogateConfig(hidden_dim=16, layer_count=1, head_count=2))
     logits = surrogate_through(surrogate, tokens)
     inputs = frontend(tokens, code, geom, logits)
 
@@ -43,7 +43,7 @@ def test_resolver_through_detaches_resolver_params() -> None:
     tokens = geom.fold(energy)
     code = exact_code(energy, geom, use_triton=False)
 
-    surrogate = Surrogate(geom, SurrogateConfig(hidden_dim=16, layer_count=1, head_count=2, rms_eps=1e-6))
+    surrogate = Surrogate(geom, SurrogateConfig(hidden_dim=16, layer_count=1, head_count=2))
     resolver = Resolver(geom, ResolverConfig(hidden_dim=16, layer_count=1, head_count=2))
     logits = surrogate_through(surrogate, tokens)
     inputs = frontend(tokens, code, geom, logits)

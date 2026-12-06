@@ -109,14 +109,15 @@ grade against `x_C*`:
   `resolver_through` evaluated with detached parameters for the L2 backward path,
   while `surrogate_ce` and `probe_ce` train `surrogate_C` and `resolver_C` on
   detached inputs/codes.
-- CE weights & hyperparams: `λ_s = λ_d = 0.05`, **`a²`-weighted** CE
-  (`ce_weight_power = 2.0`), averaged per tier across prefixes (`÷4`, `÷3`,
-  `÷2`) so every tier's `surrogate` and `resolver` receive equal CE step scale.
+- CE weights & hyperparams: shared `λ_ce = 0.05` (`ce_loss_weight`) for both
+  surrogate and resolver, **`a²`-weighted** CE, averaged per tier across
+  prefixes (`÷4`, `÷3`, `÷2`) so every tier's `surrogate` and `resolver` receive
+  equal CE step scale.
 - **Explicit departures from `lpap_v2` `FOUNDATION.md`:**
   1. Direct Pre-Norm ResMLPs replace the 4-step 1D-Hilbert `FlowField`.
   2. Energy `e_C` is left **free** (no per-sample mean anchoring).
-  3. `a²`-weighted CE (`ce_weight_power = 2.0`) and `resolver` (`rms_eps = None`,
-     `position = False`) adopted from S6–S8.
+  3. Fixed `a²`-weighted CE and raw-amplitude, position-free `resolver` adopted
+     from S6–S8.
 
 **Balanced sizing (RTX 6000 96 GB, `B = 64`, `bf16`):**
 All Pre-Norm ResMLPs use `d_model = 1024`, hidden width `d_ff = 2048` (~4.2M

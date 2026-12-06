@@ -4,21 +4,19 @@ from __future__ import annotations
 
 import torch
 
-from lpap.resmlp import LifterStack, ResMLP, ResMLPConfig
+from lpap.resmlp import LifterStack, ResMLP
 
 
 def test_identity_resmlp_is_exact_identity_at_init() -> None:
     torch.manual_seed(0)
-    cfg = ResMLPConfig(d_model=32, d_ff=64)
-    net = ResMLP(32, block_count=3, config=cfg)
+    net = ResMLP(32, 32, block_count=3, d_ff=64)
     x = torch.randn(4, 32)
     assert torch.equal(net(x), x)
 
 
 def test_zero_output_head_is_exact_zero_at_init_and_learns() -> None:
     torch.manual_seed(0)
-    cfg = ResMLPConfig(d_model=32, d_ff=64)
-    delta = ResMLP(12, block_count=2, config=cfg, zero_output_head=True)
+    delta = ResMLP(12, 32, block_count=2, d_ff=64, zero_output_head=True)
     x = torch.randn(4, 12)
     y = delta(x)
     assert torch.equal(y, torch.zeros(4, 32))
@@ -39,8 +37,7 @@ def test_zero_output_head_is_exact_zero_at_init_and_learns() -> None:
 
 def test_lifter_stack_prefixes_match_base_at_init() -> None:
     torch.manual_seed(0)
-    cfg = ResMLPConfig(d_model=32, d_ff=64)
-    stack = LifterStack(("c8", "c16", "c24", "ll"), (8, 8, 8, 8), (3, 2, 1, 1), cfg)
+    stack = LifterStack(("c8", "c16", "c24", "ll"), (8, 8, 8, 8), (3, 2, 1, 1), d_model=32, d_ff=64)
     slices = [torch.randn(4, 8) for _ in range(4)]
     prefixes = stack(slices)
     assert len(prefixes) == 4

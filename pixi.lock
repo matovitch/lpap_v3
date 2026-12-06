@@ -281,7 +281,6 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/linux-64/zlib-ng-2.3.3-hce19668_1.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/zstandard-0.25.0-py313hd42f317_6.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/zstd-1.5.7-hb78ec9c_7.conda
-      - pypi: https://files.pythonhosted.org/packages/93/ef/aac74263f0252806b46f0fd5a52566ee06129744572d0958cd0a77d22b0a/schedulefree-1.4.1-py3-none-any.whl
       - pypi: git+https://github.com/matovitch/tocsin#6d1f84dc2a163e393b60fc3379bb2ca49c65b9b5
       - pypi: ./
 packages:
@@ -2462,13 +2461,12 @@ packages:
 - pypi: ./
   name: lpap
   version: 3.0.0.dev0
-  sha256: 3823a8b9184f0e2e92f68afe5cb88be7fa1f777622fa8464ba27aaa96f41b793
+  sha256: 4aaabcb3a7eb1fa2b2de667a86f77c42c207125277af367aeff870f6ec6aa86e
   requires_dist:
   - torch>=2.8
   - jaxtyping>=0.3
   - huggingface-hub>=0.34
   - zstandard>=0.23
-  - schedulefree>=1.4
   - tocsin @ git+https://github.com/matovitch/tocsin@main
   requires_python: '>=3.11'
 - conda: https://conda.anaconda.org/conda-forge/noarch/marimo-0.25.2-pyh5ded981_0.conda
@@ -3367,14 +3365,6 @@ packages:
   - pkg:pypi/ruff?source=compressed-mapping
   size: 8932450
   timestamp: 1795120717477
-- pypi: https://files.pythonhosted.org/packages/93/ef/aac74263f0252806b46f0fd5a52566ee06129744572d0958cd0a77d22b0a/schedulefree-1.4.1-py3-none-any.whl
-  name: schedulefree
-  version: 1.4.1
-  sha256: 21602d3a0d35ee190152e3d56f547ea725d316310bd198fa6108f8039386b242
-  requires_dist:
-  - torch
-  - typing-extensions
-  requires_python: '>=3.4'
 - conda: https://conda.anaconda.org/conda-forge/noarch/scikit-build-core-1.1.2-pyhcb39dcd_0.conda
   sha256: 70af9ffa9794089bce0552aac38e943415c84656c88585ef7117f4019783862b
   md5: 4e5881f78c5631e21ad0baaac00af3b3

@@ -7,7 +7,6 @@ import torch
 from lpap.data import ImageSet
 from lpap.geometry import PairSpec
 from lpap.pca import PCATeacher
-from lpap.resmlp import ResMLPConfig
 from lpap.resolver import ResolverConfig
 from lpap.runtime.config import ModelConfig
 from lpap.runtime.run import RunConfig
@@ -20,16 +19,14 @@ from lpap.surrogate import SurrogateConfig
 def _tiny_model() -> ModelConfig:
     return ModelConfig(
         value_count=64,
-        image_side=8,
-        normalize=False,
         rung_widths=(16, 32, 48, 64),
         lifter_blocks=(2, 1, 1, 1),
         restorer_blocks=(1, 1, 1),
         renderer_blocks=1,
         energizer_blocks=2,
-        resmlp=ResMLPConfig(d_model=64, d_ff=128),
-        surrogate=SurrogateConfig(hidden_dim=16, layer_count=1, head_count=2, rms_eps=1e-6),
-        resolver=ResolverConfig(hidden_dim=16, layer_count=1, head_count=2, position=False),
+        resmlp_d_ff=128,
+        surrogate=SurrogateConfig(hidden_dim=16, layer_count=1, head_count=2),
+        resolver=ResolverConfig(hidden_dim=16, layer_count=1, head_count=2),
         pairs=(
             PairSpec("c8_k4", bucket_count=8, k_max=4, permutation_seed=11),
             PairSpec("c16_k4", bucket_count=16, k_max=4, permutation_seed=22),
@@ -42,7 +39,7 @@ def _tiny_model() -> ModelConfig:
 def _tiny_dataset() -> ImageSet:
     gen = torch.Generator().manual_seed(0)
     raw = torch.randint(0, 256, (64, 1, 8, 8), dtype=torch.uint8, generator=gen)
-    return ImageSet(raw, "cpu", normalize=False)
+    return ImageSet(raw, "cpu")
 
 
 def _tiny_run() -> RunConfig:
@@ -64,25 +61,22 @@ def test_phase2_gradient_routing_isolates_surrogate_and_resolver() -> None:
     pca = PCATeacher.fit(dataset.iter_train(32), model.rung_widths)
     signals = dataset.sample_train(8, torch.Generator().manual_seed(1))
 
-    # With CE weights = 0, L_rec must NOT leak any gradient into surrogates or resolvers.
+    # With CE weight = 0, L_rec must NOT leak any gradient into surrogates or resolvers.
     cfg_no_ce = Phase2Config(
         batch_size=8,
-        optimizer="adamw",
         learning_rate=1e-3,
         warmup_steps=0,
         min_lr_ratio=0.1,
         weight_decay=0.0,
         grad_clip=0.0,
-        ce_weight_power=2.0,
-        surrogate_loss_weight=0.0,
-        resolver_loss_weight=0.0,
+        ce_loss_weight=0.0,
         validation_batches=1,
         seed=0,
         compile=False,
         gallery_samples=4,
         run=_tiny_run(),
     )
-    task = Phase2Task(model, cfg_no_ce, dataset, pca, device=torch.device("cpu"), use_triton=False)
+    task = Phase2Task(model, cfg_no_ce, dataset, pca, device=torch.device("cpu"))
     loss, _ = task.compute_batch_loss(signals)
     loss.backward()
 
@@ -92,9 +86,9 @@ def test_phase2_gradient_routing_isolates_surrogate_and_resolver() -> None:
     assert _has_zero_or_no_grad(task.surrogates)
     assert _has_zero_or_no_grad(task.resolvers)
 
-    # With CE weights > 0, all 5 module families receive nonzero finite gradients.
-    cfg_full = Phase2Config(**{**cfg_no_ce.__dict__, "surrogate_loss_weight": 0.05, "resolver_loss_weight": 0.05})
-    task_full = Phase2Task(model, cfg_full, dataset, pca, device=torch.device("cpu"), use_triton=False)
+    # With CE weight > 0, all 5 module families receive nonzero finite gradients.
+    cfg_full = Phase2Config(**{**cfg_no_ce.__dict__, "ce_loss_weight": 0.05})
+    task_full = Phase2Task(model, cfg_full, dataset, pca, device=torch.device("cpu"))
     loss_full, _ = task_full.compute_batch_loss(signals)
     loss_full.backward()
 
@@ -111,22 +105,19 @@ def test_phase3b_and_phase4_gradient_routing() -> None:
 
     cfg3b_no_ce = Phase3bConfig(
         batch_size=8,
-        optimizer="adamw",
         learning_rate=1e-3,
         warmup_steps=0,
         min_lr_ratio=0.1,
         weight_decay=0.0,
         grad_clip=0.0,
-        ce_weight_power=2.0,
-        surrogate_loss_weight=0.0,
-        resolver_loss_weight=0.0,
+        ce_loss_weight=0.0,
         validation_batches=1,
         seed=0,
         compile=False,
         gallery_samples=4,
         run=_tiny_run(),
     )
-    task3b = Phase3bTask(model, cfg3b_no_ce, dataset, from_scratch=True, device=torch.device("cpu"), use_triton=False)
+    task3b = Phase3bTask(model, cfg3b_no_ce, dataset, from_scratch=True, device=torch.device("cpu"))
     loss3b, _ = task3b.compute_batch_loss(signals)
     loss3b.backward()
 
@@ -140,21 +131,19 @@ def test_phase3b_and_phase4_gradient_routing() -> None:
     p3b_weights = task3b.weights()
     cfg4_no_ce = Phase4Config(
         batch_size=8,
-        optimizer="adamw",
         learning_rate=1e-3,
         warmup_steps=0,
         min_lr_ratio=0.1,
         weight_decay=0.0,
         grad_clip=0.0,
-        ce_weight_power=2.0,
-        resolver_loss_weight=0.0,
+        ce_loss_weight=0.0,
         validation_batches=1,
         seed=0,
         compile=False,
         gallery_samples=4,
         run=_tiny_run(),
     )
-    task4 = Phase4Task(model, cfg4_no_ce, dataset, p3b_weights, device=torch.device("cpu"), use_triton=False)
+    task4 = Phase4Task(model, cfg4_no_ce, dataset, p3b_weights, device=torch.device("cpu"))
     loss4, _ = task4.compute_batch_loss(signals)
     loss4.backward()
     assert _has_zero_or_no_grad(task4.energizer)
@@ -162,8 +151,8 @@ def test_phase3b_and_phase4_gradient_routing() -> None:
     assert _has_nonzero_grad(task4.restorers)
     assert _has_nonzero_grad(task4.renderer)
 
-    cfg4_full = Phase4Config(**{**cfg4_no_ce.__dict__, "resolver_loss_weight": 0.05})
-    task4_full = Phase4Task(model, cfg4_full, dataset, p3b_weights, device=torch.device("cpu"), use_triton=False)
+    cfg4_full = Phase4Config(**{**cfg4_no_ce.__dict__, "ce_loss_weight": 0.05})
+    task4_full = Phase4Task(model, cfg4_full, dataset, p3b_weights, device=torch.device("cpu"))
     loss4_full, _ = task4_full.compute_batch_loss(signals)
     loss4_full.backward()
     assert _has_zero_or_no_grad(task4_full.energizer)

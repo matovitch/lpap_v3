@@ -50,21 +50,17 @@ from lpap.stages._common import (
 @dataclass(frozen=True)
 class Phase2Config:
     batch_size: int
-    optimizer: str
     learning_rate: float
     warmup_steps: int
     min_lr_ratio: float
     weight_decay: float
     grad_clip: float
-    ce_weight_power: float
-    surrogate_loss_weight: float
-    resolver_loss_weight: float
+    ce_loss_weight: float
     validation_batches: int
     seed: int
     compile: bool
     gallery_samples: int
     run: RunConfig
-    decay_start_step: int | None = None
 
 
 class Phase2Task:
@@ -80,13 +76,11 @@ class Phase2Task:
         pca: PCATeacher,
         *,
         device: torch.device,
-        use_triton: bool = True,
     ) -> None:
         self.model = model
         self.config = config
         self.dataset = dataset
         self.device = device
-        self.use_triton = use_triton
 
         self.pca = pca.to(device).eval()
         for param in self.pca.parameters():
@@ -126,13 +120,9 @@ class Phase2Task:
         self.all_params = [p for m in self.trainable_modules for p in m.parameters()]
         self.optimizer = make_optimizer(
             self.all_params,
-            kind=config.optimizer,
             lr=config.learning_rate,
-            warmup_steps=config.warmup_steps,
             weight_decay=config.weight_decay,
         )
-        if hasattr(self.optimizer, "train"):
-            self.optimizer.train()
 
         self.step_count = 0
         self.rng = torch.Generator(device="cpu").manual_seed(config.seed)
@@ -165,7 +155,7 @@ class Phase2Task:
                 e_stack = torch.cat(active_prefixes, dim=0)
 
                 tokens = geometry.fold(e_stack)
-                code = exact_code(e_stack, geometry, use_triton=self.use_triton)
+                code = exact_code(e_stack, geometry)
                 s_logits_through = surrogate_through(self.surrogates[name], tokens)
                 inputs = frontend(tokens, code, geometry, s_logits_through)
                 p_logits_through = resolver_through(self.resolvers[name], inputs)
@@ -194,8 +184,8 @@ class Phase2Task:
                 for k_idx in range(k_count):
                     lo, hi = k_idx * batch_size, (k_idx + 1) * batch_size
                     sub_code = slice_exact_code(code, lo, hi)
-                    s_ces.append(surrogate_ce(s_logits_det[lo:hi], sub_code, power=self.config.ce_weight_power))
-                    r_ces.append(probe_ce(p_logits_det[lo:hi], sub_code, power=self.config.ce_weight_power))
+                    s_ces.append(surrogate_ce(s_logits_det[lo:hi], sub_code))
+                    r_ces.append(probe_ce(p_logits_det[lo:hi], sub_code))
                 s_ce_tier = torch.stack(s_ces).mean()
                 r_ce_tier = torch.stack(r_ces).mean()
                 surr_ce_total = surr_ce_total + s_ce_tier
@@ -207,7 +197,7 @@ class Phase2Task:
                 # Track accuracies & support stats on full-stack prefix e_ll (last chunk).
                 ll_lo = (k_count - 1) * batch_size
                 ll_code = slice_exact_code(code, ll_lo, k_count * batch_size)
-                ll_weights = amplitude_weights(ll_code, self.config.ce_weight_power)
+                ll_weights = amplitude_weights(ll_code)
                 s_acc, s_wacc = accuracies(s_logits_det[ll_lo:], ll_code.local_classes, ll_weights)
                 r_acc, r_wacc = accuracies(p_logits_det[ll_lo:], ll_code.probes, ll_weights)
                 metrics[f"surr_acc/{name}"] = s_acc
@@ -225,11 +215,7 @@ class Phase2Task:
             metrics[f"rec_pair/{self.lossless_spec.name}_from_{self.lossless_spec.name}"] = mse_ll.detach()
 
             rec_mean = torch.stack(rec_losses).sum() / rung_count
-            total = (
-                rec_mean
-                + self.config.surrogate_loss_weight * surr_ce_total
-                + self.config.resolver_loss_weight * res_ce_total
-            )
+            total = rec_mean + self.config.ce_loss_weight * (surr_ce_total + res_ce_total)
 
         metrics["loss/total"] = total.detach()
         metrics["loss/rec"] = rec_mean.detach()
@@ -239,8 +225,7 @@ class Phase2Task:
         return total, metrics
 
     def train_step(self) -> Mapping[str, torch.Tensor | float]:
-        if self.config.optimizer == "adamw":
-            set_lr(self.optimizer, learning_rate(self.config, self.step_count))
+        set_lr(self.optimizer, learning_rate(self.config, self.step_count))
         signals = self.dataset.sample_train(self.config.batch_size, self.rng)
         self.optimizer.zero_grad(set_to_none=True)
         loss, metrics = self.compute_batch_loss(signals)
@@ -259,7 +244,7 @@ class Phase2Task:
         val_batches = self.dataset.validation_batches(self.config.batch_size, self.config.validation_batches)
         batches = max(len(val_batches), 1)
 
-        with eval_context(self.trainable_modules, self.optimizer):
+        with eval_context(self.trainable_modules):
             for signals in val_batches:
                 slices, targets = self.pca.slices_and_targets(signals)
                 with autocast(self.device):
@@ -289,8 +274,6 @@ class Phase2Task:
                                 resolver=self.resolvers[name],
                                 restorer=self.restorers[name],
                                 renderer=self.renderer,
-                                ce_weight_power=self.config.ce_weight_power,
-                                use_triton=self.use_triton,
                             )
                             pair_mses.append(tier_m["rec"])
                             batch_metrics[f"rec_pair/{name}_from_{prefix_name}"] = tier_m["rec"]
@@ -321,7 +304,7 @@ class Phase2Task:
     @torch.no_grad()
     def gallery(self, path: Path) -> None:
         signals = self.dataset.batch(self.dataset.validation[: self.config.gallery_samples])
-        with eval_context(self.trainable_modules, self.optimizer):
+        with eval_context(self.trainable_modules):
             slices, _ = self.pca.slices_and_targets(signals)
             with autocast(self.device):
                 e_ll = self.lifters(slices)[-1]
@@ -336,14 +319,12 @@ class Phase2Task:
                         resolver=self.resolvers[name],
                         restorer=self.restorers[name],
                         renderer=self.renderer,
-                        ce_weight_power=self.config.ce_weight_power,
-                        use_triton=self.use_triton,
                     )
                     columns.append(recon)
                 columns.append(self.renderer(e_ll))
-        write_signal_gallery(path, columns, self.dataset)
+        write_signal_gallery(path, columns)
 
-    def _raw_weights(self) -> dict[str, Any]:
+    def weights(self) -> dict[str, Any]:
         return {
             "stage": "phase2",
             "model": to_dict(self.model),
@@ -355,13 +336,9 @@ class Phase2Task:
             "renderer": {k: v.detach().cpu().clone() for k, v in self.renderer.state_dict().items()},
         }
 
-    def weights(self) -> dict[str, Any]:
-        with eval_context(self.trainable_modules, self.optimizer):
-            return self._raw_weights()
-
     def state_dict(self) -> dict[str, Any]:
         return {
-            "weights": self._raw_weights(),
+            "weights": self.weights(),
             "optimizer": self.optimizer.state_dict(),
             "step_count": self.step_count,
             "rng": self.rng.get_state(),
@@ -399,7 +376,7 @@ def train(
     config = load(Phase2Config, "phase2", overrides)
     store = make_store(root, storage, upload=upload)
     pca = load_pca_teacher(store, pca_source, device, model=model)
-    dataset = load_dataset(root, model, storage, device, images_path=images_path)
+    dataset = load_dataset(root, storage, device, images_path=images_path)
     task = Phase2Task(model, config, dataset, pca, device=device)
     return run_loop(
         task,

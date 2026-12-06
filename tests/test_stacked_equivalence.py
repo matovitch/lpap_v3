@@ -12,7 +12,6 @@ from lpap.geometry import PairSpec
 from lpap.losses import probe_ce, signal_l2, surrogate_ce
 from lpap.lpap import exact_code
 from lpap.pca import PCATeacher
-from lpap.resmlp import ResMLPConfig
 from lpap.resolver import ResolverConfig
 from lpap.runtime.config import ModelConfig
 from lpap.runtime.run import RunConfig
@@ -46,12 +45,11 @@ def _naive_10pass_loss(task: Phase2Task, signals: torch.Tensor) -> torch.Tensor:
             x_hat = task.renderer(task.restorers[name](dec_e))
 
             pair_mses.append(signal_l2(x_hat, targets[tier_idx]))
-            s_ces.append(surrogate_ce(task.surrogates[name](tokens.detach()), code, power=task.config.ce_weight_power))
+            s_ces.append(surrogate_ce(task.surrogates[name](tokens.detach()), code))
             r_ces.append(
                 probe_ce(
                     task.resolvers[name](inputs.amplitudes.detach(), inputs.dib_weights.detach()),
                     code,
-                    power=task.config.ce_weight_power,
                 )
             )
         rec_losses.append(torch.stack(pair_mses).mean())
@@ -60,25 +58,21 @@ def _naive_10pass_loss(task: Phase2Task, signals: torch.Tensor) -> torch.Tensor:
 
     rec_losses.append(signal_l2(task.renderer(prefixes[-1]), targets[-1]))
     rec_mean = torch.stack(rec_losses).sum() / rung_count
-    return (
-        rec_mean + task.config.surrogate_loss_weight * surr_ce_total + task.config.resolver_loss_weight * res_ce_total
-    )
+    return rec_mean + task.config.ce_loss_weight * (surr_ce_total + res_ce_total)
 
 
 def test_stacked_10pass_matches_naive_10pass_loss_and_grads() -> None:
     torch.manual_seed(0)
     model = ModelConfig(
         value_count=64,
-        image_side=8,
-        normalize=False,
         rung_widths=(16, 32, 48, 64),
         lifter_blocks=(2, 1, 1, 1),
         restorer_blocks=(1, 1, 1),
         renderer_blocks=1,
         energizer_blocks=2,
-        resmlp=ResMLPConfig(d_model=64, d_ff=128),
-        surrogate=SurrogateConfig(hidden_dim=16, layer_count=1, head_count=2, rms_eps=1e-6),
-        resolver=ResolverConfig(hidden_dim=16, layer_count=1, head_count=2, position=False),
+        resmlp_d_ff=128,
+        surrogate=SurrogateConfig(hidden_dim=16, layer_count=1, head_count=2),
+        resolver=ResolverConfig(hidden_dim=16, layer_count=1, head_count=2),
         pairs=(
             PairSpec("c8_k4", bucket_count=8, k_max=4, permutation_seed=11),
             PairSpec("c16_k4", bucket_count=16, k_max=4, permutation_seed=22),
@@ -87,19 +81,16 @@ def test_stacked_10pass_matches_naive_10pass_loss_and_grads() -> None:
         ),
     )
     raw = torch.randint(0, 256, (64, 1, 8, 8), dtype=torch.uint8, generator=torch.Generator().manual_seed(0))
-    dataset = ImageSet(raw, "cpu", normalize=False)
+    dataset = ImageSet(raw, "cpu")
     pca = PCATeacher.fit(dataset.iter_train(32), model.rung_widths)
     cfg = Phase2Config(
         batch_size=8,
-        optimizer="adamw",
         learning_rate=1e-3,
         warmup_steps=0,
         min_lr_ratio=0.1,
         weight_decay=0.0,
         grad_clip=0.0,
-        ce_weight_power=2.0,
-        surrogate_loss_weight=0.05,
-        resolver_loss_weight=0.05,
+        ce_loss_weight=0.05,
         validation_batches=1,
         seed=0,
         compile=False,
@@ -109,7 +100,7 @@ def test_stacked_10pass_matches_naive_10pass_loss_and_grads() -> None:
         ),
     )
 
-    task_fast = Phase2Task(model, cfg, dataset, pca, device=torch.device("cpu"), use_triton=False)
+    task_fast = Phase2Task(model, cfg, dataset, pca, device=torch.device("cpu"))
     # Perturb zero-init heads slightly so all 4 prefixes have distinct scales & nontrivial deltas.
     with torch.no_grad():
         for name in ("c16_k4", "c32_k4", "lossless"):

@@ -1,7 +1,7 @@
 """Strict TOML → frozen dataclass loader.
 
 Every field is required, except ``Optional`` fields, which default to ``None``.
-Unknown keys are errors. Overrides use dotted keys, e.g. ``{"resmlp.d_ff": 1024}``.
+Unknown keys are errors. Overrides use dotted keys, e.g. ``{"surrogate.layer_count": 4}``.
 """
 
 from __future__ import annotations
@@ -15,7 +15,6 @@ from importlib import resources
 from typing import Any, TypeVar
 
 from lpap.geometry import PairSpec
-from lpap.resmlp import ResMLPConfig
 from lpap.resolver import ResolverConfig
 from lpap.surrogate import SurrogateConfig
 
@@ -29,14 +28,12 @@ class ConfigError(ValueError):
 @dataclass(frozen=True)
 class ModelConfig:
     value_count: int
-    image_side: int
-    normalize: bool
     rung_widths: tuple[int, ...]
     lifter_blocks: tuple[int, ...]
     restorer_blocks: tuple[int, ...]
     renderer_blocks: int
     energizer_blocks: int
-    resmlp: ResMLPConfig
+    resmlp_d_ff: int
     surrogate: SurrogateConfig
     resolver: ResolverConfig
     pairs: tuple[PairSpec, ...]
@@ -63,8 +60,8 @@ class ModelConfig:
             raise ConfigError("lifter_blocks length must match pairs length")
         if len(self.restorer_blocks) != len(self.pairs) - 1:
             raise ConfigError("restorer_blocks length must match number of lossy pairs")
-        if self.resmlp.d_model != self.value_count:
-            raise ConfigError("resmlp.d_model must equal value_count")
+        if self.resmlp_d_ff <= 0:
+            raise ConfigError(f"resmlp_d_ff must be positive, got {self.resmlp_d_ff}")
 
     def pair(self, name: str) -> PairSpec:
         for spec in self.pairs:

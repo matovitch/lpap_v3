@@ -44,18 +44,15 @@ from lpap.stages._common import (
 @dataclass(frozen=True)
 class Phase3aConfig:
     batch_size: int
-    optimizer: str
     learning_rate: float
     warmup_steps: int
     min_lr_ratio: float
     weight_decay: float
     grad_clip: float
-    ce_weight_power: float
     validation_batches: int
     seed: int
     compile: bool
     run: RunConfig
-    decay_start_step: int | None = None
 
 
 class Phase3aTask:
@@ -71,14 +68,12 @@ class Phase3aTask:
         phase2_weights: dict[str, Any],
         *,
         device: torch.device,
-        use_triton: bool = True,
     ) -> None:
         verify_model_match(phase2_weights, model, label="phase2 checkpoint")
         self.model = model
         self.config = config
         self.dataset = dataset
         self.device = device
-        self.use_triton = use_triton
 
         self.pca = PCATeacher.from_payload(phase2_weights["pca"], device=device).eval()
         self.lifters = build_lifters(model, self.pca.slice_widths, device)
@@ -109,13 +104,9 @@ class Phase3aTask:
         self.all_params = list(self.energizer.parameters())
         self.optimizer = make_optimizer(
             self.all_params,
-            kind=config.optimizer,
             lr=config.learning_rate,
-            warmup_steps=config.warmup_steps,
             weight_decay=config.weight_decay,
         )
-        if hasattr(self.optimizer, "train"):
-            self.optimizer.train()
 
         self.step_count = 0
         self.rng = torch.Generator(device="cpu").manual_seed(config.seed)
@@ -145,8 +136,7 @@ class Phase3aTask:
         return loss, metrics
 
     def train_step(self) -> Mapping[str, torch.Tensor | float]:
-        if self.config.optimizer == "adamw":
-            set_lr(self.optimizer, learning_rate(self.config, self.step_count))
+        set_lr(self.optimizer, learning_rate(self.config, self.step_count))
         signals = self.dataset.sample_train(self.config.batch_size, self.rng)
         self.optimizer.zero_grad(set_to_none=True)
         loss, metrics = self.compute_batch_loss(signals)
@@ -165,7 +155,7 @@ class Phase3aTask:
         val_batches = self.dataset.validation_batches(self.config.batch_size, self.config.validation_batches)
         batches = max(len(val_batches), 1)
 
-        with eval_context(self.trainable_modules, self.optimizer):
+        with eval_context(self.trainable_modules):
             for signals in val_batches:
                 target_e = self.teacher_energy(signals)
                 with autocast(self.device):
@@ -192,8 +182,6 @@ class Phase3aTask:
                             resolver=self.resolvers[name],
                             restorer=self.restorers[name],
                             renderer=self.renderer,
-                            ce_weight_power=self.config.ce_weight_power,
-                            use_triton=self.use_triton,
                         )
                         tier_recs.append(tier_m["rec"])
                         batch_metrics[f"rec_vs_x/{name}"] = tier_m["rec"]
@@ -206,20 +194,16 @@ class Phase3aTask:
                     totals[key] = totals.get(key, 0.0) + float(val.item()) / batches
         return totals
 
-    def _raw_weights(self) -> dict[str, Any]:
+    def weights(self) -> dict[str, Any]:
         return {
             "stage": "phase3a",
             "model": to_dict(self.model),
             "energizer": {k: v.detach().cpu().clone() for k, v in self.energizer.state_dict().items()},
         }
 
-    def weights(self) -> dict[str, Any]:
-        with eval_context(self.trainable_modules, self.optimizer):
-            return self._raw_weights()
-
     def state_dict(self) -> dict[str, Any]:
         return {
-            "weights": self._raw_weights(),
+            "weights": self.weights(),
             "optimizer": self.optimizer.state_dict(),
             "step_count": self.step_count,
             "rng": self.rng.get_state(),
@@ -254,7 +238,7 @@ def train(
     config = load(Phase3aConfig, "phase3a", overrides)
     store = make_store(root, storage, upload=upload)
     phase2_weights = extract_weights(fetch_checkpoint(store, phase2_source, default_file=phase2_file))
-    dataset = load_dataset(root, model, storage, device, images_path=images_path)
+    dataset = load_dataset(root, storage, device, images_path=images_path)
     task = Phase3aTask(model, config, dataset, phase2_weights, device=device)
     return run_loop(
         task,

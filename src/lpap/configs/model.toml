@@ -1,6 +1,4 @@
 value_count = 1024
-image_side = 32
-normalize = false
 
 # Cumulative bit-matched PCA rung widths (C_eff) and tapered ResMLP depths.
 rung_widths = [148, 296, 584, 1024]
@@ -8,22 +6,17 @@ lifter_blocks = [4, 3, 2, 1]
 restorer_blocks = [3, 2, 1]
 renderer_blocks = 4
 energizer_blocks = 6
-
-[resmlp]
-d_model = 1024
-d_ff = 2048
+resmlp_d_ff = 2048
 
 [surrogate]
 hidden_dim = 256
 layer_count = 12
 head_count = 8
-rms_eps = 1e-6
 
 [resolver]
 hidden_dim = 256
 layer_count = 8
 head_count = 8
-position = false
 
 [[pairs]]
 name = "c128_k16"

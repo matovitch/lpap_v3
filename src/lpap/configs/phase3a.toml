@@ -1,11 +1,9 @@
 batch_size = 128
-optimizer = "adamw"
 learning_rate = 3e-4
 warmup_steps = 500
 min_lr_ratio = 0.1
 weight_decay = 0.01
 grad_clip = 1.0
-ce_weight_power = 2.0
 validation_batches = 8
 seed = 0
 compile = true

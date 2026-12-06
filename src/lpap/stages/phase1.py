@@ -38,7 +38,7 @@ def fit(
     root = Path(root)
     device = device or default_device()
     model, storage = resolve_configs(model_overrides, storage_overrides)
-    dataset = load_dataset(root, model, storage, device, images_path=images_path)
+    dataset = load_dataset(root, storage, device, images_path=images_path)
     return fit_on_dataset(
         dataset, root=root, run=run, model=model, storage=storage, batch_size=batch_size, upload=upload, device=device
     )

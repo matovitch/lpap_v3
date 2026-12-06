@@ -38,12 +38,6 @@ class RunConfig:
     validate_every: int
     checkpoint_every: int
     upload_every: int
-    # Pause point (successive halving): stop here but keep the ``steps`` LR schedule; raise it to resume.
-    stop_at: int | None = None
-
-    @property
-    def target(self) -> int:
-        return self.steps if self.stop_at is None else min(self.steps, self.stop_at)
 
 
 class Task(Protocol):
@@ -102,7 +96,7 @@ def run(
     log = MetricLog(store.local(run, LOG), start_step=step, config=config)
     val_history = log.series("validation", task.best_metric)
     best_step: int | None = min(val_history, key=lambda pair: pair[1])[0] if val_history else None
-    status = _Status(store.root / STATUS, run=run, target=run_config.target)
+    status = _Status(store.root / STATUS, run=run, target=run_config.steps)
     gallery_path = store.local(run, GALLERY)
     log_path = store.local(run, LOG)
 
@@ -132,7 +126,7 @@ def run(
         payload = {"weights": task.weights(), "step": step, "value": value, "config": dict(config)}
         checkpoint.save(payload, store.local(run, BEST))
 
-    reason = "target" if run_config.target == run_config.steps else "stop_at"
+    reason = "target"
     gallery = getattr(task, "gallery", None)
     # Per-metric counts: tasks may report a metric only on some steps.
     window: dict[str, torch.Tensor | float] = {}
@@ -142,7 +136,7 @@ def run(
     best_dirty = False
     try:
         status.write("running", step, {})
-        while step < run_config.target:
+        while step < run_config.steps:
             if time.monotonic() - started > 60.0 * run_config.budget_minutes:
                 reason = "budget"
                 break
@@ -160,7 +154,7 @@ def run(
                 status.write("running", step, train_metrics)
                 if progress:
                     progress(make_event(train=train_metrics))
-            if step % run_config.validate_every == 0 or step == run_config.target:
+            if step % run_config.validate_every == 0 or step == run_config.steps:
                 validation = dict(task.validate())
                 log.write(step, "validation", validation)
                 if validation[task.best_metric] < best:

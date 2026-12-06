@@ -70,18 +70,18 @@ def build_resolvers(model: ModelConfig, geometries: dict[str, PairGeometry], dev
 def build_restorers(model: ModelConfig, device: torch.device) -> nn.ModuleDict:
     return nn.ModuleDict(
         {
-            spec.name: ResMLP(model.value_count, blocks, model.resmlp).to(device)
+            spec.name: ResMLP(model.value_count, model.value_count, blocks, model.resmlp_d_ff).to(device)
             for spec, blocks in zip(lossy_pairs(model), model.restorer_blocks, strict=True)
         }
     )
 
 
 def build_renderer(model: ModelConfig, device: torch.device) -> ResMLP:
-    return ResMLP(model.value_count, model.renderer_blocks, model.resmlp).to(device)
+    return ResMLP(model.value_count, model.value_count, model.renderer_blocks, model.resmlp_d_ff).to(device)
 
 
 def build_energizer(model: ModelConfig, device: torch.device) -> ResMLP:
-    return ResMLP(model.value_count, model.energizer_blocks, model.resmlp).to(device)
+    return ResMLP(model.value_count, model.value_count, model.energizer_blocks, model.resmlp_d_ff).to(device)
 
 
 def build_lifters(model: ModelConfig, slice_widths: Sequence[int], device: torch.device) -> LifterStack:
@@ -89,20 +89,20 @@ def build_lifters(model: ModelConfig, slice_widths: Sequence[int], device: torch
         [spec.name for spec in model.pairs],
         slice_widths,
         model.lifter_blocks,
-        model.resmlp,
+        model.value_count,
+        model.resmlp_d_ff,
     ).to(device)
 
 
 def load_dataset(
     root: Path,
-    model: ModelConfig,
     storage: StorageConfig,
     device: torch.device,
     *,
     images_path: Path | None = None,
 ) -> ImageSet:
     path = images_path or ensure_images(root, bucket=storage.images_bucket, remote=storage.images_remote)
-    return ImageSet(load_images(path), device, normalize=model.normalize)
+    return ImageSet(load_images(path), device)
 
 
 def make_store(root: Path, storage: StorageConfig, *, upload: bool = True) -> ArtifactStore:
@@ -156,18 +156,14 @@ def load_pca_teacher(
 
 
 @contextlib.contextmanager
-def eval_context(modules: Sequence[nn.Module], optimizer: torch.optim.Optimizer | None = None) -> Iterator[None]:
-    """Switch modules and (if schedule-free) optimizer to eval mode, restoring train mode on exit."""
+def eval_context(modules: Sequence[nn.Module]) -> Iterator[None]:
+    """Switch modules to eval mode, restoring their previous train/eval state on exit."""
     was_training = [m.training for m in modules]
     for m in modules:
         m.eval()
-    if optimizer is not None and hasattr(optimizer, "eval"):
-        optimizer.eval()
     try:
         yield
     finally:
-        if optimizer is not None and hasattr(optimizer, "train"):
-            optimizer.train()
         for m, prev in zip(modules, was_training, strict=True):
             m.train(prev)
 
@@ -193,18 +189,16 @@ def evaluate_tier_exact(
     resolver: nn.Module,
     restorer: nn.Module,
     renderer: nn.Module,
-    ce_weight_power: float,
-    use_triton: bool = True,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Run exact LPAP forward for one lossy tier and return ``(reconstruction, metrics)``."""
     tokens = geometry.fold(energy)
-    code = exact_code(energy, geometry, use_triton=use_triton)
+    code = exact_code(energy, geometry)
     inputs = frontend(tokens, code, geometry, logits=None)
     p_logits = resolver(inputs.amplitudes, inputs.dib_weights)
     dec_e = decoded_energy(inputs, p_logits, geometry)
     recon = renderer(restorer(dec_e))
 
-    weights = amplitude_weights(code, ce_weight_power)
+    weights = amplitude_weights(code)
     res_acc, res_wacc = accuracies(p_logits, code.probes, weights)
     metrics: dict[str, torch.Tensor] = {
         "rec": signal_l2(recon, target),
@@ -247,6 +241,5 @@ def resolver_inputs_detached(inputs: ResolverInputs) -> tuple[torch.Tensor, torc
     return inputs.amplitudes.detach(), inputs.dib_weights.detach()
 
 
-def write_signal_gallery(path: Path, rows: Sequence[torch.Tensor], dataset: ImageSet) -> Path:
-    tiles = [signal_tiles(row, mean=dataset.mean, std=dataset.std) for row in rows]
-    return write_png(path, grid(tiles))
+def write_signal_gallery(path: Path, rows: Sequence[torch.Tensor]) -> Path:
+    return write_png(path, grid([signal_tiles(row) for row in rows]))

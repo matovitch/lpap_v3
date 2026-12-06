@@ -51,8 +51,8 @@ while keeping the **forward** pass strictly exact:
   logits `ℓ_s ∈ ℝ^{B×C×(k_max·P)}` using an LPAP-ring Transformer (relative
   displacement attention bias, per-sample RMS-normalized token input).
 - **Resolver (`Resolver`):** maps transmitted code `(a, w)` to probe logits
-  `ℓ_p ∈ ℝ^{B×C×P}` using an LPAP-ring Transformer (`rms_eps = None`,
-  `position = False`).
+  `ℓ_p ∈ ℝ^{B×C×P}` using an LPAP-ring Transformer on raw amplitudes with no
+  absolute bucket positional embedding.
 - When computing the reconstruction path `L_rec`, both `surrogate` and
   `resolver` are evaluated via `torch.func.functional_call` with **detached
   parameters** (`surrogate_through`, `resolver_through`): gradients flow *through*
@@ -90,12 +90,11 @@ is plain autograd through `a`, `w`, and `ℓ_p`.
 
 ### §3.4 Decoupled auxiliary CE losses
 
-`surrogate` and `resolver` weights train **exclusively** on amplitude-weighted
-cross-entropy (`power = 2.0`, i.e., `a²`-weighted) evaluated on **detached**
-inputs:
+`surrogate` and `resolver` weights train **exclusively** on `a²`-weighted
+cross-entropy evaluated on **detached** inputs:
 
-- `surrogate_ce(surrogate(T.detach()), code, power)` updates `surrogate` only.
-- `probe_ce(resolver(a.detach(), w.detach()), code, power)` updates `resolver` only.
+- `surrogate_ce(surrogate(T.detach()), code)` updates `surrogate` only.
+- `probe_ce(resolver(a.detach(), w.detach()), code)` updates `resolver` only.
 - In Phase 4 (optional backend polish), `energizer` is frozen, `surrogate` is
   removed, `p_logits` is detached into `decoded_energy`, and `resolver` still
   trains strictly on `probe_ce` while `restorer + renderer` train on `L_rec`.
@@ -109,14 +108,12 @@ inputs:
   worker processes, or detached scripts.
 - **Interrupt = save:** Catching `KeyboardInterrupt` saves `last.pt` (and
   pushes if configured) before returning cleanly so re-running resumes seamlessly.
-- **Atomic checkpoints & optimizer modes:**
+- **Atomic checkpoints & config verification:**
   - Every checkpoint write goes through a temporary file + `os.replace`.
-  - `last.pt` (`state_dict()`) stores **train-mode** weights + optimizer state +
-    step count + RNG state so resuming with either `adamw` or `schedulefree` is
-    bit-exact.
-  - `best.pt` (`weights()`) stores **eval-mode** (Polyak-averaged for
-    schedule-free) weights + embedded `model` config for evaluation and
-    downstream stage handoffs.
+  - `last.pt` (`state_dict()`) stores weights + AdamW optimizer state +
+    step count + RNG state for exact resumption.
+  - `best.pt` (`weights()`) stores weights + embedded `model` config for
+    evaluation and downstream stage handoffs.
   - Loading any upstream or resume checkpoint verifies that its embedded `model`
     config matches the active `ModelConfig`.
 - **Storage layout:** Large files (datasets, checkpoints, logs) live under a

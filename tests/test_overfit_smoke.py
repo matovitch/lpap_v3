@@ -12,15 +12,12 @@ from lpap.stages import phase1, phase2, phase3a, phase3b, phase4
 def _tiny_model_overrides() -> dict[str, object]:
     return {
         "value_count": 64,
-        "image_side": 8,
-        "normalize": False,
         "rung_widths": [16, 32, 48, 64],
         "lifter_blocks": [2, 1, 1, 1],
         "restorer_blocks": [1, 1, 1],
         "renderer_blocks": 1,
         "energizer_blocks": 2,
-        "resmlp.d_model": 64,
-        "resmlp.d_ff": 128,
+        "resmlp_d_ff": 128,
         "surrogate.hidden_dim": 16,
         "surrogate.layer_count": 1,
         "surrogate.head_count": 2,

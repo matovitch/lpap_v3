@@ -32,7 +32,7 @@ noted explicitly.
 | **LPAP** | exact compression operator per pair, no params (`lpap_triton`) | v2 / v3 |
 | **surrogate** | per lossy pair LPAP-ring Transformer (12L/256d): tokens `e[..., G]` → local-class logits, differentiable stand-in for LPAP backward STE | v2 / v3 |
 | **frontend** | per lossy pair, no params: LPAP outputs → `(a, d)` | v2 / v3 |
-| **resolver** | per lossy pair LPAP-ring Transformer (8L/256d, `rms_eps=None, position=False`): code → probe logits. Renamed from `decoder` in v2 | v3 (renamed) |
+| **resolver** | per lossy pair LPAP-ring Transformer (8L/256d, raw amplitudes, no bucket pos emb): code → probe logits. Renamed from `decoder` in v2 | v3 (renamed) |
 | **restorer** | per lossy pair tapered direct Pre-Norm ResMLP (`3/2/1` blks, identity skip): scattered decoded energy `ê` → restored energy before shared `renderer` | v3 |
 | **ladder** | Phase 1 frozen teacher: exact PCA with bit-matched widths `C_eff` (`148 / 296 / 584`) | v3 |
 | **lifter** (`lift_128`, `delta_C`) | per-rung module in the tapered additive stack (`4/3/2/1` blks) building `e_ll = lift_128(z_128) + Σ delta_C(z_C)`. `delta_C` ends with `LN → Linear₀` (exact `0` at step 0) | v3 |
