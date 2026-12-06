@@ -111,9 +111,10 @@ def _(mo):
 
 @app.cell
 def images(device, images_button, mo, root, storage):
-    mo.stop(not images_button.value, mo.md("_Press **Ensure images** (downloads 1.2 GB on first use)._"))
-    from lpap.data import ImageSet, ensure_images, load_images
+    from lpap.data import IMAGES_LOCAL, ImageSet, ensure_images, load_images
 
+    cached = (root / IMAGES_LOCAL).is_file()
+    mo.stop(not cached and not images_button.value, mo.md("_Press **Ensure images** (downloads 1.2 GB on first use)._"))
     images_path = ensure_images(root, bucket=storage.images_bucket, remote=storage.images_remote)
     image_set = ImageSet(load_images(images_path), device)
     {"images": image_set.images.shape[0], "train": image_set.train.numel(), "validation": image_set.validation.numel()}

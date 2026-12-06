@@ -8,6 +8,7 @@ data/
 checkpoints/
 logs/
 secrets.toml
+.molab.env
 *.egg-info/
 lpap_root/
 __marimo__/

@@ -24,21 +24,27 @@
 ## molab operational rules (strict — account ban risk)
 
 - **Foreground notebook cells only:** NEVER launch background scripts, daemons, or detached processes on molab. All training runs in the foreground notebook cell (`notebooks/molab.py`) via `lpap.runtime.run.run`.
-- **Keep `/marimo` clean:** Put datasets, checkpoints, logs, and caches in `/tmp/lpap_root` (or HF `ArtifactStore`), never in the persistent `/marimo` workspace.
+- **Keep `/marimo` clean:** Put datasets, checkpoints, logs, and caches in `/tmp/lpap` (or HF `ArtifactStore`), never in the persistent `/marimo` workspace.
 - **Session limits:** Keep batches well under the 12h session limit (`<= 6h` per batch), take a break between long batches, start a fresh session per long batch, and never auto-chain long batches.
 - **Secrets:** Never print or log secret values (`HF_TOKEN`, `TOCSIN_*`, pair tokens). Push secrets via `scripts/molab/inject-secrets.sh`.
 
 ## Pairing & helper scripts
 
-All remote molab operations use the thin wrappers in `scripts/molab/` (requires `MOLAB_URL` and `MOLAB_TOKEN_FILE` exported):
+All remote molab operations use the thin wrappers in `scripts/molab/`. On a new pairing session, save `MOLAB_URL` and `MOLAB_TOKEN` (or `MOLAB_TOKEN_FILE`) into gitignored `.molab.env` (`chmod 600`) once — `scripts/molab/lib.sh` auto-loads it while letting explicit env vars override.
 
-- `scripts/molab/sync.sh` — push `notebooks/molab.py` (or `--hot` to hot-install `matovitch/lpap_v3@main`).
+**Safe while a training cell is running (read-only server REST API — never touches the kernel):**
+- `scripts/molab/status.sh [--json]` — inspect live run status, GPU stats, and latest metrics.
+- `scripts/molab/fetch.sh <remote_path> [local_path|-]` — download text or binary files (e.g., `runs/phase2-s1/log.sqlite`, `runs/phase2-s1/gallery.png`; relative paths resolve under `/tmp/lpap`).
+- `scripts/molab/interrupt.sh [--wait [timeout_s]]` — cleanly interrupt a running cell via `/api/kernel/interrupt` (triggers `KeyboardInterrupt` so `runtime.run` saves & uploads).
+- `scripts/molab/watch.sh <run>` — poll `status.sh` locally until done and send a tocsin alert.
+- `pixi run python scripts/review.py <run_prefix> [metrics...]` — pull logs/galleries from HF locally.
+
+**Kernel commands (ONLY when idle — never call while training; `exec.sh` enforces this):**
+- `scripts/molab/sync.sh [--reinstall | --hot [cell ...]]` — push `notebooks/molab.py` cell edits (with `--hot`, reinstall `matovitch/lpap_v3@main` and purge `lpap.*` in-place).
 - `scripts/molab/inject-secrets.sh` — inject `secrets.toml` into the molab session without printing values.
-- `scripts/molab/press.sh <button>` — press a notebook run button (`phase1_button`, `phase2_button`, etc.).
-- `scripts/molab/status.sh [run]` — inspect live run status & recent validation metrics.
-- `scripts/molab/watch.sh <run>` — poll status until done.
-- `scripts/molab/exec.sh <code_or_file>` — execute a small inspection snippet in the live kernel.
-- `pixi run python scripts/review.py <run_prefix> [metrics...]` — pull logs/galleries from HF locally (never touches molab).
+- `scripts/molab/press.sh <button> [json_value] [cell_name]` — press a notebook run button (`phase1_button`, `phase2_button`, etc.).
+- `scripts/molab/toast.sh [title] <description> [kind]` — show a toast in the notebook UI.
+- `scripts/molab/exec.sh -c '<code>' | <file>` — execute a small inspection snippet via `marimo pair execute` (note: this marimo CLI has `marimo pair execute`, not `marimo pair list`; session IDs come from `/api/home/running_notebooks` via `lib.sh`).
 
 ## Local verification before pushing
 
