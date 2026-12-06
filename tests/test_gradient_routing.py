@@ -126,7 +126,7 @@ def test_phase3b_and_phase4_gradient_routing() -> None:
         gallery_samples=4,
         run=_tiny_run(),
     )
-    task3b = Phase3bTask(model, cfg3b_no_ce, dataset, device=torch.device("cpu"), use_triton=False)
+    task3b = Phase3bTask(model, cfg3b_no_ce, dataset, from_scratch=True, device=torch.device("cpu"), use_triton=False)
     loss3b, _ = task3b.compute_batch_loss(signals)
     loss3b.backward()
 

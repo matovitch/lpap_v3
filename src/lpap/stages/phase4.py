@@ -39,6 +39,7 @@ from lpap.stages._common import (
     resolve_configs,
     set_lr,
     support_entropy,
+    verify_model_match,
     write_signal_gallery,
 )
 
@@ -77,6 +78,7 @@ class Phase4Task:
         device: torch.device,
         use_triton: bool = True,
     ) -> None:
+        verify_model_match(phase3b_weights, model, label="phase3b checkpoint")
         self.model = model
         self.config = config
         self.dataset = dataset
@@ -250,20 +252,23 @@ class Phase4Task:
                 columns.append(self.renderer(energy))
         write_signal_gallery(path, columns, self.dataset)
 
+    def _raw_weights(self) -> dict[str, Any]:
+        return {
+            "stage": "phase4",
+            "model": to_dict(self.model),
+            "energizer": {k: v.detach().cpu().clone() for k, v in self.energizer.state_dict().items()},
+            "resolvers": {k: v.detach().cpu().clone() for k, v in self.resolvers.state_dict().items()},
+            "restorers": {k: v.detach().cpu().clone() for k, v in self.restorers.state_dict().items()},
+            "renderer": {k: v.detach().cpu().clone() for k, v in self.renderer.state_dict().items()},
+        }
+
     def weights(self) -> dict[str, Any]:
         with eval_context(self.trainable_modules, self.optimizer):
-            return {
-                "stage": "phase4",
-                "model": to_dict(self.model),
-                "energizer": {k: v.cpu() for k, v in self.energizer.state_dict().items()},
-                "resolvers": {k: v.cpu() for k, v in self.resolvers.state_dict().items()},
-                "restorers": {k: v.cpu() for k, v in self.restorers.state_dict().items()},
-                "renderer": {k: v.cpu() for k, v in self.renderer.state_dict().items()},
-            }
+            return self._raw_weights()
 
     def state_dict(self) -> dict[str, Any]:
         return {
-            "weights": self.weights(),
+            "weights": self._raw_weights(),
             "optimizer": self.optimizer.state_dict(),
             "step_count": self.step_count,
             "rng": self.rng.get_state(),
@@ -271,6 +276,7 @@ class Phase4Task:
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
         w = state["weights"]
+        verify_model_match(w, self.model, label="phase4 resume checkpoint")
         self.resolvers.load_state_dict(w["resolvers"])
         self.restorers.load_state_dict(w["restorers"])
         self.renderer.load_state_dict(w["renderer"])

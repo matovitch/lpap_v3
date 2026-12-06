@@ -1,9 +1,10 @@
 # Glossary (`lpap_v3` terminology contract)
 
 Goal: one name per concept, unambiguous without context, used in code and
-docs. Existing `lpap_v2` terms come from [`FOUNDATION.md`](../FOUNDATION.md)
-§1–2; where `v3` changes symbol letters (`x` for raw signal, `e` for energy),
-the mapping is noted explicitly.
+docs. Foundational contracts live in [`FOUNDATION.md`](FOUNDATION.md) and the
+v3 architecture spec in [`DESIGN.md`](DESIGN.md); where `v3` changes symbol
+letters from `lpap_v2` (`x` for raw signal, `e` for energy), the mapping is
+noted explicitly.
 
 ## Signals and spaces
 

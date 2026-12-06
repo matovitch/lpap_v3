@@ -20,7 +20,7 @@ from lpap.pca import PCATeacher
 from lpap.resmlp import LifterStack, ResMLP
 from lpap.resolver import Resolver
 from lpap.runtime import checkpoint
-from lpap.runtime.config import ModelConfig, StorageConfig, load_model, load_storage
+from lpap.runtime.config import ConfigError, ModelConfig, StorageConfig, from_dict, load_model, load_storage, to_dict
 from lpap.runtime.hub import ArtifactStore
 from lpap.runtime.run import BEST
 from lpap.surrogate import Surrogate
@@ -128,8 +128,29 @@ def extract_weights(payload: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
-def load_pca_teacher(store: ArtifactStore, source: str | Path, device: torch.device) -> PCATeacher:
+def verify_model_match(payload: dict[str, Any], model: ModelConfig, *, label: str) -> None:
+    """Ensure a checkpoint's embedded ``model`` config matches the current ``ModelConfig``."""
+    raw = payload.get("model")
+    if raw is None:
+        raise ConfigError(f"{label} is missing embedded 'model' config")
+    saved = from_dict(ModelConfig, raw)
+    if saved != model:
+        cur = to_dict(model)
+        prev = to_dict(saved)
+        diffs = [k for k in cur if cur[k] != prev.get(k)]
+        raise ConfigError(f"{label} model config mismatch on {diffs}: checkpoint={prev}, current={cur}")
+
+
+def load_pca_teacher(
+    store: ArtifactStore,
+    source: str | Path,
+    device: torch.device,
+    *,
+    model: ModelConfig | None = None,
+) -> PCATeacher:
     payload = fetch_checkpoint(store, source, default_file=PCA_FILE)
+    if model is not None:
+        verify_model_match(payload, model, label=f"PCA checkpoint {source!r}")
     pca_data = payload["pca"] if "pca" in payload else payload
     return PCATeacher.from_payload(pca_data, device=device)
 

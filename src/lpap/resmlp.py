@@ -29,7 +29,7 @@ class PreNormResMLPBlock(nn.Module):
         nn.init.zeros_(self.fc2.bias)
 
     def forward(self, hidden: Float[torch.Tensor, "batch d"]) -> Float[torch.Tensor, "batch d"]:
-        return hidden + self.fc2(self.act(self.fc1(self.norm(hidden))))
+        return hidden.float() + self.fc2(self.act(self.fc1(self.norm(hidden)))).float()
 
 
 class ResMLP(nn.Module):
@@ -72,11 +72,11 @@ class ResMLP(nn.Module):
             self.out_head = None
 
     def forward(self, x: Float[torch.Tensor, "batch d_in"]) -> Float[torch.Tensor, "batch d_model"]:
-        hidden = self.input_proj(x) if self.input_proj is not None else x
+        hidden = self.input_proj(x).float() if self.input_proj is not None else x.float()
         for block in self.blocks:
             hidden = block(hidden)
         if self.out_norm is not None and self.out_head is not None:
-            return self.out_head(self.out_norm(hidden))
+            return self.out_head(self.out_norm(hidden)).float()
         return hidden
 
 

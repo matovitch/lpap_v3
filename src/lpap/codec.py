@@ -58,17 +58,18 @@ def frontend(
     geometry: PairGeometry,
     logits: Float[torch.Tensor, "batch c classes"] | None = None,
 ) -> ResolverInputs:
-    """Exact code as resolver inputs (§3.2).
+    """Exact code as resolver inputs (§3.2), kept in fp32.
 
     Forward: ``a = e[i*]``, ``w = one_hot(d*)``. ``a`` always has its direct
     gradient at the winning coordinate. With ``logits``, ``a`` and ``w`` also
     carry the categorical straight-through gradient into the logits.
     """
-    choice = F.one_hot(code.local_classes, geometry.class_count).to(tokens.dtype)
+    tokens_f = tokens.float()
+    choice = F.one_hot(code.local_classes, geometry.class_count).float()
     if logits is not None:
-        soft = torch.softmax(logits, dim=-1).to(tokens.dtype)
+        soft = torch.softmax(logits.float(), dim=-1)
         choice = choice + (soft - soft.detach())
-    amplitudes = (choice * visible_candidates(tokens, geometry.k_max)).sum(-1)
+    amplitudes = (choice * visible_candidates(tokens_f, geometry.k_max)).sum(-1)
     dib_weights = choice.unflatten(-1, (geometry.k_max, geometry.probe_count)).sum(-1)
     return ResolverInputs(amplitudes, dib_weights, code.dibs)
 
@@ -78,16 +79,14 @@ def decoded_energy(
     probe_logits: Float[torch.Tensor, "batch c p"],
     geometry: PairGeometry,
 ) -> Float[torch.Tensor, "batch n"]:
-    """Soft scatter over the resolver's probe distribution (§3.3).
+    """Soft scatter over the resolver's probe distribution (§3.3), computed in fp32.
 
     Forward scatters ``a_b · softmax(ℓ_b)_p`` to ``s(b, d*_b, p)`` (exact expectation
     under the resolver posterior). Backward is plain autograd through ``a``, ``ℓ``, and ``w``.
     """
-    amplitudes = inputs.amplitudes
+    amplitudes = inputs.amplitudes.float()
     batch = amplitudes.shape[0]
-    probe_probs = torch.softmax(probe_logits.float(), dim=-1).to(amplitudes.dtype)
-    mass = (
-        inputs.dib_weights.unsqueeze(-1).to(amplitudes.dtype) * probe_probs.unsqueeze(-2) * amplitudes[:, :, None, None]
-    )
+    probe_probs = torch.softmax(probe_logits.float(), dim=-1)
+    mass = inputs.dib_weights.float().unsqueeze(-1) * probe_probs.unsqueeze(-2) * amplitudes[:, :, None, None]
     sites = geometry.candidate_sources().flatten().expand(batch, -1)
     return amplitudes.new_zeros(batch, geometry.value_count).scatter_add(1, sites, mass.flatten(1))

@@ -42,6 +42,7 @@ from lpap.stages._common import (
     set_lr,
     slice_exact_code,
     support_entropy,
+    verify_model_match,
     write_signal_gallery,
 )
 
@@ -342,22 +343,25 @@ class Phase2Task:
                 columns.append(self.renderer(e_ll))
         write_signal_gallery(path, columns, self.dataset)
 
+    def _raw_weights(self) -> dict[str, Any]:
+        return {
+            "stage": "phase2",
+            "model": to_dict(self.model),
+            "pca": self.pca.to_payload(),
+            "lifters": {k: v.detach().cpu().clone() for k, v in self.lifters.state_dict().items()},
+            "surrogates": {k: v.detach().cpu().clone() for k, v in self.surrogates.state_dict().items()},
+            "resolvers": {k: v.detach().cpu().clone() for k, v in self.resolvers.state_dict().items()},
+            "restorers": {k: v.detach().cpu().clone() for k, v in self.restorers.state_dict().items()},
+            "renderer": {k: v.detach().cpu().clone() for k, v in self.renderer.state_dict().items()},
+        }
+
     def weights(self) -> dict[str, Any]:
         with eval_context(self.trainable_modules, self.optimizer):
-            return {
-                "stage": "phase2",
-                "model": to_dict(self.model),
-                "pca": self.pca.to_payload(),
-                "lifters": {k: v.cpu() for k, v in self.lifters.state_dict().items()},
-                "surrogates": {k: v.cpu() for k, v in self.surrogates.state_dict().items()},
-                "resolvers": {k: v.cpu() for k, v in self.resolvers.state_dict().items()},
-                "restorers": {k: v.cpu() for k, v in self.restorers.state_dict().items()},
-                "renderer": {k: v.cpu() for k, v in self.renderer.state_dict().items()},
-            }
+            return self._raw_weights()
 
     def state_dict(self) -> dict[str, Any]:
         return {
-            "weights": self.weights(),
+            "weights": self._raw_weights(),
             "optimizer": self.optimizer.state_dict(),
             "step_count": self.step_count,
             "rng": self.rng.get_state(),
@@ -365,6 +369,7 @@ class Phase2Task:
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
         w = state["weights"]
+        verify_model_match(w, self.model, label="phase2 resume checkpoint")
         self.lifters.load_state_dict(w["lifters"])
         self.surrogates.load_state_dict(w["surrogates"])
         self.resolvers.load_state_dict(w["resolvers"])
@@ -393,7 +398,7 @@ def train(
     model, storage = resolve_configs(model_overrides, storage_overrides)
     config = load(Phase2Config, "phase2", overrides)
     store = make_store(root, storage, upload=upload)
-    pca = load_pca_teacher(store, pca_source, device)
+    pca = load_pca_teacher(store, pca_source, device, model=model)
     dataset = load_dataset(root, model, storage, device, images_path=images_path)
     task = Phase2Task(model, config, dataset, pca, device=device)
     return run_loop(

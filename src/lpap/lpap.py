@@ -129,8 +129,8 @@ def exact_code(
     *,
     use_triton: bool = True,
 ) -> ExactCode:
-    """Exact LPAP code of detached energies for one pair."""
-    tokens = geometry.fold(values.detach())
+    """Exact LPAP code of detached energies for one pair, always evaluated in fp32."""
+    tokens = geometry.fold(values.detach().float())
     result = lpap_tokens(tokens, k_max=geometry.k_max, use_triton=use_triton)
     sources = geometry.source_indices(result.dibs, result.probes)
     return ExactCode(

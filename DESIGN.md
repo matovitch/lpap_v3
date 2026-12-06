@@ -1,10 +1,10 @@
 # lpap_v3: progressive compression before the abrupt one
 
 Clean design spec for the `lpap_v3` reboot (also visualized in
-[`lpap_v3_architecture.html`](lpap_v3_architecture.html)). The original raw
-brainstorm, kept verbatim as history, is in
-[`lpap_v3-progressive-energy-idea.md`](lpap_v3-progressive-energy-idea.md).
-Terminology contract: [`glossary.md`](glossary.md).
+[`docs/lpap_v3_architecture.html`](docs/lpap_v3_architecture.html)).
+Foundational invariants, gradient routing, and runtime contract:
+[`FOUNDATION.md`](FOUNDATION.md). Terminology contract:
+[`GLOSSARY.md`](GLOSSARY.md).
 
 ## Notation & `FOUNDATION.md` mapping
 
@@ -45,7 +45,7 @@ coordinates ordered by descending variance.
 
 Compute bit-matched rung widths `C_eff` accounting for LPAP's empirical dib
 entropy `H(dib) ≈ 2.39 / 2.47 / 2.28` bits/slot (measured on `N(0,1)` inputs)
-at 16-bit floats:
+assuming 16-bit serialized float amplitudes (`fp16` / `bf16` wire format):
 
     C_eff ≈ C · (16 + H(dib)) / 16   →   147.1 / 295.5 / 585.0
 
@@ -128,8 +128,9 @@ params/block, zero-init residual outputs):
 - `delta_256`, `delta_512`, and `delta_ll` (`d_in → 1024`) use a learned input
   projection, residual blocks, and a zero-init output head
   (`LayerNorm → Linear₀(1024 → 1024)`) with no raw skip into `e_C`, so every
-  `delta_C` starts at exact `0` at step 0 while keeping full gradients through
-  its blocks.
+  `delta_C` starts at exact `0` at step 0 (`Linear₀` receives nonzero gradients
+  immediately on step 0, and from step 1 onward gradients flow through the full
+  block stack).
 - Tapered lifter stack (~47M total): `lift_128` 4 blks (~17M), `delta_256` 3
   blks + `Linear₀` (~14M), `delta_512` 2 blks + `Linear₀` (~10M), `delta_ll`
   1 blk + `Linear₀` (~6M).
@@ -196,6 +197,15 @@ zero selection drift, cleans up any residual train/inference mismatch).
   (unit tests on PCA/RMS/shapes/zero-init/gradient routing → 1-batch overfit &
   grad-norm audit → short smoke run inspecting `energy_mean`/`energy_std`,
   `surrogate_weighted_acc`, `probe_weighted_acc`, and per-tier MSEs).
+- **Precision contract (fp32 energy & LPAP codes under bf16 autocast):**
+  MLP/Transformer GEMMs run under `torch.amp.autocast("cuda", dtype=torch.bfloat16)`,
+  while `ResMLP` / `LifterStack` keep their residual streams and outputs in
+  **fp32**, and `exact_code`, `frontend`, and `decoded_energy` always operate in
+  **fp32**. This prevents bf16 rounding from flipping discrete LPAP bucket
+  selections across autocast vs fp32 evaluation, while preserving bf16
+  tensor-core throughput on the dense linear and attention layers. (The 16-bit
+  figure in `C_eff ≈ C · (16 + H(dib)) / 16` refers only to serialized
+  wire-format amplitudes.)
 - **Diagnostics:** log the usual metrics plus `energy_mean` and `energy_std`
   per prefix `e_C` (since energy is unanchored). Keep a short surrogate/resolver
   warm-up fallback in mind if early Phase 2 runs show noisy STE gradients.

@@ -37,6 +37,7 @@ from lpap.stages._common import (
     maybe_compile,
     resolve_configs,
     set_lr,
+    verify_model_match,
 )
 
 
@@ -49,6 +50,7 @@ class Phase3aConfig:
     min_lr_ratio: float
     weight_decay: float
     grad_clip: float
+    ce_weight_power: float
     validation_batches: int
     seed: int
     compile: bool
@@ -71,6 +73,7 @@ class Phase3aTask:
         device: torch.device,
         use_triton: bool = True,
     ) -> None:
+        verify_model_match(phase2_weights, model, label="phase2 checkpoint")
         self.model = model
         self.config = config
         self.dataset = dataset
@@ -189,7 +192,7 @@ class Phase3aTask:
                             resolver=self.resolvers[name],
                             restorer=self.restorers[name],
                             renderer=self.renderer,
-                            ce_weight_power=2.0,
+                            ce_weight_power=self.config.ce_weight_power,
                             use_triton=self.use_triton,
                         )
                         tier_recs.append(tier_m["rec"])
@@ -203,24 +206,29 @@ class Phase3aTask:
                     totals[key] = totals.get(key, 0.0) + float(val.item()) / batches
         return totals
 
+    def _raw_weights(self) -> dict[str, Any]:
+        return {
+            "stage": "phase3a",
+            "model": to_dict(self.model),
+            "energizer": {k: v.detach().cpu().clone() for k, v in self.energizer.state_dict().items()},
+        }
+
     def weights(self) -> dict[str, Any]:
         with eval_context(self.trainable_modules, self.optimizer):
-            return {
-                "stage": "phase3a",
-                "model": to_dict(self.model),
-                "energizer": {k: v.cpu() for k, v in self.energizer.state_dict().items()},
-            }
+            return self._raw_weights()
 
     def state_dict(self) -> dict[str, Any]:
         return {
-            "weights": self.weights(),
+            "weights": self._raw_weights(),
             "optimizer": self.optimizer.state_dict(),
             "step_count": self.step_count,
             "rng": self.rng.get_state(),
         }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
-        self.energizer.load_state_dict(state["weights"]["energizer"])
+        w = state["weights"]
+        verify_model_match(w, self.model, label="phase3a resume checkpoint")
+        self.energizer.load_state_dict(w["energizer"])
         self.optimizer.load_state_dict(state["optimizer"])
         self.step_count = int(state["step_count"])
         self.rng.set_state(state["rng"])

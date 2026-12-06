@@ -42,12 +42,26 @@ class ModelConfig:
     pairs: tuple[PairSpec, ...]
 
     def __post_init__(self) -> None:
+        if not self.pairs:
+            raise ConfigError("pairs must not be empty")
         if len(self.rung_widths) != len(self.pairs):
             raise ConfigError("rung_widths length must match pairs length")
+        if self.rung_widths[-1] != self.value_count:
+            raise ConfigError(f"rung_widths[-1] must equal value_count={self.value_count}, got {self.rung_widths[-1]}")
+        if any(a <= 0 or a >= b for a, b in zip(self.rung_widths, self.rung_widths[1:], strict=False)):
+            raise ConfigError(f"rung_widths must be strictly increasing positive integers, got {self.rung_widths}")
+        if self.pairs[-1].bucket_count != self.value_count or self.pairs[-1].k_max != 1:
+            raise ConfigError(
+                f"last pair must be lossless (bucket_count={self.value_count}, k_max=1), got {self.pairs[-1]}"
+            )
+        for spec in self.pairs[:-1]:
+            if spec.bucket_count >= self.value_count or self.value_count % spec.bucket_count != 0:
+                raise ConfigError(
+                    f"non-final pair {spec.name!r} must be lossy and divide value_count={self.value_count}"
+                )
         if len(self.lifter_blocks) != len(self.pairs):
             raise ConfigError("lifter_blocks length must match pairs length")
-        lossy_count = sum(1 for spec in self.pairs if spec.bucket_count != self.value_count)
-        if len(self.restorer_blocks) != lossy_count:
+        if len(self.restorer_blocks) != len(self.pairs) - 1:
             raise ConfigError("restorer_blocks length must match number of lossy pairs")
         if self.resmlp.d_model != self.value_count:
             raise ConfigError("resmlp.d_model must equal value_count")

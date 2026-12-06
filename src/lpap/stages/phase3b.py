@@ -41,6 +41,7 @@ from lpap.stages._common import (
     resolver_inputs_detached,
     set_lr,
     support_entropy,
+    verify_model_match,
     write_signal_gallery,
 )
 
@@ -78,9 +79,21 @@ class Phase3bTask:
         *,
         phase2_weights: dict[str, Any] | None = None,
         phase3a_weights: dict[str, Any] | None = None,
+        from_scratch: bool = False,
         device: torch.device,
         use_triton: bool = True,
     ) -> None:
+        if not from_scratch and (phase2_weights is None or phase3a_weights is None):
+            raise ValueError(
+                "Phase3bTask requires both phase2_weights and phase3a_weights unless from_scratch=True is explicitly set"
+            )
+        if from_scratch and (phase2_weights is not None or phase3a_weights is not None):
+            raise ValueError("Phase3bTask with from_scratch=True cannot also receive phase2_weights or phase3a_weights")
+        if phase2_weights is not None:
+            verify_model_match(phase2_weights, model, label="phase2 checkpoint")
+        if phase3a_weights is not None:
+            verify_model_match(phase3a_weights, model, label="phase3a checkpoint")
+
         self.model = model
         self.config = config
         self.dataset = dataset
@@ -286,21 +299,24 @@ class Phase3bTask:
                 columns.append(self.renderer(energy))
         write_signal_gallery(path, columns, self.dataset)
 
+    def _raw_weights(self) -> dict[str, Any]:
+        return {
+            "stage": "phase3b",
+            "model": to_dict(self.model),
+            "energizer": {k: v.detach().cpu().clone() for k, v in self.energizer.state_dict().items()},
+            "surrogates": {k: v.detach().cpu().clone() for k, v in self.surrogates.state_dict().items()},
+            "resolvers": {k: v.detach().cpu().clone() for k, v in self.resolvers.state_dict().items()},
+            "restorers": {k: v.detach().cpu().clone() for k, v in self.restorers.state_dict().items()},
+            "renderer": {k: v.detach().cpu().clone() for k, v in self.renderer.state_dict().items()},
+        }
+
     def weights(self) -> dict[str, Any]:
         with eval_context(self.trainable_modules, self.optimizer):
-            return {
-                "stage": "phase3b",
-                "model": to_dict(self.model),
-                "energizer": {k: v.cpu() for k, v in self.energizer.state_dict().items()},
-                "surrogates": {k: v.cpu() for k, v in self.surrogates.state_dict().items()},
-                "resolvers": {k: v.cpu() for k, v in self.resolvers.state_dict().items()},
-                "restorers": {k: v.cpu() for k, v in self.restorers.state_dict().items()},
-                "renderer": {k: v.cpu() for k, v in self.renderer.state_dict().items()},
-            }
+            return self._raw_weights()
 
     def state_dict(self) -> dict[str, Any]:
         return {
-            "weights": self.weights(),
+            "weights": self._raw_weights(),
             "optimizer": self.optimizer.state_dict(),
             "step_count": self.step_count,
             "rng": self.rng.get_state(),
@@ -308,6 +324,7 @@ class Phase3bTask:
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
         w = state["weights"]
+        verify_model_match(w, self.model, label="phase3b resume checkpoint")
         self.energizer.load_state_dict(w["energizer"])
         self.surrogates.load_state_dict(w["surrogates"])
         self.resolvers.load_state_dict(w["resolvers"])
@@ -324,6 +341,7 @@ def train(
     run: str,
     phase2_source: str | Path | None = None,
     phase3a_source: str | Path | None = None,
+    from_scratch: bool = False,
     checkpoint_file: str = BEST,
     overrides: dict[str, Any] | None = None,
     model_overrides: dict[str, Any] | None = None,
@@ -333,6 +351,13 @@ def train(
     progress: ProgressFn | None = None,
     device: torch.device | None = None,
 ) -> RunResult:
+    if not from_scratch and (phase2_source is None or phase3a_source is None):
+        raise ValueError(
+            "phase3b.train requires both phase2_source and phase3a_source unless from_scratch=True is explicitly set"
+        )
+    if from_scratch and (phase2_source is not None or phase3a_source is not None):
+        raise ValueError("phase3b.train with from_scratch=True cannot also receive phase2_source or phase3a_source")
+
     root = Path(root)
     device = device or default_device()
     model, storage = resolve_configs(model_overrides, storage_overrides)
@@ -355,6 +380,7 @@ def train(
         dataset,
         phase2_weights=p2_weights,
         phase3a_weights=p3a_weights,
+        from_scratch=from_scratch,
         device=device,
     )
     return run_loop(
@@ -364,6 +390,7 @@ def train(
             "stage": "phase3b",
             "model": to_dict(model),
             "phase3b": to_dict(config),
+            "from_scratch": from_scratch,
             "phase2_source": str(phase2_source) if phase2_source else None,
             "phase3a_source": str(phase3a_source) if phase3a_source else None,
         },
