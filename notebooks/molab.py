@@ -123,6 +123,7 @@ def images(device, images_button, mo, root, storage):
 
 @app.cell
 def _(mo):
+    import math as _math
     import struct as _struct
     import time as _time
 
@@ -150,7 +151,12 @@ def _(mo):
             metric = event.get("best_metric", "rec/mean")
             best = event["best"]
             best_step = event.get("best_step")
-            best_note = f"{best:.5g} @ {best_step:,}" if best_step is not None else f"{best:.5g}"
+            if not _math.isfinite(best):
+                best_note = "—"
+            elif best_step is not None:
+                best_note = f"{best:.5g} @ {best_step:,}"
+            else:
+                best_note = f"{best:.5g}"
             views = [
                 mo.md(f"**{title}**: step {event['step']:,} / {event['target']:,} — best `{metric}` = {best_note}")
             ]
@@ -300,12 +306,12 @@ def run_phase3b(device, images_path, mo, phase3b_button, progress_view, root, st
 
     p3b_result = phase3b.train(
         root,
-        run="phase3b-s0",
+        run="phase3b-s1",
         phase2_source="phase2-s1",
         phase3a_source="phase3a-s0",
         upload=store.remote,
         images_path=images_path,
-        progress=progress_view("phase3b-s0"),
+        progress=progress_view("phase3b-s1"),
         device=device,
     )
     p3b_result
