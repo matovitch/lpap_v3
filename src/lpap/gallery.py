@@ -48,7 +48,8 @@ def write_png(path: str | Path, pixels: UInt8[torch.Tensor, "height width"]) -> 
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     height, width = pixels.shape
-    raw = b"".join(b"\x00" + bytes(row) for row in pixels.contiguous().numpy())
+    padded = torch.nn.functional.pad(pixels.detach().cpu().to(torch.uint8), (1, 0), value=0)
+    raw = bytes(padded.reshape(-1).tolist())
 
     def chunk(kind: bytes, data: bytes) -> bytes:
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
