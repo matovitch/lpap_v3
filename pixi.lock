@@ -281,7 +281,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/linux-64/zlib-ng-2.3.3-hce19668_1.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/zstandard-0.25.0-py313hd42f317_6.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/zstd-1.5.7-hb78ec9c_7.conda
-      - pypi: git+https://github.com/matovitch/tocsin#6d1f84dc2a163e393b60fc3379bb2ca49c65b9b5
+      - pypi: git+https://github.com/matovitch/tocsin#810a899f06c6ddca17b7757de41ce8439e616aa9
       - pypi: ./
 packages:
 - conda: https://conda.anaconda.org/conda-forge/linux-64/_openmp_mutex-4.5-8_kmp_llvm.conda
@@ -2461,13 +2461,13 @@ packages:
 - pypi: ./
   name: lpap
   version: 3.0.0.dev0
-  sha256: ae5d1e20f7ded50d2c30bc195ef7aba6da8fd72c68d4faf1e3b85dbb11188c8c
+  sha256: 8e152e4891ba9d0895412123b89fc9f3378c8966cb0b77573937beef3f977814
   requires_dist:
   - torch>=2.8
   - jaxtyping>=0.3
   - huggingface-hub>=0.34
   - zstandard>=0.23
-  - tocsin @ git+https://github.com/matovitch/tocsin@6d1f84dc2a163e393b60fc3379bb2ca49c65b9b5
+  - tocsin @ git+https://github.com/matovitch/tocsin@810a899f06c6ddca17b7757de41ce8439e616aa9
   requires_python: '>=3.11'
 - conda: https://conda.anaconda.org/conda-forge/noarch/marimo-0.25.2-pyh5ded981_0.conda
   sha256: 30a88d3c6dbe1b08e99bed91082184781f4ceda8c2f96cb07ffde8a389e83bf0
@@ -3487,9 +3487,9 @@ packages:
   purls: []
   size: 3566806
   timestamp: 1787272857910
-- pypi: git+https://github.com/matovitch/tocsin#6d1f84dc2a163e393b60fc3379bb2ca49c65b9b5
+- pypi: git+https://github.com/matovitch/tocsin#810a899f06c6ddca17b7757de41ce8439e616aa9
   name: tocsin
-  version: 0.1.0
+  version: 0.2.0
   requires_python: '>=3.11'
 - conda: https://conda.anaconda.org/conda-forge/noarch/tomli-2.5.0-pyh5ded981_0.conda
   sha256: 93b6f517fb7adff00b62be02b798d384a1b34d0e368fdb576fb248bcb3bb9ec7

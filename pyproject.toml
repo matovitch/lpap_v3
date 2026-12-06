@@ -11,7 +11,7 @@ dependencies = [
   "jaxtyping>=0.3",
   "huggingface_hub>=0.34",
   "zstandard>=0.23",
-  "tocsin @ git+https://github.com/matovitch/tocsin@6d1f84dc2a163e393b60fc3379bb2ca49c65b9b5",
+  "tocsin @ git+https://github.com/matovitch/tocsin@810a899f06c6ddca17b7757de41ce8439e616aa9",
 ]
 
 [tool.setuptools.packages.find]
