@@ -156,6 +156,102 @@ def test_phase3b_from_scratch_guard(tmp_path: Path):
             device=torch.device("cpu"),
         )
 
+    # Mixing phase3b_weights with phase2_weights/phase3a_weights or from_scratch is rejected.
+    p3b_weights = task.weights()
+    with pytest.raises(ValueError, match="exactly one"):
+        Phase3bTask(
+            model,
+            cfg3b,
+            dataset,
+            phase3b_weights=p3b_weights,
+            from_scratch=True,
+            device=torch.device("cpu"),
+        )
+    with pytest.raises(ValueError, match="exactly one"):
+        Phase3bTask(
+            model,
+            cfg3b,
+            dataset,
+            phase2_weights=p3b_weights,
+            phase3a_weights=p3b_weights,
+            phase3b_weights=p3b_weights,
+            device=torch.device("cpu"),
+        )
+    with pytest.raises(ValueError, match="exactly one"):
+        phase3b.train(
+            tmp_path,
+            run="bad-mix",
+            phase2_source="p2",
+            phase3a_source="p3a",
+            phase3b_source="p3b",
+            upload=False,
+            device=torch.device("cpu"),
+        )
+
+
+def test_phase3b_continuation_loads_all_weights_and_checks_model(tmp_path: Path):
+    device = torch.device("cpu")
+    model_a = _base_model(d_ff=128)
+    model_b = _base_model(d_ff=192)
+    raw = torch.randint(0, 256, (48, 1, 8, 8), dtype=torch.uint8, generator=torch.Generator().manual_seed(3))
+    images_path = tmp_path / "images.pt"
+    torch.save({"images": raw}, images_path)
+
+    # Run a 2-step from-scratch Phase 3b run to produce a real best.pt checkpoint.
+    common_overrides = {
+        "batch_size": 8,
+        "learning_rate": 1e-3,
+        "warmup_steps": 1,
+        "validation_batches": 1,
+        "compile": False,
+        "gallery_samples": 2,
+        "run": {
+            "steps": 2,
+            "budget_minutes": 5.0,
+            "log_every": 1,
+            "validate_every": 2,
+            "checkpoint_every": 2,
+            "upload_every": 2,
+        },
+    }
+    phase3b.train(
+        tmp_path,
+        run="p3b-s1",
+        from_scratch=True,
+        overrides=common_overrides,
+        model_overrides=to_dict(model_a),
+        upload=False,
+        images_path=images_path,
+        device=device,
+    )
+    saved = torch.load(tmp_path / "runs" / "p3b-s1" / "best.pt", map_location="cpu", weights_only=False)["weights"]
+
+    # Continuation via Phase3bTask copies all five module families and starts at step 0.
+    cfg3b = load(Phase3bConfig, "phase3b", common_overrides)
+    cont = Phase3bTask(model_a, cfg3b, ImageSet(raw, device), phase3b_weights=saved, device=device)
+    assert cont.step_count == 0
+    for key in ("energizer", "surrogates", "resolvers", "restorers", "renderer"):
+        for name, tensor in saved[key].items():
+            assert torch.equal(cont.weights()[key][name], tensor), f"mismatch in {key}.{name}"
+
+    # Mismatched ModelConfig is rejected.
+    with pytest.raises(ConfigError, match="mismatch"):
+        Phase3bTask(model_b, cfg3b, ImageSet(raw, device), phase3b_weights=saved, device=device)
+
+    # End-to-end phase3b.train continuation from run name succeeds.
+    res = phase3b.train(
+        tmp_path,
+        run="p3b-s2",
+        phase3b_source="p3b-s1",
+        overrides=common_overrides,
+        model_overrides=to_dict(model_a),
+        upload=False,
+        images_path=images_path,
+        device=device,
+    )
+    assert res.step == 2
+    assert res.reason == "target"
+
 
 def test_checkpoint_model_config_mismatch_raises(tmp_path: Path):
     device = torch.device("cpu")

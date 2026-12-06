@@ -73,19 +73,28 @@ class Phase3bTask:
         *,
         phase2_weights: dict[str, Any] | None = None,
         phase3a_weights: dict[str, Any] | None = None,
+        phase3b_weights: dict[str, Any] | None = None,
         from_scratch: bool = False,
         device: torch.device,
     ) -> None:
-        if not from_scratch and (phase2_weights is None or phase3a_weights is None):
+        has_p2_p3a = phase2_weights is not None or phase3a_weights is not None
+        has_p3b = phase3b_weights is not None
+        modes = int(from_scratch) + int(has_p3b) + int(has_p2_p3a)
+        if modes != 1:
             raise ValueError(
-                "Phase3bTask requires both phase2_weights and phase3a_weights unless from_scratch=True is explicitly set"
+                "Phase3bTask requires exactly one initialization mode: "
+                "(phase2_weights + phase3a_weights), phase3b_weights, or from_scratch=True"
             )
-        if from_scratch and (phase2_weights is not None or phase3a_weights is not None):
-            raise ValueError("Phase3bTask with from_scratch=True cannot also receive phase2_weights or phase3a_weights")
+        if has_p2_p3a and (phase2_weights is None or phase3a_weights is None):
+            raise ValueError(
+                "Phase3bTask requires both phase2_weights and phase3a_weights unless phase3b_weights or from_scratch=True is set"
+            )
         if phase2_weights is not None:
             verify_model_match(phase2_weights, model, label="phase2 checkpoint")
         if phase3a_weights is not None:
             verify_model_match(phase3a_weights, model, label="phase3a checkpoint")
+        if phase3b_weights is not None:
+            verify_model_match(phase3b_weights, model, label="phase3b checkpoint")
 
         self.model = model
         self.config = config
@@ -102,13 +111,20 @@ class Phase3bTask:
         self.restorers = build_restorers(model, device)
         self.renderer = build_renderer(model, device)
 
-        if phase3a_weights is not None:
-            self.energizer.load_state_dict(phase3a_weights["energizer"])
-        if phase2_weights is not None:
-            self.surrogates.load_state_dict(phase2_weights["surrogates"])
-            self.resolvers.load_state_dict(phase2_weights["resolvers"])
-            self.restorers.load_state_dict(phase2_weights["restorers"])
-            self.renderer.load_state_dict(phase2_weights["renderer"])
+        if phase3b_weights is not None:
+            self.energizer.load_state_dict(phase3b_weights["energizer"])
+            self.surrogates.load_state_dict(phase3b_weights["surrogates"])
+            self.resolvers.load_state_dict(phase3b_weights["resolvers"])
+            self.restorers.load_state_dict(phase3b_weights["restorers"])
+            self.renderer.load_state_dict(phase3b_weights["renderer"])
+        else:
+            if phase3a_weights is not None:
+                self.energizer.load_state_dict(phase3a_weights["energizer"])
+            if phase2_weights is not None:
+                self.surrogates.load_state_dict(phase2_weights["surrogates"])
+                self.resolvers.load_state_dict(phase2_weights["resolvers"])
+                self.restorers.load_state_dict(phase2_weights["restorers"])
+                self.renderer.load_state_dict(phase2_weights["renderer"])
 
         self._run_energizer = maybe_compile(self.energizer, enabled=config.compile, device=device)
         self._run_surrogates = {
@@ -317,6 +333,7 @@ def train(
     run: str,
     phase2_source: str | Path | None = None,
     phase3a_source: str | Path | None = None,
+    phase3b_source: str | Path | None = None,
     from_scratch: bool = False,
     checkpoint_file: str = BEST,
     overrides: dict[str, Any] | None = None,
@@ -327,12 +344,18 @@ def train(
     progress: ProgressFn | None = None,
     device: torch.device | None = None,
 ) -> RunResult:
-    if not from_scratch and (phase2_source is None or phase3a_source is None):
+    has_p2_p3a = phase2_source is not None or phase3a_source is not None
+    has_p3b = phase3b_source is not None
+    modes = int(from_scratch) + int(has_p3b) + int(has_p2_p3a)
+    if modes != 1:
         raise ValueError(
-            "phase3b.train requires both phase2_source and phase3a_source unless from_scratch=True is explicitly set"
+            "phase3b.train requires exactly one initialization mode: "
+            "(phase2_source + phase3a_source), phase3b_source, or from_scratch=True"
         )
-    if from_scratch and (phase2_source is not None or phase3a_source is not None):
-        raise ValueError("phase3b.train with from_scratch=True cannot also receive phase2_source or phase3a_source")
+    if has_p2_p3a and (phase2_source is None or phase3a_source is None):
+        raise ValueError(
+            "phase3b.train requires both phase2_source and phase3a_source unless phase3b_source or from_scratch=True is set"
+        )
 
     root = Path(root)
     device = device or default_device()
@@ -349,6 +372,11 @@ def train(
         if phase3a_source is not None
         else None
     )
+    p3b_weights = (
+        extract_weights(fetch_checkpoint(store, phase3b_source, default_file=checkpoint_file))
+        if phase3b_source is not None
+        else None
+    )
     dataset = load_dataset(root, storage, device, images_path=images_path)
     task = Phase3bTask(
         model,
@@ -356,6 +384,7 @@ def train(
         dataset,
         phase2_weights=p2_weights,
         phase3a_weights=p3a_weights,
+        phase3b_weights=p3b_weights,
         from_scratch=from_scratch,
         device=device,
     )
@@ -369,6 +398,7 @@ def train(
             "from_scratch": from_scratch,
             "phase2_source": str(phase2_source) if phase2_source else None,
             "phase3a_source": str(phase3a_source) if phase3a_source else None,
+            "phase3b_source": str(phase3b_source) if phase3b_source else None,
         },
         run_config=config.run,
         store=store,
