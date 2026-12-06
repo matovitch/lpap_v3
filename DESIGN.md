@@ -1,0 +1,203 @@
+# lpap_v3: progressive compression before the abrupt one
+
+Clean design spec for the `lpap_v3` reboot (also visualized in
+[`lpap_v3_architecture.html`](lpap_v3_architecture.html)). The original raw
+brainstorm, kept verbatim as history, is in
+[`lpap_v3-progressive-energy-idea.md`](lpap_v3-progressive-energy-idea.md).
+Terminology contract: [`glossary.md`](glossary.md).
+
+## Notation & `FOUNDATION.md` mapping
+
+| v3 symbol | Meaning | `lpap_v2` / `FOUNDATION.md` |
+| --- | --- | --- |
+| `x ∈ ℝ^{B×N}` | raw input signal (`N = 1024`; images, embeddings, etc.) | `I` (image) |
+| `e, e_C ∈ ℝ^{B×N}` | free (unanchored) energy fed into LPAP; tokens are `e[..., G]` | `x` (`x[..., G]`) |
+| `ê ∈ ℝ^{B×N}` | scattered decoded energy from one LPAP pair | `x̂` / decoded energy |
+| `x̂, x̂_{C,C'} ∈ ℝ^{B×N}` | reconstructed signal after `restorer_C → renderer` | `Î` |
+| `C ∈ {128, 256, 512, ll}` | LPAP pair / tier subscript used on modules, prefixes, targets | pair `r` |
+| `C_eff ∈ {148, 296, 584, 1024}` | bit-matched PCA prefix width corresponding to pair `C` | — |
+| `z_128, z_256, z_512, z_ll` | disjoint RMS-normalized PCA slices (`148 / 148 / 288 / 440` dims) | — |
+
+## Motivation
+
+In `lpap_v2` the signal goes to the energy in one abrupt compression step,
+through a 1D-Hilbert `FlowField` (4 Euler steps). The resulting energy geometry
+is mostly dictated by the loss and flow dynamics rather than progressive
+compression, and S8 (`8.51 / 4.64 / 1.64` MSE ×1e-3 at `c128 / c256 / c512`)
+still trails bit-matched PCA (`6.84 / 3.95 / 1.51`).
+
+Empirical check: a 15.4M layout-agnostic ResMLP ladder AE at `148 / 296 / 584`
+ties exact PCA (`6.85 / 3.96 / 1.54`), so exact PCA already gives the same
+progressive representation in 2 seconds with zero dead dimensions.
+
+`lpap_v3` is a standalone, layout-agnostic, non-flow reboot that uses frozen
+exact PCA as a progressive teacher to shape the energy space (Phase 2), then
+distills into a single direct `energizer` and fine-tunes end-to-end on raw
+signal L2 (Phase 3, plus optional Phase 4 backend polish).
+
+## Pipeline
+
+### Phase 1: exact PCA (frozen teacher)
+
+Fit exact PCA on the training split (layout-agnostic, ~2 seconds, zero dead
+dimensions) and freeze it. Let `z = U^T (x - μ) ∈ ℝ^N` be the principal
+coordinates ordered by descending variance.
+
+Compute bit-matched rung widths `C_eff` accounting for LPAP's empirical dib
+entropy `H(dib) ≈ 2.39 / 2.47 / 2.28` bits/slot (measured on `N(0,1)` inputs)
+at 16-bit floats:
+
+    C_eff ≈ C · (16 + H(dib)) / 16   →   147.1 / 295.5 / 585.0
+
+Rounded to multiples of 4/8 for clean tensor-core alignment: **`148 / 296 / 584`**.
+Each rung `C` defines:
+- A **disjoint orthogonal coordinate slice**, each normalized by its single
+  train-split scalar RMS (`rms_C = sqrt(mean(slice^2))` over train) before
+  entering its lifter, preserving variance ordering inside each slice while
+  putting all 4 lifters on unit-RMS inputs:
+  - `z_128 = z[:148] / rms_128` (148 dims)
+  - `z_256 = z[148:296] / rms_256` (148 dims)
+  - `z_512 = z[296:584] / rms_512` (288 dims)
+  - `z_ll  = z[584:1024] / rms_ll` (440 dims)
+- A frozen raw signal-space **teacher target** built from **raw unnormalized**
+  `z`: `x_C* = μ + U[:, :C_eff] z[:C_eff]` (and raw `x` for lossless).
+
+### Phase 2: additive lifter stack + layout-agnostic LPAP (clean slate)
+
+Build a single `N`-dim energy `e_ll` (`N = 1024`) as an **additive stack** of
+tapered, layout-agnostic **lifters** over the normalized disjoint PCA slices
+(`lift_128` largest → `delta_ll` simplest):
+
+    e_128 = lift_128(z_128)
+    e_256 = e_128 + delta_256(z_256)
+    e_512 = e_256 + delta_512(z_512)
+    e_ll  = e_512 + delta_ll(z_ll)
+
+Disjoint slices prevent *coefficient-level* bypass (`delta_ll` never sees
+`z[:584]`), while the upper-triangular prefix + full-stack supervision below
+prevents higher deltas from clobbering coarser tiers in *energy space*.
+
+All LPAP backend modules are trained from a **clean slate** (no v2 warm-start),
+starting **purely joint from step 0** (keep a short surrogate/resolver warm-up
+fallback in mind if early diagnostics show noisy straight-through gradients).
+We drop the ODE/flow formulation: `restorer_C`, shared `renderer`, and Phase 3's
+`energizer` are **direct Pre-Norm ResMLPs** (1 pass instead of 4 Euler steps).
+With no 2D/1D convolutions or positional bias, the entire pipeline is
+**layout-agnostic / signal-agnostic** (applicable to images, audio frames, or
+LLM token embeddings — note that `Linear` projections and the fixed lane table
+`G` remain coordinate-indexed, not strictly permutation-equivariant).
+
+**Deterministic upper-triangular sublosses (10 passes, per-tier equal weight):**
+For every tier `C` and every prefix `e_{C'}` with `C' ≥ C`, run `e_{C'}`
+through tier `C`'s chain (`surrogate_C → LPAP_C → resolver_C → restorer_C →
+shared renderer`; lossless skips LPAP/restorer and goes `e_ll → renderer`) and
+grade against `x_C*`:
+
+- `LPAP_128` on `{e_128, e_256, e_512, e_ll}` → mean of 4 losses vs `x_128*` (effective weight `1/16` each)
+- `LPAP_256` on `{e_256, e_512, e_ll}` → mean of 3 losses vs `x_256*` (effective weight `1/12` each)
+- `LPAP_512` on `{e_512, e_ll}` → mean of 2 losses vs `x_512*` (effective weight `1/8` each)
+- `lossless` on `{e_ll}` → 1 loss vs raw `x` (effective weight `1/4`)
+
+**Explicit loss & gradient contract:**
+
+    L_p2 = (1/4) · Σ_{C ∈ {128,256,512,ll}} mean_{C' ≥ C} MSE(x̂_{C,C'}, x_C*)
+         + Σ_{C ∈ {128,256,512}} mean_{C' ≥ C} [ λ_s · CE_a2(surrogate_C, e_{C'})
+                                               + λ_d · CE_a2(resolver_C, e_{C'}) ]
+
+- Exact `FOUNDATION §3` straight-through gradient routing from `lpap_v2`:
+  exact LPAP forward (`a, d, b_idx` from `lpap_triton`), `surrogate_through` and
+  `resolver_through` evaluated with detached parameters for the L2 backward path,
+  while `surrogate_ce` and `probe_ce` train `surrogate_C` and `resolver_C` on
+  detached inputs/codes.
+- CE weights & hyperparams: `λ_s = λ_d = 0.05`, **`a²`-weighted** CE
+  (`ce_weight_power = 2.0`), averaged per tier across prefixes (`÷4`, `÷3`,
+  `÷2`) so every tier's `surrogate` and `resolver` receive equal CE step scale.
+- **Explicit departures from `lpap_v2` `FOUNDATION.md`:**
+  1. Direct Pre-Norm ResMLPs replace the 4-step 1D-Hilbert `FlowField`.
+  2. Energy `e_C` is left **free** (no per-sample mean anchoring).
+  3. `a²`-weighted CE (`ce_weight_power = 2.0`) and `resolver` (`rms_eps = None`,
+     `position = False`) adopted from S6–S8.
+
+**Balanced sizing (RTX 6000 96 GB, `B = 64`, `bf16`):**
+All Pre-Norm ResMLPs use `d_model = 1024`, hidden width `d_ff = 2048` (~4.2M
+params/block, zero-init residual outputs):
+- `1024 → 1024` modules (`restorer_C`, `renderer`, `energizer`) use a direct
+  identity skip across their residual blocks.
+- `lift_128` (`148 → 1024`) uses a learned `Linear(148 → 1024)` input
+  projection followed by 4 residual blocks (~17M).
+- `delta_256`, `delta_512`, and `delta_ll` (`d_in → 1024`) use a learned input
+  projection, residual blocks, and a zero-init output head
+  (`LayerNorm → Linear₀(1024 → 1024)`) with no raw skip into `e_C`, so every
+  `delta_C` starts at exact `0` at step 0 while keeping full gradients through
+  its blocks.
+- Tapered lifter stack (~47M total): `lift_128` 4 blks (~17M), `delta_256` 3
+  blks + `Linear₀` (~14M), `delta_512` 2 blks + `Linear₀` (~10M), `delta_ll`
+  1 blk + `Linear₀` (~6M).
+- Tapered per-pair `restorer_C` (`3 / 2 / 1` blks = `12.6M / 8.4M / 4.2M`,
+  ~25.2M total — heavier for `c128` with 87.5% dropped coords, lighter for
+  `c512`), alongside the LPAP-ring Transformers (`surrogate`: 12L/256d ~9.5M
+  × 3 = 28.5M, `resolver`: 8L/256d ~6.3M × 3 = 19M).
+- Shared `renderer`: 4 blks (~17M).
+- Phase 3 `energizer`: 6 blks (~25.2M).
+Phase 2 totals ~137M params (~15–25 GB VRAM at `B = 64` including the 9
+stacked Transformer passes, leaving ample headroom and fast step times).
+
+Why this replaces the earlier `judge` + `spread` design:
+- **No `judge` / Hessian:** supervising `x̂_C` directly against `x_C*`
+  eliminates the frozen encoder's null-space blind spot and avoids estimating a
+  global Gauss-Newton metric `G_C`.
+- **No `spread` loss, no `delta_ll` shortcut:** disjoint orthogonal slices +
+  deterministic prefix/full-stack supervision force every rung to carry its
+  tier's information without higher deltas clobbering coarser LPAP codes.
+
+Phase 2 still cannot beat PCA at reconstruction (it's an autoencoder of a PCA
+ladder), and that's fine: **the goal is a good energy space, not reconstruction
+quality.**
+
+### Phase 3: single energizer + raw end-to-end post-training
+
+1. **3a — Distill `energizer`:** freeze PCA and the Phase 2 lifter stack, and
+   train a single 6-block layout-agnostic `energizer(x) → e` on
+   `MSE(energizer(x), e_ll)`.
+2. **3b — Raw end-to-end fine-tune (~115M params, 4 passes/step):** discard PCA
+   and lifters; initialize `surrogate_C`, `resolver_C`, `restorer_C`, and
+   `renderer` from their Phase 2 weights; fine-tune the full system on raw
+   signal L2 with equal `1/4` tier weights (`C ∈ {128, 256, 512, ll}`) plus
+   `λ_s · CE_a2 + λ_d · CE_a2` under the same `FOUNDATION §3` routing (exact
+   LPAP forward, `surrogate_C` for backward STE):
+
+       L_p3b = (1/4) · Σ_{C ∈ {128,256,512,ll}} MSE(x̂_C, x)
+             + Σ_{C ∈ {128,256,512}} [ λ_s · CE_a2(surrogate_C, e)
+                                     + λ_d · CE_a2(resolver_C, e) ]
+
+### Phase 4 (optional): exact-LPAP backend polish
+
+Freeze `energizer` and drop `surrogate_C` completely, then run a short polish
+of `resolver_C + restorer_C + renderer` on the fixed exact LPAP codes (fast,
+zero selection drift, cleans up any residual train/inference mismatch).
+
+## First checks (empirical baselines on `valA`)
+
+1024-dim, `×1e-3` MSE (lower is better); `N(0,1)` empirical dib entropy
+`H(dib) ≈ 2.39 / 2.47 / 2.28` bits/slot:
+
+| Model | `c128` | `c256` | `c512` | `ll` | Caveat |
+| --- | --- | --- | --- | --- | --- |
+| S8 LPAP v2 (123.5k record) | `8.51` | `4.64` | `1.64` | `0.15` | LPAP-constrained (1D FlowField; mean `3.733`) |
+| Exact PCA at plain `C` (`128/256/512`) | `7.50` | `4.53` | `1.95` | `0` | Unconstrained linear; ignores dib-bit budget |
+| **Phase 1 Teacher: Exact PCA at `C_eff` (`148/296/584`)** | `6.84` | `3.95` | `1.51` | `0` | Unconstrained bit-matched ceiling (Phase 2 target) |
+| Indep-Dec ResMLP Ladder AE (`148/296/584`, 15.4M) | `6.85` | `3.96` | `1.54` | — | Unconstrained nonlinear; ties exact PCA |
+| Layout-agnostic Linear Top-`C` AE (`128/256/512/ll`) | `4.73` | `2.30` | `0.54` | `0.01` | **Oracle reference:** gets exact binary support mask free (not deployable without transmitting mask) |
+
+## Implementation & bring-up notes
+
+- **No single-energizer ablation:** v3 goes straight to the full 10-pass lifter
+  stack ("big bang"), **staged for bug-free bring-up** before long GPU runs
+  (unit tests on PCA/RMS/shapes/zero-init/gradient routing → 1-batch overfit &
+  grad-norm audit → short smoke run inspecting `energy_mean`/`energy_std`,
+  `surrogate_weighted_acc`, `probe_weighted_acc`, and per-tier MSEs).
+- **Diagnostics:** log the usual metrics plus `energy_mean` and `energy_std`
+  per prefix `e_C` (since energy is unanchored). Keep a short surrogate/resolver
+  warm-up fallback in mind if early Phase 2 runs show noisy STE gradients.
+- **Schedules:** finalize Phase 2 / 3a / 3b / 4 step counts, LR, and warmup
+  schedules once bring-up throughput on RTX 6000 is measured.

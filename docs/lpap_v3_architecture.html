@@ -1,0 +1,1318 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>lpap_v3 — Architecture & Gradient Contract Alignment</title>
+<style>
+  :root {
+    --bg: #0f1218;
+    --surface: #171c26;
+    --surface-2: #1f2634;
+    --border: #2c364a;
+    --text: #e6ecf5;
+    --muted: #93a1b8;
+    --accent: #58a6ff;
+    --teal: #2dd4bf;
+    --amber: #f59e0b;
+    --coral: #fb7185;
+    --purple: #a78bfa;
+    --green: #4ade80;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    line-height: 1.5;
+    font-size: 14px;
+  }
+
+  header {
+    position: sticky;
+    top: 0;
+    z-index: 50;
+    background: rgba(15, 18, 24, 0.92);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+    padding: 12px 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .brand h1 {
+    font-size: 16px;
+    margin: 0;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+  .pill {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: rgba(45, 212, 191, 0.14);
+    color: var(--teal);
+    border: 1px solid rgba(45, 212, 191, 0.35);
+  }
+  .pill.amber {
+    background: rgba(245, 158, 11, 0.14);
+    color: var(--amber);
+    border-color: rgba(245, 158, 11, 0.35);
+  }
+  .pill.purple {
+    background: rgba(167, 139, 250, 0.14);
+    color: var(--purple);
+    border-color: rgba(167, 139, 250, 0.35);
+  }
+  nav {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  nav a {
+    color: var(--muted);
+    text-decoration: none;
+    font-size: 12px;
+    padding: 5px 10px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    transition: all 0.15s;
+  }
+  nav a:hover {
+    color: var(--text);
+    background: var(--surface);
+    border-color: var(--border);
+  }
+
+  main {
+    max-width: 1180px;
+    margin: 0 auto;
+    padding: 24px 24px 64px;
+    display: flex;
+    flex-direction: column;
+    gap: 28px;
+  }
+
+  section {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 22px 24px;
+  }
+  .sec-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 16px;
+  }
+  .sec-head h2 {
+    margin: 0;
+    font-size: 17px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .sec-num {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--accent);
+    background: rgba(88, 166, 255, 0.12);
+    border: 1px solid rgba(88, 166, 255, 0.3);
+    padding: 2px 7px;
+    border-radius: 6px;
+  }
+  .sec-sub {
+    color: var(--muted);
+    font-size: 13px;
+    margin: 4px 0 0;
+  }
+
+  .invariants {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 16px;
+  }
+  .inv {
+    font-size: 12px;
+    padding: 5px 10px;
+    border-radius: 8px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    color: var(--text);
+  }
+  .inv b { color: var(--teal); font-weight: 600; }
+
+  .svg-wrap {
+    width: 100%;
+    overflow-x: auto;
+    background: #12161f;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px;
+  }
+  svg { display: block; margin: 0 auto; }
+
+  /* Two-column layout for Phase 2 stack + matrix */
+  .grid-2 {
+    display: grid;
+    grid-template-columns: 1.15fr 1fr;
+    gap: 18px;
+    align-items: start;
+  }
+  @media (max-width: 920px) {
+    .grid-2 { grid-template-columns: 1fr; }
+  }
+
+  .card {
+    background: #12161f;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px;
+  }
+  .card h3 {
+    margin: 0 0 10px;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  /* Interactive 4x4 upper-triangular matrix */
+  .matrix {
+    width: 100%;
+    border-collapse: separate;
+    border-spacing: 6px;
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+  .matrix th {
+    color: var(--muted);
+    font-weight: 600;
+    padding: 6px 4px;
+    text-align: center;
+  }
+  .matrix th.row-hdr {
+    text-align: right;
+    padding-right: 10px;
+    white-space: nowrap;
+  }
+  .matrix td {
+    border-radius: 8px;
+    text-align: center;
+    padding: 10px 6px;
+    transition: transform 0.12s, border-color 0.12s, background 0.12s;
+  }
+  .matrix td.na {
+    background: rgba(44, 54, 74, 0.25);
+    color: #4b5873;
+    border: 1px dashed #263043;
+  }
+  .matrix td.active-cell {
+    background: rgba(88, 166, 255, 0.10);
+    border: 1px solid rgba(88, 166, 255, 0.35);
+    color: var(--text);
+    cursor: pointer;
+  }
+  .matrix td.active-cell:hover {
+    background: rgba(88, 166, 255, 0.22);
+    border-color: var(--accent);
+    transform: translateY(-1px);
+  }
+  .matrix td.active-cell.selected {
+    background: rgba(45, 212, 191, 0.22);
+    border: 1.5px solid var(--teal);
+    box-shadow: 0 0 0 2px rgba(45, 212, 191, 0.2);
+  }
+  .matrix td.ll-cell {
+    background: rgba(167, 139, 250, 0.14);
+    border-color: rgba(167, 139, 250, 0.45);
+  }
+  .matrix td .w {
+    display: block;
+    font-size: 10px;
+    color: var(--muted);
+    margin-top: 2px;
+  }
+  .matrix td.selected .w { color: var(--teal); }
+  .tier-w {
+    font-size: 10px;
+    color: var(--amber);
+    display: block;
+    font-weight: 500;
+  }
+
+  .inspector {
+    margin-top: 12px;
+    padding: 12px 14px;
+    border-radius: 8px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    font-size: 12.5px;
+  }
+  .inspector code {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--teal);
+    background: rgba(45, 212, 191, 0.08);
+    padding: 1px 5px;
+    border-radius: 4px;
+  }
+  .inspector .chain {
+    margin-top: 6px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: #cdd9ed;
+    line-height: 1.6;
+  }
+
+  /* Controls for gradient diagram */
+  .btn-group {
+    display: inline-flex;
+    background: #12161f;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 3px;
+    gap: 3px;
+  }
+  .btn {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    font-size: 12px;
+    font-family: var(--sans);
+    padding: 5px 11px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: all 0.15s;
+  }
+  .btn:hover { color: var(--text); }
+  .btn.active {
+    background: var(--surface-2);
+    color: var(--text);
+    box-shadow: inset 0 0 0 1px var(--border);
+  }
+
+  .legend {
+    display: flex;
+    gap: 16px;
+    flex-wrap: wrap;
+    font-size: 12px;
+    color: var(--muted);
+    margin-top: 10px;
+    align-items: center;
+  }
+  .legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .swatch {
+    width: 20px;
+    height: 3px;
+    border-radius: 2px;
+    display: inline-block;
+  }
+  .swatch.dashed {
+    background: repeating-linear-gradient(90deg, var(--amber) 0 5px, transparent 5px 9px);
+  }
+  .swatch.sg {
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    background: rgba(251, 113, 133, 0.18);
+    border: 1px solid var(--coral);
+    color: var(--coral);
+    font-family: var(--mono);
+    font-size: 9px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* Tables */
+  table.clean {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+  }
+  table.clean th, table.clean td {
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+    text-align: left;
+  }
+  table.clean th {
+    color: var(--muted);
+    font-weight: 600;
+    font-size: 11.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+  }
+  table.clean td.num, table.clean th.num {
+    text-align: right;
+    font-family: var(--mono);
+  }
+  table.clean tr:last-child td { border-bottom: none; }
+  table.clean tr.total td {
+    font-weight: 700;
+    border-top: 1.5px solid var(--border);
+    color: var(--teal);
+  }
+
+  .bar-stack {
+    display: flex;
+    height: 22px;
+    border-radius: 6px;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    margin: 10px 0 6px;
+  }
+  .bar-seg {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: var(--mono);
+    font-size: 10px;
+    font-weight: 700;
+    color: #0b0e14;
+    white-space: nowrap;
+    overflow: hidden;
+  }
+
+  /* Baseline chart */
+  .baseline-row {
+    display: grid;
+    grid-template-columns: 230px 1fr;
+    gap: 12px;
+    align-items: center;
+    padding: 8px 0;
+    border-bottom: 1px solid rgba(44, 54, 74, 0.5);
+  }
+  .baseline-row:last-child { border-bottom: none; }
+  .baseline-name { font-size: 12.5px; font-weight: 600; }
+  .baseline-sub { font-size: 11px; color: var(--muted); }
+  .bars-3 {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 10px;
+  }
+  .mini-bar-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .mini-bar-lbl {
+    display: flex;
+    justify-content: space-between;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .mini-bar-track {
+    height: 8px;
+    background: #1f2634;
+    border-radius: 4px;
+    overflow: hidden;
+  }
+  .mini-bar-fill {
+    height: 100%;
+    border-radius: 4px;
+  }
+
+  .glossary-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    gap: 10px;
+  }
+  .g-item {
+    background: #12161f;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+  }
+  .g-term {
+    font-family: var(--mono);
+    font-size: 12.5px;
+    font-weight: 700;
+    color: var(--accent);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .g-tag {
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: var(--surface-2);
+    color: var(--muted);
+    font-weight: 500;
+  }
+  .g-tag.new {
+    color: var(--teal);
+    background: rgba(45, 212, 191, 0.12);
+  }
+  .g-desc {
+    font-size: 12px;
+    color: var(--muted);
+    margin-top: 4px;
+  }
+
+  /* SVG visibility toggles */
+  .mode-fwd .bwd-only { opacity: 0.08; }
+  .mode-bwd .fwd-only { opacity: 0.18; }
+  .fwd-only, .bwd-only { transition: opacity 0.2s; }
+
+  /* Lifter highlight */
+  .lifter-node { transition: opacity 0.2s, filter 0.2s; }
+  .lifter-dim { opacity: 0.42; }
+  .lifter-hi { filter: drop-shadow(0 0 6px rgba(45, 212, 191, 0.65)); }
+  .matrix td.active-cell { white-space: nowrap; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <h1>lpap_v3 — Architecture Alignment</h1>
+    <span class="pill">layout-agnostic</span>
+    <span class="pill amber">no flow / ODE</span>
+    <span class="pill purple">clean slate</span>
+  </div>
+  <nav>
+    <a href="#roadmap">1. Three Phases</a>
+    <a href="#phase2">2. Lifter Stack &amp; 10-Pass Grid</a>
+    <a href="#gradients">3. Gradient Routing</a>
+    <a href="#sizing">4. ResMLP &amp; VRAM</a>
+    <a href="#baselines">5. Baselines &amp; Glossary</a>
+  </nav>
+</header>
+
+<main>
+
+  <!-- SECTION 1: 3-PHASE ROADMAP -->
+  <section id="roadmap">
+    <div class="sec-head">
+      <div>
+        <h2><span class="sec-num">01</span> Three-Phase Pipeline Overview (+ Optional Phase 4 Polish)</h2>
+        <p class="sec-sub">Progressive PCA teacher → additive lifter stack shaping the energy space → single direct energizer post-trained on raw signal L2 (optional Phase 4: freeze energizer, drop surrogates, polish backend).</p>
+      </div>
+    </div>
+
+    <div class="invariants">
+      <div class="inv"><b>Signal-agnostic:</b> works on images or LLM embeddings (no 2D/1D convs, no positional bias)</div>
+      <div class="inv"><b>Direct ResMLPs:</b> 1 pass instead of 4 Euler ODE steps</div>
+      <div class="inv"><b>Free energy e<sub>C</sub>:</b> no per-sample mean anchoring</div>
+      <div class="inv"><b>Pure joint step 0:</b> no v2 warm-start (warm-up fallback only if needed)</div>
+    </div>
+
+    <div class="svg-wrap">
+      <svg viewBox="0 0 1080 305" width="100%" font-family="var(--sans)">
+        <defs>
+          <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b"/>
+          </marker>
+          <marker id="arr-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#2dd4bf"/>
+          </marker>
+          <marker id="arr-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#a78bfa"/>
+          </marker>
+        </defs>
+
+        <!-- Phase 1 container -->
+        <rect x="12" y="14" width="290" height="276" rx="10" fill="#171c26" stroke="#334155" stroke-width="1.5"/>
+        <text x="26" y="38" fill="#58a6ff" font-size="13" font-weight="700">PHASE 1 · Exact PCA (Frozen)</text>
+        <text x="26" y="54" fill="#93a1b8" font-size="11">Fit once on train split (~2s) · 0 dead dims</text>
+
+        <rect x="30" y="72" width="254" height="38" rx="7" fill="#1f2634" stroke="#475569"/>
+        <text x="157" y="90" text-anchor="middle" fill="#e6ecf5" font-size="12" font-weight="600">Raw signal x ∈ ℝ (B × 1024)</text>
+        <text x="157" y="104" text-anchor="middle" fill="#93a1b8" font-size="10" font-family="var(--mono)">z = Uᵀ(x − μ)  (descending variance)</text>
+
+        <line x1="157" y1="110" x2="157" y2="132" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr)"/>
+
+        <!-- 4 disjoint slices -->
+        <rect x="30" y="135" width="254" height="64" rx="7" fill="#12161f" stroke="#334155"/>
+        <text x="157" y="151" text-anchor="middle" fill="#93a1b8" font-size="10" font-weight="600">4 Disjoint Slices (per-slice train RMS norm)</text>
+        <rect x="38" y="160" width="44" height="30" rx="4" fill="rgba(45,212,191,0.22)" stroke="#2dd4bf"/>
+        <text x="60" y="174" text-anchor="middle" fill="#2dd4bf" font-size="10" font-weight="700" font-family="var(--mono)">z₁₂₈</text>
+        <text x="60" y="185" text-anchor="middle" fill="#93a1b8" font-size="9" font-family="var(--mono)">148</text>
+
+        <rect x="86" y="160" width="44" height="30" rx="4" fill="rgba(88,166,255,0.22)" stroke="#58a6ff"/>
+        <text x="108" y="174" text-anchor="middle" fill="#58a6ff" font-size="10" font-weight="700" font-family="var(--mono)">z₂₅₆</text>
+        <text x="108" y="185" text-anchor="middle" fill="#93a1b8" font-size="9" font-family="var(--mono)">148</text>
+
+        <rect x="134" y="160" width="64" height="30" rx="4" fill="rgba(245,158,11,0.22)" stroke="#f59e0b"/>
+        <text x="166" y="174" text-anchor="middle" fill="#f59e0b" font-size="10" font-weight="700" font-family="var(--mono)">z₅₁₂</text>
+        <text x="166" y="185" text-anchor="middle" fill="#93a1b8" font-size="9" font-family="var(--mono)">288</text>
+
+        <rect x="202" y="160" width="74" height="30" rx="4" fill="rgba(167,139,250,0.22)" stroke="#a78bfa"/>
+        <text x="239" y="174" text-anchor="middle" fill="#a78bfa" font-size="10" font-weight="700" font-family="var(--mono)">z_ll</text>
+        <text x="239" y="185" text-anchor="middle" fill="#93a1b8" font-size="9" font-family="var(--mono)">440</text>
+
+        <line x1="157" y1="199" x2="157" y2="219" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr)"/>
+
+        <rect x="30" y="222" width="254" height="52" rx="7" fill="rgba(88,166,255,0.08)" stroke="#58a6ff" stroke-dasharray="4 3"/>
+        <text x="157" y="241" text-anchor="middle" fill="#58a6ff" font-size="11.5" font-weight="700">Frozen Teacher Targets x_C*</text>
+        <text x="157" y="257" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-family="var(--mono)">x_C* = μ + U[:,:C_eff] z[:C_eff]</text>
+        <text x="157" y="269" text-anchor="middle" fill="#93a1b8" font-size="9.5">C_eff = 148, 296, 584  (+ raw x for ll)</text>
+
+        <!-- Arrows Phase 1 -> Phase 2 -->
+        <path d="M 302 165 L 340 165" stroke="#2dd4bf" stroke-width="2" marker-end="url(#arr-teal)"/>
+        <text x="321" y="156" text-anchor="middle" fill="#2dd4bf" font-size="9.5" font-family="var(--mono)">z slices</text>
+        <path d="M 302 248 L 340 248" stroke="#58a6ff" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr)"/>
+        <text x="321" y="240" text-anchor="middle" fill="#58a6ff" font-size="9.5" font-family="var(--mono)">x_C*</text>
+
+        <!-- Phase 2 container -->
+        <rect x="344" y="14" width="380" height="276" rx="10" fill="#171c26" stroke="#2dd4bf" stroke-width="1.5"/>
+        <text x="358" y="38" fill="#2dd4bf" font-size="13" font-weight="700">PHASE 2 · Lifter Stack + Clean-Slate LPAP</text>
+        <text x="358" y="54" fill="#93a1b8" font-size="11">Shapes a progressive energy space (pure joint from step 0)</text>
+
+        <rect x="362" y="72" width="344" height="58" rx="7" fill="#1f2634" stroke="#2dd4bf"/>
+        <text x="534" y="90" text-anchor="middle" fill="#e6ecf5" font-size="12" font-weight="600">Tapered Additive Lifter Stack (4 → 3 → 2 → 1 blk)</text>
+        <text x="534" y="106" text-anchor="middle" fill="#2dd4bf" font-size="10.5" font-family="var(--mono)">e₁₂₈ → e₂₅₆ = e₁₂₈+Δ₂₅₆ → e₅₁₂ → e_ll</text>
+        <text x="534" y="121" text-anchor="middle" fill="#93a1b8" font-size="10">all prefixes ∈ ℝ (B×1024), left free (unanchored)</text>
+
+        <line x1="534" y1="130" x2="534" y2="148" stroke="#2dd4bf" stroke-width="1.5" marker-end="url(#arr-teal)"/>
+
+        <rect x="362" y="151" width="344" height="62" rx="7" fill="#12161f" stroke="#475569"/>
+        <text x="534" y="169" text-anchor="middle" fill="#e6ecf5" font-size="12" font-weight="600">10 Upper-Triangular Passes (C' ≥ C)</text>
+        <text x="534" y="185" text-anchor="middle" fill="#cbd5e1" font-size="9.2" font-family="var(--mono)">surrogate_C → LPAP_C → resolver_C → restorer_C → renderer</text>
+        <text x="534" y="202" text-anchor="middle" fill="#f59e0b" font-size="10">4 (c128) + 3 (c256) + 2 (c512) + 1 (ll) · equal 1/4 tier weight</text>
+
+        <line x1="534" y1="213" x2="534" y2="231" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr)"/>
+
+        <rect x="362" y="234" width="344" height="42" rx="7" fill="rgba(245,158,11,0.10)" stroke="#f59e0b"/>
+        <text x="534" y="252" text-anchor="middle" fill="#f59e0b" font-size="11.5" font-weight="700">L2(x̂_{C,C'}, x_C*)  +  λ_s·surrogate_ce  +  λ_d·probe_ce</text>
+        <text x="534" y="267" text-anchor="middle" fill="#93a1b8" font-size="10">a²-weighted CEs · FOUNDATION §3 straight-through routing</text>
+
+        <!-- Arrows Phase 2 -> Phase 3 -->
+        <path d="M 724 102 L 762 102" stroke="#a78bfa" stroke-width="2" marker-end="url(#arr-purple)"/>
+        <text x="743" y="92" text-anchor="middle" fill="#a78bfa" font-size="9.5" font-family="var(--mono)">e_ll</text>
+        <path d="M 724 185 L 762 185" stroke="#a78bfa" stroke-width="2" marker-end="url(#arr-purple)"/>
+        <text x="743" y="175" text-anchor="middle" fill="#a78bfa" font-size="9.5" font-family="var(--mono)">weights</text>
+
+        <!-- Phase 3 container -->
+        <rect x="766" y="14" width="302" height="276" rx="10" fill="#171c26" stroke="#a78bfa" stroke-width="1.5"/>
+        <text x="780" y="38" fill="#a78bfa" font-size="13" font-weight="700">PHASE 3 · Single Energizer + Fine-Tune</text>
+        <text x="780" y="54" fill="#93a1b8" font-size="11">Drop PCA &amp; lifters · surpass PCA ceiling</text>
+
+        <rect x="784" y="72" width="266" height="66" rx="7" fill="#1f2634" stroke="#a78bfa"/>
+        <text x="917" y="91" text-anchor="middle" fill="#e6ecf5" font-size="12" font-weight="600">3a. Distill Single Energizer (6 blk)</text>
+        <text x="917" y="108" text-anchor="middle" fill="#a78bfa" font-size="11" font-family="var(--mono)">‖energizer(x) − e_ll‖²</text>
+        <text x="917" y="126" text-anchor="middle" fill="#93a1b8" font-size="10">lifters frozen · direct ResMLP x → e (1024→1024)</text>
+
+        <line x1="917" y1="138" x2="917" y2="160" stroke="#a78bfa" stroke-width="1.5" marker-end="url(#arr-purple)"/>
+
+        <rect x="784" y="163" width="266" height="112" rx="7" fill="rgba(74,222,128,0.08)" stroke="#4ade80"/>
+        <text x="917" y="182" text-anchor="middle" fill="#4ade80" font-size="12" font-weight="700">3b. End-to-End Raw Post-Training</text>
+        <text x="917" y="198" text-anchor="middle" fill="#e6ecf5" font-size="8.2" font-family="var(--mono)">energizer → surr/LPAP → resolver → restorer → rend</text>
+        <text x="917" y="218" text-anchor="middle" fill="#cbd5e1" font-size="10.8">Equal 1/4 tier weight on raw signal (4 passes/step):</text>
+        <text x="917" y="238" text-anchor="middle" fill="#4ade80" font-size="11" font-weight="700" font-family="var(--mono)">L2(x̂_C, x) + λ·CE (a² wt)</text>
+        <text x="917" y="259" text-anchor="middle" fill="#93a1b8" font-size="10">Init backend from Ph2 · FOUNDATION §3 routing</text>
+      </svg>
+    </div>
+  </section>
+
+  <!-- SECTION 2: PHASE 2 LIFTER STACK + 10-PASS MATRIX -->
+  <section id="phase2">
+    <div class="sec-head">
+      <div>
+        <h2><span class="sec-num">02</span> Phase 2: Additive Lifter Stack &amp; 10-Pass Upper-Triangular Matrix</h2>
+        <p class="sec-sub">Click any active cell in the matrix on the right to inspect the exact active lifters, backend chain, loss weight, and target.</p>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <!-- Left: Lifter stack SVG -->
+      <div class="card">
+        <h3>Additive Lifter Stack <span style="font-size:11px; color:var(--muted); font-family:var(--mono)">disjoint slices + prefix losses prevent bypass &amp; clobbering</span></h3>
+        <svg id="lifter-svg" viewBox="0 0 540 315" width="100%" font-family="var(--sans)">
+          <defs>
+            <marker id="a2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b"/>
+            </marker>
+            <marker id="a2t" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#2dd4bf"/>
+            </marker>
+          </defs>
+
+          <!-- Row 1: z_128 -> lift_128 -> e_128 -->
+          <g id="lg-128" class="lifter-node">
+            <rect x="8" y="18" width="106" height="44" rx="6" fill="rgba(45,212,191,0.14)" stroke="#2dd4bf"/>
+            <text x="61" y="37" text-anchor="middle" fill="#2dd4bf" font-size="11.5" font-weight="700" font-family="var(--mono)">z₁₂₈</text>
+            <text x="61" y="52" text-anchor="middle" fill="#93a1b8" font-size="9.5">z[:148]/rms (148)</text>
+            <line x1="114" y1="40" x2="146" y2="40" stroke="#2dd4bf" stroke-width="1.5" marker-end="url(#a2t)"/>
+
+            <rect x="150" y="16" width="154" height="48" rx="7" fill="#1f2634" stroke="#2dd4bf" stroke-width="1.6"/>
+            <text x="227" y="36" text-anchor="middle" fill="#e6ecf5" font-size="12" font-weight="700" font-family="var(--mono)">lift_128</text>
+            <text x="227" y="52" text-anchor="middle" fill="#2dd4bf" font-size="10">4 ResMLP blks · ~17M</text>
+            <line x1="304" y1="40" x2="386" y2="40" stroke="#2dd4bf" stroke-width="1.5" marker-end="url(#a2t)"/>
+
+            <rect x="390" y="20" width="140" height="40" rx="7" fill="rgba(45,212,191,0.16)" stroke="#2dd4bf"/>
+            <text x="460" y="38" text-anchor="middle" fill="#e6ecf5" font-size="12" font-weight="700" font-family="var(--mono)">e₁₂₈</text>
+            <text x="460" y="52" text-anchor="middle" fill="#93a1b8" font-size="9.5" font-family="var(--mono)">(B, 1024) → LPAP₁₂₈</text>
+          </g>
+
+          <!-- Plus chain vertical lines -->
+          <line x1="354" y1="40" x2="354" y2="106" stroke="#64748b" stroke-width="1.5"/>
+
+          <!-- Row 2: z_256 -> delta_256 -> + -> e_256 -->
+          <g id="lg-256" class="lifter-node">
+            <rect x="8" y="92" width="106" height="44" rx="6" fill="rgba(88,166,255,0.14)" stroke="#58a6ff"/>
+            <text x="61" y="111" text-anchor="middle" fill="#58a6ff" font-size="11.5" font-weight="700" font-family="var(--mono)">z₂₅₆</text>
+            <text x="61" y="126" text-anchor="middle" fill="#93a1b8" font-size="9.2">z[148:296]/rms (148)</text>
+            <line x1="114" y1="114" x2="146" y2="114" stroke="#64748b" stroke-width="1.5" marker-end="url(#a2)"/>
+
+            <rect x="150" y="90" width="154" height="48" rx="7" fill="#1f2634" stroke="#58a6ff" stroke-width="1.4"/>
+            <text x="227" y="110" text-anchor="middle" fill="#e6ecf5" font-size="12" font-weight="700" font-family="var(--mono)">delta_256</text>
+            <text x="227" y="126" text-anchor="middle" fill="#58a6ff" font-size="10">3 ResMLP blks + Lin₀ · ~14M</text>
+            <line x1="304" y1="114" x2="340" y2="114" stroke="#64748b" stroke-width="1.5" marker-end="url(#a2)"/>
+
+            <circle cx="354" cy="114" r="11" fill="#1f2634" stroke="#58a6ff" stroke-width="1.5"/>
+            <text x="354" y="118" text-anchor="middle" fill="#e6ecf5" font-size="14" font-weight="700">+</text>
+            <line x1="365" y1="114" x2="386" y2="114" stroke="#64748b" stroke-width="1.5" marker-end="url(#a2)"/>
+
+            <rect x="390" y="94" width="140" height="40" rx="7" fill="rgba(88,166,255,0.14)" stroke="#58a6ff"/>
+            <text x="460" y="112" text-anchor="middle" fill="#e6ecf5" font-size="12" font-weight="700" font-family="var(--mono)">e₂₅₆</text>
+            <text x="460" y="126" text-anchor="middle" fill="#93a1b8" font-size="9.5" font-family="var(--mono)">→ LPAP₁₂₈,₂₅₆</text>
+          </g>
+
+          <line x1="354" y1="125" x2="354" y2="176" stroke="#64748b" stroke-width="1.5"/>
+
+          <!-- Row 3: z_512 -> delta_512 -> + -> e_512 -->
+          <g id="lg-512" class="lifter-node">
+            <rect x="8" y="166" width="106" height="44" rx="6" fill="rgba(245,158,11,0.14)" stroke="#f59e0b"/>
+            <text x="61" y="185" text-anchor="middle" fill="#f59e0b" font-size="11.5" font-weight="700" font-family="var(--mono)">z₅₁₂</text>
+            <text x="61" y="200" text-anchor="middle" fill="#93a1b8" font-size="9.2">z[296:584]/rms (288)</text>
+            <line x1="114" y1="188" x2="146" y2="188" stroke="#64748b" stroke-width="1.5" marker-end="url(#a2)"/>
+
+            <rect x="150" y="164" width="154" height="48" rx="7" fill="#1f2634" stroke="#f59e0b" stroke-width="1.4"/>
+            <text x="227" y="184" text-anchor="middle" fill="#e6ecf5" font-size="12" font-weight="700" font-family="var(--mono)">delta_512</text>
+            <text x="227" y="200" text-anchor="middle" fill="#f59e0b" font-size="10">2 ResMLP blks + Lin₀ · ~10M</text>
+            <line x1="304" y1="188" x2="340" y2="188" stroke="#64748b" stroke-width="1.5" marker-end="url(#a2)"/>
+
+            <circle cx="354" cy="188" r="11" fill="#1f2634" stroke="#f59e0b" stroke-width="1.5"/>
+            <text x="354" y="192" text-anchor="middle" fill="#e6ecf5" font-size="14" font-weight="700">+</text>
+            <line x1="365" y1="188" x2="386" y2="188" stroke="#64748b" stroke-width="1.5" marker-end="url(#a2)"/>
+
+            <rect x="390" y="168" width="140" height="40" rx="7" fill="rgba(245,158,11,0.14)" stroke="#f59e0b"/>
+            <text x="460" y="186" text-anchor="middle" fill="#e6ecf5" font-size="12" font-weight="700" font-family="var(--mono)">e₅₁₂</text>
+            <text x="460" y="200" text-anchor="middle" fill="#93a1b8" font-size="9.5" font-family="var(--mono)">→ LPAP₁₂₈,₂₅₆,₅₁₂</text>
+          </g>
+
+          <line x1="354" y1="199" x2="354" y2="250" stroke="#64748b" stroke-width="1.5"/>
+
+          <!-- Row 4: z_ll -> delta_ll -> + -> e_ll -->
+          <g id="lg-ll" class="lifter-node">
+            <rect x="8" y="240" width="106" height="44" rx="6" fill="rgba(167,139,250,0.14)" stroke="#a78bfa"/>
+            <text x="61" y="259" text-anchor="middle" fill="#a78bfa" font-size="11.5" font-weight="700" font-family="var(--mono)">z_ll</text>
+            <text x="61" y="274" text-anchor="middle" fill="#93a1b8" font-size="9.0">z[584:1024]/rms (440)</text>
+            <line x1="114" y1="262" x2="146" y2="262" stroke="#64748b" stroke-width="1.5" marker-end="url(#a2)"/>
+
+            <rect x="150" y="238" width="154" height="48" rx="7" fill="#1f2634" stroke="#a78bfa" stroke-width="1.4"/>
+            <text x="227" y="258" text-anchor="middle" fill="#e6ecf5" font-size="12" font-weight="700" font-family="var(--mono)">delta_ll</text>
+            <text x="227" y="274" text-anchor="middle" fill="#a78bfa" font-size="10">1 ResMLP blk + Lin₀ · ~6M</text>
+            <line x1="304" y1="262" x2="340" y2="262" stroke="#64748b" stroke-width="1.5" marker-end="url(#a2)"/>
+
+            <circle cx="354" cy="262" r="11" fill="#1f2634" stroke="#a78bfa" stroke-width="1.5"/>
+            <text x="354" y="266" text-anchor="middle" fill="#e6ecf5" font-size="14" font-weight="700">+</text>
+            <line x1="365" y1="262" x2="386" y2="262" stroke="#64748b" stroke-width="1.5" marker-end="url(#a2)"/>
+
+            <rect x="390" y="242" width="140" height="40" rx="7" fill="rgba(167,139,250,0.20)" stroke="#a78bfa" stroke-width="1.6"/>
+            <text x="460" y="260" text-anchor="middle" fill="#e6ecf5" font-size="12" font-weight="700" font-family="var(--mono)">e_ll</text>
+            <text x="460" y="274" text-anchor="middle" fill="#a78bfa" font-size="9.5" font-family="var(--mono)">→ all 4 tiers + Ph3</text>
+          </g>
+
+          <text x="270" y="305" text-anchor="middle" fill="#93a1b8" font-size="10">
+            Slices ÷ train-split scalar RMS · delta_C ends with LayerNorm → Linear₀ (exact 0 at step 0).
+          </text>
+        </svg>
+      </div>
+
+      <!-- Right: Interactive 4x4 matrix -->
+      <div class="card">
+        <h3>10 Deterministic Sublosses <span style="font-size:11px; color:var(--amber); font-family:var(--mono)">per-tier equal (1/4 each)</span></h3>
+        <table class="matrix" id="pass-matrix">
+          <thead>
+            <tr>
+              <th>Tier \ Input</th>
+              <th>e₁₂₈</th>
+              <th>e₂₅₆</th>
+              <th>e₅₁₂</th>
+              <th>e_ll</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th class="row-hdr">LPAP₁₂₈ <span class="tier-w">tier w = 1/4</span></th>
+              <td class="active-cell selected" data-tier="128" data-prefix="128">vs x₁₂₈*<span class="w">w = 1/16</span></td>
+              <td class="active-cell" data-tier="128" data-prefix="256">vs x₁₂₈*<span class="w">w = 1/16</span></td>
+              <td class="active-cell" data-tier="128" data-prefix="512">vs x₁₂₈*<span class="w">w = 1/16</span></td>
+              <td class="active-cell" data-tier="128" data-prefix="ll">vs x₁₂₈*<span class="w">w = 1/16</span></td>
+            </tr>
+            <tr>
+              <th class="row-hdr">LPAP₂₅₆ <span class="tier-w">tier w = 1/4</span></th>
+              <td class="na">—</td>
+              <td class="active-cell" data-tier="256" data-prefix="256">vs x₂₅₆*<span class="w">w = 1/12</span></td>
+              <td class="active-cell" data-tier="256" data-prefix="512">vs x₂₅₆*<span class="w">w = 1/12</span></td>
+              <td class="active-cell" data-tier="256" data-prefix="ll">vs x₂₅₆*<span class="w">w = 1/12</span></td>
+            </tr>
+            <tr>
+              <th class="row-hdr">LPAP₅₁₂ <span class="tier-w">tier w = 1/4</span></th>
+              <td class="na">—</td>
+              <td class="na">—</td>
+              <td class="active-cell" data-tier="512" data-prefix="512">vs x₅₁₂*<span class="w">w = 1/8</span></td>
+              <td class="active-cell" data-tier="512" data-prefix="ll">vs x₅₁₂*<span class="w">w = 1/8</span></td>
+            </tr>
+            <tr>
+              <th class="row-hdr">lossless <span class="tier-w">tier w = 1/4</span></th>
+              <td class="na">—</td>
+              <td class="na">—</td>
+              <td class="na">—</td>
+              <td class="active-cell ll-cell" data-tier="ll" data-prefix="ll">vs raw x<span class="w">w = 1/4</span></td>
+            </tr>
+          </tbody>
+        </table>
+
+        <div class="inspector" id="cell-inspector">
+          <div><strong>Selected pass:</strong> <code id="ins-title">(LPAP₁₂₈, e₁₂₈)</code> · effective weight <code id="ins-weight">1/16</code></div>
+          <div class="chain" id="ins-chain">lift_128(z₁₂₈) → e₁₂₈ → surrogate₁₂₈ / LPAP₁₂₈ → resolver₁₂₈ → restorer₁₂₈ → renderer → L2(x̂, x₁₂₈*)</div>
+          <div style="margin-top:6px; color:var(--muted); font-size:12px;" id="ins-why">
+            Teaches lift_128 to put the coarse 148-dim PCA signal into the winning LPAP₁₂₈ slots by itself.
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 3: GRADIENT ROUTING -->
+  <section id="gradients">
+    <div class="sec-head">
+      <div>
+        <h2><span class="sec-num">03</span> Inside One Lossy Pass: Forward vs. Backward Gradient Routing</h2>
+        <p class="sec-sub">Exact <code>FOUNDATION §3</code> contract preserved from <code>lpap_v2</code> (plus <code>a²</code>-weighted CEs and <code>resolver</code> with <code>rms_eps=None, pos=False</code>).</p>
+      </div>
+      <div class="btn-group" id="grad-toggle">
+        <button class="btn active" data-mode="both">Both</button>
+        <button class="btn" data-mode="fwd">Forward only</button>
+        <button class="btn" data-mode="bwd">Backward grads</button>
+      </div>
+    </div>
+
+    <div class="svg-wrap">
+      <svg id="grad-svg" viewBox="0 0 1080 375" width="100%" font-family="var(--sans)">
+        <defs>
+          <marker id="af" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#2dd4bf"/>
+          </marker>
+          <marker id="ab" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#f59e0b"/>
+          </marker>
+          <marker id="ace" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#a78bfa"/>
+          </marker>
+        </defs>
+
+        <!-- Main chain boxes -->
+        <!-- Energy -->
+        <rect x="14" y="122" width="106" height="58" rx="8" fill="#1f2634" stroke="#2dd4bf" stroke-width="1.5"/>
+        <text x="67" y="144" text-anchor="middle" fill="#e6ecf5" font-size="12" font-weight="700" font-family="var(--mono)">e_{C'}</text>
+        <text x="67" y="160" text-anchor="middle" fill="#93a1b8" font-size="10" font-family="var(--mono)">(B, 1024)</text>
+        <text x="67" y="173" text-anchor="middle" fill="#2dd4bf" font-size="9">→ fold G → (B,C,P)</text>
+
+        <!-- Exact LPAP (top) -->
+        <rect x="164" y="42" width="150" height="52" rx="8" fill="#171c26" stroke="#64748b"/>
+        <text x="239" y="63" text-anchor="middle" fill="#e6ecf5" font-size="12" font-weight="700">Exact LPAP_C</text>
+        <text x="239" y="79" text-anchor="middle" fill="#93a1b8" font-size="10" font-family="var(--mono)">exact (a*, d*, p*)</text>
+
+        <!-- Surrogate_through (middle) -->
+        <rect x="164" y="122" width="150" height="58" rx="8" fill="#1f2634" stroke="#58a6ff" stroke-width="1.5"/>
+        <text x="239" y="143" text-anchor="middle" fill="#58a6ff" font-size="12" font-weight="700">surrogate_through</text>
+        <text x="239" y="159" text-anchor="middle" fill="#cbd5e1" font-size="10" font-family="var(--mono)">θ_surr DETACHED</text>
+        <text x="239" y="172" text-anchor="middle" fill="#93a1b8" font-size="9.5">tokens live → logits</text>
+
+        <!-- Frontend STE -->
+        <rect x="356" y="108" width="150" height="86" rx="8" fill="#1f2634" stroke="#2dd4bf" stroke-width="1.5"/>
+        <text x="431" y="129" text-anchor="middle" fill="#2dd4bf" font-size="12" font-weight="700">frontend (STE)</text>
+        <text x="431" y="146" text-anchor="middle" fill="#cbd5e1" font-size="9.5" font-family="var(--mono)">hard + (soft − sg(soft))</text>
+        <text x="431" y="163" text-anchor="middle" fill="#e6ecf5" font-size="10" font-family="var(--mono)">a (B,C), w (B,C,k)</text>
+        <text x="431" y="180" text-anchor="middle" fill="#93a1b8" font-size="9.5">fwd == exact LPAP</text>
+
+        <!-- Resolver_through + soft scatter -->
+        <rect x="548" y="108" width="160" height="86" rx="8" fill="#1f2634" stroke="#58a6ff" stroke-width="1.5"/>
+        <text x="628" y="129" text-anchor="middle" fill="#58a6ff" font-size="12" font-weight="700">resolver_through</text>
+        <text x="628" y="145" text-anchor="middle" fill="#cbd5e1" font-size="10" font-family="var(--mono)">θ_res DETACHED</text>
+        <text x="628" y="162" text-anchor="middle" fill="#93a1b8" font-size="9.5">rms_eps=None, pos=False</text>
+        <text x="628" y="179" text-anchor="middle" fill="#2dd4bf" font-size="9.5" font-family="var(--mono)">+ soft scatter → ê (B,1024)</text>
+
+        <!-- Restorer -->
+        <rect x="748" y="120" width="114" height="62" rx="8" fill="#1f2634" stroke="#2dd4bf" stroke-width="1.5"/>
+        <text x="805" y="142" text-anchor="middle" fill="#e6ecf5" font-size="12" font-weight="700">restorer_C</text>
+        <text x="805" y="158" text-anchor="middle" fill="#93a1b8" font-size="10">3/2/1-blk ResMLP</text>
+        <text x="805" y="172" text-anchor="middle" fill="#4ade80" font-size="9.5" font-family="var(--mono)">θ_rest LIVE</text>
+
+        <!-- Shared Renderer -->
+        <rect x="896" y="120" width="114" height="62" rx="8" fill="#1f2634" stroke="#2dd4bf" stroke-width="1.5"/>
+        <text x="953" y="142" text-anchor="middle" fill="#e6ecf5" font-size="12" font-weight="700">renderer</text>
+        <text x="953" y="158" text-anchor="middle" fill="#93a1b8" font-size="10">4-blk ResMLP</text>
+        <text x="953" y="172" text-anchor="middle" fill="#4ade80" font-size="9.5" font-family="var(--mono)">shared LIVE</text>
+
+        <!-- L2 Loss -->
+        <rect x="912" y="236" width="152" height="58" rx="8" fill="rgba(74,222,128,0.12)" stroke="#4ade80" stroke-width="1.6"/>
+        <text x="988" y="259" text-anchor="middle" fill="#4ade80" font-size="12.5" font-weight="700" font-family="var(--mono)">L2(x̂, x_C*)</text>
+        <text x="988" y="278" text-anchor="middle" fill="#cbd5e1" font-size="10">updates lifters, rest, rend</text>
+
+        <!-- Side branch 1: Surrogate CE -->
+        <rect x="150" y="252" width="214" height="100" rx="8" fill="rgba(167,139,250,0.08)" stroke="#a78bfa" stroke-width="1.4"/>
+        <text x="257" y="273" text-anchor="middle" fill="#a78bfa" font-size="12" font-weight="700">Live surrogate_C → surrogate_ce</text>
+        <text x="257" y="291" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-family="var(--mono)">CE(logits, c*) weighted by a²</text>
+        <text x="257" y="309" text-anchor="middle" fill="#93a1b8" font-size="10">Input tokens DETACHED (no grad to e)</text>
+        <text x="257" y="326" text-anchor="middle" fill="#4ade80" font-size="10" font-family="var(--mono)">updates θ_surr ONLY (λ_s = 0.05)</text>
+        <text x="257" y="341" text-anchor="middle" fill="#93a1b8" font-size="9.5">averaged per tier across prefixes (÷4, ÷3, ÷2)</text>
+
+        <!-- Side branch 2: Probe CE -->
+        <rect x="506" y="252" width="234" height="100" rx="8" fill="rgba(167,139,250,0.08)" stroke="#a78bfa" stroke-width="1.4"/>
+        <text x="623" y="273" text-anchor="middle" fill="#a78bfa" font-size="12" font-weight="700">Live resolver_C → probe_ce</text>
+        <text x="623" y="291" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-family="var(--mono)">CE(probe_logits, p*) weighted by a²</text>
+        <text x="623" y="309" text-anchor="middle" fill="#93a1b8" font-size="10">Inputs (a, w) DETACHED (no grad to e)</text>
+        <text x="623" y="326" text-anchor="middle" fill="#4ade80" font-size="10" font-family="var(--mono)">updates θ_res ONLY (λ_d = 0.05)</text>
+        <text x="623" y="341" text-anchor="middle" fill="#93a1b8" font-size="9.5">averaged per tier across prefixes (÷4, ÷3, ÷2)</text>
+
+        <!-- FORWARD ARROWS -->
+        <g class="fwd-only">
+          <!-- e -> exact LPAP -->
+          <path d="M 120 136 L 142 136 L 142 68 L 161 68" fill="none" stroke="#2dd4bf" stroke-width="1.6" marker-end="url(#af)"/>
+          <!-- e -> surrogate_through -->
+          <line x1="120" y1="151" x2="161" y2="151" stroke="#2dd4bf" stroke-width="1.8" marker-end="url(#af)"/>
+          <!-- exact LPAP -> frontend -->
+          <path d="M 314 68 L 336 68 L 336 128 L 353 128" fill="none" stroke="#2dd4bf" stroke-width="1.6" marker-end="url(#af)"/>
+          <!-- surrogate_through -> frontend -->
+          <line x1="314" y1="151" x2="353" y2="151" stroke="#2dd4bf" stroke-width="1.8" marker-end="url(#af)"/>
+          <!-- frontend -> resolver_through -->
+          <line x1="506" y1="151" x2="545" y2="151" stroke="#2dd4bf" stroke-width="1.8" marker-end="url(#af)"/>
+          <!-- resolver_through -> restorer -->
+          <line x1="708" y1="151" x2="745" y2="151" stroke="#2dd4bf" stroke-width="1.8" marker-end="url(#af)"/>
+          <!-- restorer -> renderer -->
+          <line x1="862" y1="151" x2="893" y2="151" stroke="#2dd4bf" stroke-width="1.8" marker-end="url(#af)"/>
+          <!-- renderer -> L2 -->
+          <path d="M 1010 151 L 1036 151 L 1036 233" fill="none" stroke="#2dd4bf" stroke-width="1.8" marker-end="url(#af)"/>
+
+          <!-- Detached feeds to CE branches -->
+          <path d="M 67 180 L 67 302 L 147 302" fill="none" stroke="#a78bfa" stroke-width="1.5" marker-end="url(#ace)"/>
+          <rect x="85" y="292" width="24" height="18" rx="4" fill="#2b1620" stroke="#fb7185"/>
+          <text x="97" y="304" text-anchor="middle" fill="#fb7185" font-size="9.5" font-weight="700" font-family="var(--mono)">sg</text>
+
+          <path d="M 431 194 L 431 302 L 503 302" fill="none" stroke="#a78bfa" stroke-width="1.5" marker-end="url(#ace)"/>
+          <rect x="449" y="292" width="24" height="18" rx="4" fill="#2b1620" stroke="#fb7185"/>
+          <text x="461" y="304" text-anchor="middle" fill="#fb7185" font-size="9.5" font-weight="700" font-family="var(--mono)">sg</text>
+        </g>
+
+        <!-- BACKWARD GRADIENT ARROWS (L2 -> renderer -> restorer -> ... -> lifters) -->
+        <g class="bwd-only">
+          <path d="M 953 236 L 953 186" fill="none" stroke="#f59e0b" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#ab)"/>
+          <line x1="896" y1="168" x2="866" y2="168" stroke="#f59e0b" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#ab)"/>
+          <line x1="748" y1="168" x2="712" y2="168" stroke="#f59e0b" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#ab)"/>
+          <line x1="548" y1="168" x2="510" y2="168" stroke="#f59e0b" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#ab)"/>
+          <line x1="356" y1="168" x2="318" y2="168" stroke="#f59e0b" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#ab)"/>
+          <line x1="164" y1="168" x2="124" y2="168" stroke="#f59e0b" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#ab)"/>
+
+          <!-- Direct amplitude gradient bypass around surrogate_through -->
+          <path d="M 380 108 L 380 26 L 67 26 L 67 118" fill="none" stroke="#f59e0b" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#ab)"/>
+          <text x="225" y="16" text-anchor="middle" fill="#f59e0b" font-size="10.5" font-weight="600">direct amplitude grad ∂L2/∂a_b → winning coordinate x[i*]</text>
+
+          <!-- No grad markers on detached params -->
+          <rect x="208" y="186" width="62" height="16" rx="4" fill="#2b1620" stroke="#fb7185"/>
+          <text x="239" y="197" text-anchor="middle" fill="#fb7185" font-size="9" font-weight="700" font-family="var(--mono)">sg(θ_surr)</text>
+
+          <rect x="597" y="198" width="62" height="16" rx="4" fill="#2b1620" stroke="#fb7185"/>
+          <text x="628" y="209" text-anchor="middle" fill="#fb7185" font-size="9" font-weight="700" font-family="var(--mono)">sg(θ_res)</text>
+        </g>
+      </svg>
+    </div>
+
+    <div class="legend">
+      <span class="legend-item"><span class="swatch" style="background:var(--teal)"></span>Exact forward pass</span>
+      <span class="legend-item"><span class="swatch dashed"></span>L2 backward gradient (updates lifters, restorer_C, renderer)</span>
+      <span class="legend-item"><span class="swatch" style="background:var(--purple)"></span>Auxiliary a²-weighted CE branches (update surrogate_C &amp; resolver_C only)</span>
+      <span class="legend-item"><span class="swatch sg">sg</span>Stop-gradient / detached params</span>
+    </div>
+  </section>
+
+  <!-- SECTION 4: ARCHITECTURE & VRAM SIZING -->
+  <section id="sizing">
+    <div class="sec-head">
+      <div>
+        <h2><span class="sec-num">04</span> ResMLP Block Design, Parameter &amp; VRAM Budget</h2>
+        <p class="sec-sub">Balanced for RTX 6000 (96 GB VRAM, <code>B = 64</code>, <code>bf16</code>) alongside the ~6–9M/pair LPAP Transformers.</p>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <!-- Left: ResMLP diagram + VRAM notes -->
+      <div class="card">
+        <h3>Pre-Norm Direct ResMLP <span style="font-size:11px; color:var(--muted); font-family:var(--mono)">d_model=1024, d_ff=2048</span></h3>
+        <svg viewBox="0 0 540 194" width="100%" font-family="var(--sans)">
+          <defs>
+            <marker id="am" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b"/>
+            </marker>
+          </defs>
+          <!-- Input -->
+          <rect x="8" y="64" width="76" height="44" rx="6" fill="#1f2634" stroke="#2dd4bf"/>
+          <text x="46" y="84" text-anchor="middle" fill="#e6ecf5" font-size="11.5" font-weight="700" font-family="var(--mono)">input</text>
+          <text x="46" y="99" text-anchor="middle" fill="#93a1b8" font-size="9.5" font-family="var(--mono)">(B, d_in)</text>
+
+          <line x1="84" y1="86" x2="108" y2="86" stroke="#64748b" stroke-width="1.5" marker-end="url(#am)"/>
+
+          <!-- Linear proj -->
+          <rect x="112" y="64" width="80" height="44" rx="6" fill="#1f2634" stroke="#58a6ff"/>
+          <text x="152" y="84" text-anchor="middle" fill="#58a6ff" font-size="11" font-weight="700">Linear</text>
+          <text x="152" y="99" text-anchor="middle" fill="#93a1b8" font-size="9.5" font-family="var(--mono)">d_in→1024</text>
+
+          <!-- Residual block container -->
+          <rect x="210" y="18" width="234" height="132" rx="9" fill="#171c26" stroke="#475569" stroke-dasharray="4 3"/>
+          <text x="327" y="36" text-anchor="middle" fill="#f59e0b" font-size="10.5" font-weight="700">× L Pre-Norm ResMLP Blocks (~4.2M ea)</text>
+
+          <!-- Skip path -->
+          <path d="M 192 86 L 226 86 L 226 56 L 424 56 L 424 75" fill="none" stroke="#2dd4bf" stroke-width="1.6"/>
+          <text x="327" y="51" text-anchor="middle" fill="#2dd4bf" font-size="9.5">identity skip</text>
+
+          <!-- MLP branch -->
+          <line x1="226" y1="86" x2="240" y2="86" stroke="#64748b" stroke-width="1.4"/>
+          <rect x="240" y="72" width="164" height="62" rx="6" fill="#1f2634" stroke="#a78bfa"/>
+          <text x="322" y="90" text-anchor="middle" fill="#e6ecf5" font-size="10" font-family="var(--mono)">LayerNorm(1024)</text>
+          <text x="322" y="106" text-anchor="middle" fill="#cbd5e1" font-size="9.5" font-family="var(--mono)">Linear 1024→2048 + GELU</text>
+          <text x="322" y="122" text-anchor="middle" fill="#a78bfa" font-size="9.5" font-family="var(--mono)">Linear₀ 2048→1024</text>
+
+          <line x1="404" y1="103" x2="424" y2="103" stroke="#64748b" stroke-width="1.4"/>
+          <line x1="424" y1="103" x2="424" y2="95" stroke="#64748b" stroke-width="1.4"/>
+
+          <circle cx="424" cy="86" r="10" fill="#1f2634" stroke="#2dd4bf" stroke-width="1.5"/>
+          <text x="424" y="90" text-anchor="middle" fill="#e6ecf5" font-size="13" font-weight="700">+</text>
+
+          <line x1="434" y1="86" x2="462" y2="86" stroke="#64748b" stroke-width="1.5" marker-end="url(#am)"/>
+
+          <!-- Output -->
+          <rect x="466" y="64" width="66" height="44" rx="6" fill="#1f2634" stroke="#4ade80"/>
+          <text x="499" y="84" text-anchor="middle" fill="#4ade80" font-size="11.5" font-weight="700" font-family="var(--mono)">out</text>
+          <text x="499" y="99" text-anchor="middle" fill="#93a1b8" font-size="9.5" font-family="var(--mono)">(B,1024)</text>
+
+          <text x="270" y="167" text-anchor="middle" fill="#93a1b8" font-size="9.5">
+            restorer / renderer / energizer (1024→1024): identity skip · lift_128 (148→1024): Linear proj + blocks.
+          </text>
+          <text x="270" y="181" text-anchor="middle" fill="#f59e0b" font-size="9.5">
+            delta_256 / delta_512 / delta_ll: proj + blocks + LN → Linear₀(1024→1024), no raw skip → exact 0 at step 0.
+          </text>
+        </svg>
+
+        <div style="margin-top:12px; font-size:12px; color:var(--muted); line-height:1.6;">
+          <strong style="color:var(--text);">VRAM &amp; batching profile (<code>B = 64</code>, <code>bf16</code>):</strong><br/>
+          • 137M params + fp32 master + AdamW ≈ <strong style="color:var(--teal)">2.2 GB</strong>.<br/>
+          • Stacked Transformer passes: <code>256×128</code> (c128), <code>192×256</code> (c256), <code>128×512</code> (c512).<br/>
+          • Stacked ResMLP passes: batched up to <code>640×1024</code> (1.3 MB/tensor in bf16 — negligible!).<br/>
+          • Estimated peak VRAM: <strong style="color:var(--green)">~15–25 GB / 96 GB</strong> (ample headroom, fast steps).
+        </div>
+      </div>
+
+      <!-- Right: Parameter table + stacked bar -->
+      <div class="card">
+        <h3>Module Parameter Breakdown</h3>
+        <div class="bar-stack" title="Phase 2 ~137M total">
+          <div class="bar-seg" style="width:34.3%; background:#2dd4bf;">Lifters 47M</div>
+          <div class="bar-seg" style="width:20.8%; background:#58a6ff;">Surr 28.5M</div>
+          <div class="bar-seg" style="width:13.9%; background:#818cf8;">Res 19M</div>
+          <div class="bar-seg" style="width:18.4%; background:#f59e0b;">Rest 25M</div>
+          <div class="bar-seg" style="width:12.6%; background:#4ade80;">Rend 17M</div>
+        </div>
+        <table class="clean">
+          <thead>
+            <tr>
+              <th>Module</th>
+              <th>Architecture</th>
+              <th class="num">Params</th>
+              <th class="num">Phase</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>lift_128 / Δ₂₅₆ / Δ₅₁₂ / Δ_ll</code></td>
+              <td>ResMLP 4/3/2/1 (+LN→Lin₀ on Δ)</td>
+              <td class="num">17 / 14 / 10 / 6M (47M)</td>
+              <td class="num">Ph 2</td>
+            </tr>
+            <tr>
+              <td><code>surrogate_C</code> (×3)</td>
+              <td>12L / 256d / 8H Transformer</td>
+              <td class="num">9.5M × 3 (28.5M)</td>
+              <td class="num">Ph 2–3</td>
+            </tr>
+            <tr>
+              <td><code>resolver_C</code> (×3)</td>
+              <td>8L / 256d / 8H (no rms/pos)</td>
+              <td class="num">6.3M × 3 (19.0M)</td>
+              <td class="num">Ph 2–3</td>
+            </tr>
+            <tr>
+              <td><code>restorer_C</code> (128/256/512)</td>
+              <td>ResMLP 3 / 2 / 1 blks (tapered)</td>
+              <td class="num">12.6 / 8.4 / 4.2M (25.2M)</td>
+              <td class="num">Ph 2–3</td>
+            </tr>
+            <tr>
+              <td>Shared <code>renderer</code></td>
+              <td>ResMLP 4 blks</td>
+              <td class="num">17.0M</td>
+              <td class="num">Ph 2–3</td>
+            </tr>
+            <tr class="total">
+              <td>Phase 2 Total</td>
+              <td>10-pass joint training</td>
+              <td class="num">~136.7M</td>
+              <td class="num">Ph 2</td>
+            </tr>
+            <tr>
+              <td><code>energizer</code> (replaces lifters)</td>
+              <td>ResMLP 6 blks (1024→1024)</td>
+              <td class="num">25.2M (→ ~115M Ph 3)</td>
+              <td class="num">Ph 3</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 5: BASELINES & GLOSSARY -->
+  <section id="baselines">
+    <div class="sec-head">
+      <div>
+        <h2><span class="sec-num">05</span> Empirical Baselines (valA, raw MSE ×1e-3) &amp; Glossary Check</h2>
+        <p class="sec-sub">Bit-matched widths account for LPAP's empirical dib entropy <code>H(dib) ≈ 2.39 / 2.47 / 2.28</code> bits/slot at 16-bit floats.</p>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:18px;">
+      <h3>Validation Reconstruction Benchmarks (lower is better)</h3>
+
+      <div class="baseline-row">
+        <div>
+          <div class="baseline-name" style="color:var(--coral);">S8 LPAP v2 (record @ 123.5k)</div>
+          <div class="baseline-sub">LPAP-constrained 1D FlowField · c128 / c256 / c512 (ll: 0.15)</div>
+        </div>
+        <div class="bars-3">
+          <div class="mini-bar-wrap"><div class="mini-bar-lbl"><span>c128</span><span>8.51</span></div><div class="mini-bar-track"><div class="mini-bar-fill" style="width:100%; background:var(--coral);"></div></div></div>
+          <div class="mini-bar-wrap"><div class="mini-bar-lbl"><span>c256</span><span>4.64</span></div><div class="mini-bar-track"><div class="mini-bar-fill" style="width:100%; background:var(--coral);"></div></div></div>
+          <div class="mini-bar-wrap"><div class="mini-bar-lbl"><span>c512</span><span>1.64</span></div><div class="mini-bar-track"><div class="mini-bar-fill" style="width:84%; background:var(--coral);"></div></div></div>
+        </div>
+      </div>
+
+      <div class="baseline-row">
+        <div>
+          <div class="baseline-name">Exact PCA @ plain C (128 / 256 / 512)</div>
+          <div class="baseline-sub">Ignores dib-bit budget</div>
+        </div>
+        <div class="bars-3">
+          <div class="mini-bar-wrap"><div class="mini-bar-lbl"><span>128</span><span>7.50</span></div><div class="mini-bar-track"><div class="mini-bar-fill" style="width:88%; background:#64748b;"></div></div></div>
+          <div class="mini-bar-wrap"><div class="mini-bar-lbl"><span>256</span><span>4.53</span></div><div class="mini-bar-track"><div class="mini-bar-fill" style="width:97.6%; background:#64748b;"></div></div></div>
+          <div class="mini-bar-wrap"><div class="mini-bar-lbl"><span>512</span><span>1.95</span></div><div class="mini-bar-track"><div class="mini-bar-fill" style="width:100%; background:#64748b;"></div></div></div>
+        </div>
+      </div>
+
+      <div class="baseline-row">
+        <div>
+          <div class="baseline-name" style="color:var(--teal);">Phase 1 Teacher: Exact PCA @ 148 / 296 / 584</div>
+          <div class="baseline-sub">16-bit LPAP bit-matched · Phase 2 target ceiling</div>
+        </div>
+        <div class="bars-3">
+          <div class="mini-bar-wrap"><div class="mini-bar-lbl"><span>148</span><span style="color:var(--teal)">6.84</span></div><div class="mini-bar-track"><div class="mini-bar-fill" style="width:80.4%; background:var(--teal);"></div></div></div>
+          <div class="mini-bar-wrap"><div class="mini-bar-lbl"><span>296</span><span style="color:var(--teal)">3.95</span></div><div class="mini-bar-track"><div class="mini-bar-fill" style="width:85.1%; background:var(--teal);"></div></div></div>
+          <div class="mini-bar-wrap"><div class="mini-bar-lbl"><span>584</span><span style="color:var(--teal)">1.51</span></div><div class="mini-bar-track"><div class="mini-bar-fill" style="width:77.4%; background:var(--teal);"></div></div></div>
+        </div>
+      </div>
+
+      <div class="baseline-row">
+        <div>
+          <div class="baseline-name">Indep-Dec ResMLP Ladder (148 / 296 / 584)</div>
+          <div class="baseline-sub">15.4M unconstrained layout-agnostic AE — ties PCA</div>
+        </div>
+        <div class="bars-3">
+          <div class="mini-bar-wrap"><div class="mini-bar-lbl"><span>148</span><span>6.85</span></div><div class="mini-bar-track"><div class="mini-bar-fill" style="width:80.5%; background:var(--accent);"></div></div></div>
+          <div class="mini-bar-wrap"><div class="mini-bar-lbl"><span>296</span><span>3.96</span></div><div class="mini-bar-track"><div class="mini-bar-fill" style="width:85.3%; background:var(--accent);"></div></div></div>
+          <div class="mini-bar-wrap"><div class="mini-bar-lbl"><span>584</span><span>1.54</span></div><div class="mini-bar-track"><div class="mini-bar-fill" style="width:79.0%; background:var(--accent);"></div></div></div>
+        </div>
+      </div>
+
+      <div class="baseline-row">
+        <div>
+          <div class="baseline-name" style="color:var(--purple);">Layout-Agnostic Linear Top-C AE (oracle ref)</div>
+          <div class="baseline-sub">Gets exact binary support mask free (ll: 0.01)</div>
+        </div>
+        <div class="bars-3">
+          <div class="mini-bar-wrap"><div class="mini-bar-lbl"><span>128</span><span style="color:var(--purple)">4.73</span></div><div class="mini-bar-track"><div class="mini-bar-fill" style="width:55.6%; background:var(--purple);"></div></div></div>
+          <div class="mini-bar-wrap"><div class="mini-bar-lbl"><span>256</span><span style="color:var(--purple)">2.30</span></div><div class="mini-bar-track"><div class="mini-bar-fill" style="width:49.6%; background:var(--purple);"></div></div></div>
+          <div class="mini-bar-wrap"><div class="mini-bar-lbl"><span>512</span><span style="color:var(--purple)">0.54</span></div><div class="mini-bar-track"><div class="mini-bar-fill" style="width:27.7%; background:var(--purple);"></div></div></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="glossary-grid">
+      <div class="g-item">
+        <div class="g-term">rung slice z_C <span class="g-tag new">v3</span></div>
+        <div class="g-desc">Disjoint RMS-normalized PCA slices: <code>z[:148]/rms</code>, <code>z[148:296]/rms</code>, <code>z[296:584]/rms</code>, <code>z[584:1024]/rms</code>.</div>
+      </div>
+      <div class="g-item">
+        <div class="g-term">teacher target x_C* <span class="g-tag new">v3</span></div>
+        <div class="g-desc">Frozen PCA signal reconstruction at <code>C_eff</code> (and raw <code>x</code> for lossless).</div>
+      </div>
+      <div class="g-item">
+        <div class="g-term">lifter stack <span class="g-tag new">v3</span></div>
+        <div class="g-desc">Tapered ResMLPs: <code>e_ll = lift_128 + Δ_256 + Δ_512 + Δ_ll</code> (4/3/2/1 blks).</div>
+      </div>
+      <div class="g-item">
+        <div class="g-term">surrogate <span class="g-tag">v2 / v3</span></div>
+        <div class="g-desc">Per-pair LPAP-ring Transformer: tokens → local-class logits (12L/256d).</div>
+      </div>
+      <div class="g-item">
+        <div class="g-term">resolver <span class="g-tag new">rename</span></div>
+        <div class="g-desc">Per-pair LPAP-ring Transformer: code <code>(a, w)</code> → probe logits (was <code>decoder</code>).</div>
+      </div>
+      <div class="g-item">
+        <div class="g-term">restorer <span class="g-tag new">v3</span></div>
+        <div class="g-desc">Per-pair tapered ResMLP (3/2/1 blks): scattered decoded energy <code>ê</code> → restored energy.</div>
+      </div>
+      <div class="g-item">
+        <div class="g-term">renderer <span class="g-tag new">v3</span></div>
+        <div class="g-desc">Shared 4-blk ResMLP: restored energy → reconstructed signal <code>x̂</code>.</div>
+      </div>
+      <div class="g-item">
+        <div class="g-term">energizer <span class="g-tag new">v3</span></div>
+        <div class="g-desc">Phase 3 single 6-blk ResMLP: raw signal <code>x</code> → energy <code>e</code> (replaces lifters).</div>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<script>
+  const PASS_INFO = {
+    "128:128": {
+      weight: "1/16 (tier 1/4 ÷ 4)",
+      lifters: ["128"],
+      chain: "lift_128(z₁₂₈) → e₁₂₈ → surrogate₁₂₈ / LPAP₁₂₈ → resolver₁₂₈ → restorer₁₂₈ → renderer → L2(x̂, x₁₂₈*)",
+      why: "Teaches lift_128 to encode the top 148 PCA directions into winning LPAP₁₂₈ slots all by itself."
+    },
+    "128:256": {
+      weight: "1/16 (tier 1/4 ÷ 4)",
+      lifters: ["128", "256"],
+      chain: "e₁₂₈ + Δ₂₅₆ → e₂₅₆ → surrogate₁₂₈ / LPAP₁₂₈ → resolver₁₂₈ → restorer₁₂₈ → renderer → L2(x̂, x₁₂₈*)",
+      why: "Ensures Δ₂₅₆ does not clobber the coarse LPAP₁₂₈ winners or corrupt x₁₂₈* decoding."
+    },
+    "128:512": {
+      weight: "1/16 (tier 1/4 ÷ 4)",
+      lifters: ["128", "256", "512"],
+      chain: "e₂₅₆ + Δ₅₁₂ → e₅₁₂ → surrogate₁₂₈ / LPAP₁₂₈ → resolver₁₂₈ → restorer₁₂₈ → renderer → L2(x̂, x₁₂₈*)",
+      why: "Ensures Δ₅₁₂ stays compatible with LPAP₁₂₈ selection and restoration."
+    },
+    "128:ll": {
+      weight: "1/16 (tier 1/4 ÷ 4)",
+      lifters: ["128", "256", "512", "ll"],
+      chain: "e₅₁₂ + Δ_ll → e_ll → surrogate₁₂₈ / LPAP₁₂₈ → resolver₁₂₈ → restorer₁₂₈ → renderer → L2(x̂, x₁₂₈*)",
+      why: "Full-stack pass: verifies the final energy e_ll (the Phase 3 handoff target) decodes cleanly at LPAP₁₂₈."
+    },
+    "256:256": {
+      weight: "1/12 (tier 1/4 ÷ 3)",
+      lifters: ["128", "256"],
+      chain: "e₁₂₈ + Δ₂₅₆ → e₂₅₆ → surrogate₂₅₆ / LPAP₂₅₆ → resolver₂₅₆ → restorer₂₅₆ → renderer → L2(x̂, x₂₅₆*)",
+      why: "Teaches Δ₂₅₆ to add the second 148 PCA dims so e₂₅₆ reaches the 296-dim teacher x₂₅₆*."
+    },
+    "256:512": {
+      weight: "1/12 (tier 1/4 ÷ 3)",
+      lifters: ["128", "256", "512"],
+      chain: "e₂₅₆ + Δ₅₁₂ → e₅₁₂ → surrogate₂₅₆ / LPAP₂₅₆ → resolver₂₅₆ → restorer₂₅₆ → renderer → L2(x̂, x₂₅₆*)",
+      why: "Prevents Δ₅₁₂ from interfering with LPAP₂₅₆'s selected values."
+    },
+    "256:ll": {
+      weight: "1/12 (tier 1/4 ÷ 3)",
+      lifters: ["128", "256", "512", "ll"],
+      chain: "e₅₁₂ + Δ_ll → e_ll → surrogate₂₅₆ / LPAP₂₅₆ → resolver₂₅₆ → restorer₂₅₆ → renderer → L2(x̂, x₂₅₆*)",
+      why: "Full-stack pass: verifies e_ll decodes cleanly to x₂₅₆* through LPAP₂₅₆."
+    },
+    "512:512": {
+      weight: "1/8 (tier 1/4 ÷ 2)",
+      lifters: ["128", "256", "512"],
+      chain: "e₂₅₆ + Δ₅₁₂ → e₅₁₂ → surrogate₅₁₂ / LPAP₅₁₂ → resolver₅₁₂ → restorer₅₁₂ → renderer → L2(x̂, x₅₁₂*)",
+      why: "Teaches Δ₅₁₂ to carry the next 288 PCA dims so e₅₁₂ reaches x₅₁₂*."
+    },
+    "512:ll": {
+      weight: "1/8 (tier 1/4 ÷ 2)",
+      lifters: ["128", "256", "512", "ll"],
+      chain: "e₅₁₂ + Δ_ll → e_ll → surrogate₅₁₂ / LPAP₅₁₂ → resolver₅₁₂ → restorer₅₁₂ → renderer → L2(x̂, x₅₁₂*)",
+      why: "Full-stack pass: verifies e_ll decodes cleanly to x₅₁₂* through LPAP₅₁₂ without Δ_ll interference."
+    },
+    "ll:ll": {
+      weight: "1/4 (tier 1/4 ÷ 1)",
+      lifters: ["128", "256", "512", "ll"],
+      chain: "e₅₁₂ + Δ_ll → e_ll → (identity, no LPAP/restorer) → renderer → L2(x̂, x)",
+      why: "Keeps e_ll information-preserving for the full 1024-dim signal; Δ_ll only adds the last 440 fine dims."
+    }
+  };
+
+  const cells = document.querySelectorAll("#pass-matrix td.active-cell");
+  const allLifters = ["128", "256", "512", "ll"];
+
+  function selectCell(cell) {
+    cells.forEach(c => c.classList.remove("selected"));
+    cell.classList.add("selected");
+    const tier = cell.dataset.tier;
+    const prefix = cell.dataset.prefix;
+    const info = PASS_INFO[`${tier}:${prefix}`];
+    const tierLabel = tier === "ll" ? "lossless" : `LPAP_${tier}`;
+    document.getElementById("ins-title").textContent = `(${tierLabel}, e_${prefix})`;
+    document.getElementById("ins-weight").textContent = info.weight;
+    document.getElementById("ins-chain").textContent = info.chain;
+    document.getElementById("ins-why").textContent = info.why;
+
+    allLifters.forEach(id => {
+      const g = document.getElementById(`lg-${id}`);
+      const on = info.lifters.includes(id);
+      g.classList.toggle("lifter-dim", !on);
+      g.classList.toggle("lifter-hi", on);
+    });
+  }
+
+  cells.forEach(c => c.addEventListener("click", () => selectCell(c)));
+  selectCell(document.querySelector("#pass-matrix td.selected"));
+
+  // Gradient mode toggle
+  const gradSvg = document.getElementById("grad-svg");
+  document.querySelectorAll("#grad-toggle .btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#grad-toggle .btn").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      gradSvg.classList.remove("mode-fwd", "mode-bwd");
+      if (btn.dataset.mode === "fwd") gradSvg.classList.add("mode-fwd");
+      if (btn.dataset.mode === "bwd") gradSvg.classList.add("mode-bwd");
+    });
+  });
+</script>
+</body>
+</html>

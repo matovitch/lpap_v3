@@ -1,0 +1,231 @@
+"""Shared builders, precision/compile helpers, and exact-LPAP diagnostics for v3 stages."""
+
+from __future__ import annotations
+
+import contextlib
+from collections.abc import Iterator, Sequence
+from pathlib import Path
+from typing import Any
+
+import torch
+from torch import nn
+
+from lpap.codec import ResolverInputs, decoded_energy, frontend
+from lpap.data import ImageSet, ensure_images, load_images
+from lpap.gallery import grid, signal_tiles, write_png
+from lpap.geometry import PairGeometry, PairSpec
+from lpap.losses import accuracies, amplitude_weights, normalized_entropy, signal_l2
+from lpap.lpap import ExactCode, exact_code
+from lpap.pca import PCATeacher
+from lpap.resmlp import LifterStack, ResMLP
+from lpap.resolver import Resolver
+from lpap.runtime import checkpoint
+from lpap.runtime.config import ModelConfig, StorageConfig, load_model, load_storage
+from lpap.runtime.hub import ArtifactStore
+from lpap.runtime.run import BEST
+from lpap.surrogate import Surrogate
+
+PCA_FILE = "pca.pt"
+
+
+def default_device() -> torch.device:
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+def autocast(device: torch.device) -> contextlib.AbstractContextManager[Any]:
+    if device.type == "cuda":
+        return torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
+    return contextlib.nullcontext()
+
+
+def maybe_compile(module: nn.Module, *, enabled: bool, device: torch.device) -> nn.Module:
+    if enabled and device.type == "cuda":
+        return torch.compile(module)  # type: ignore[return-value]
+    return module
+
+
+def lossy_pairs(model: ModelConfig) -> tuple[PairSpec, ...]:
+    return tuple(spec for spec in model.pairs if spec.bucket_count != model.value_count)
+
+
+def lossless_pair(model: ModelConfig) -> PairSpec:
+    found = [spec for spec in model.pairs if spec.bucket_count == model.value_count]
+    if len(found) != 1:
+        raise ValueError(f"expected exactly one lossless pair, got {[s.name for s in found]}")
+    return found[0]
+
+
+def build_geometries(model: ModelConfig, device: torch.device) -> dict[str, PairGeometry]:
+    return {spec.name: PairGeometry(spec, model.value_count).to(device) for spec in lossy_pairs(model)}
+
+
+def build_surrogates(model: ModelConfig, geometries: dict[str, PairGeometry], device: torch.device) -> nn.ModuleDict:
+    return nn.ModuleDict({name: Surrogate(geom, model.surrogate).to(device) for name, geom in geometries.items()})
+
+
+def build_resolvers(model: ModelConfig, geometries: dict[str, PairGeometry], device: torch.device) -> nn.ModuleDict:
+    return nn.ModuleDict({name: Resolver(geom, model.resolver).to(device) for name, geom in geometries.items()})
+
+
+def build_restorers(model: ModelConfig, device: torch.device) -> nn.ModuleDict:
+    return nn.ModuleDict(
+        {
+            spec.name: ResMLP(model.value_count, blocks, model.resmlp).to(device)
+            for spec, blocks in zip(lossy_pairs(model), model.restorer_blocks, strict=True)
+        }
+    )
+
+
+def build_renderer(model: ModelConfig, device: torch.device) -> ResMLP:
+    return ResMLP(model.value_count, model.renderer_blocks, model.resmlp).to(device)
+
+
+def build_energizer(model: ModelConfig, device: torch.device) -> ResMLP:
+    return ResMLP(model.value_count, model.energizer_blocks, model.resmlp).to(device)
+
+
+def build_lifters(model: ModelConfig, slice_widths: Sequence[int], device: torch.device) -> LifterStack:
+    return LifterStack(
+        [spec.name for spec in model.pairs],
+        slice_widths,
+        model.lifter_blocks,
+        model.resmlp,
+    ).to(device)
+
+
+def load_dataset(
+    root: Path,
+    model: ModelConfig,
+    storage: StorageConfig,
+    device: torch.device,
+    *,
+    images_path: Path | None = None,
+) -> ImageSet:
+    path = images_path or ensure_images(root, bucket=storage.images_bucket, remote=storage.images_remote)
+    return ImageSet(load_images(path), device, normalize=model.normalize)
+
+
+def make_store(root: Path, storage: StorageConfig, *, upload: bool = True) -> ArtifactStore:
+    return ArtifactStore(root, storage.artifacts_repo if upload else None)
+
+
+def fetch_checkpoint(store: ArtifactStore, source: str | Path, default_file: str = BEST) -> dict[str, Any]:
+    """Load a checkpoint from an explicit path or a run name in ``store``."""
+    path = Path(source)
+    if path.is_file():
+        return checkpoint.load(path)
+    fetched = store.fetch(str(source), default_file)
+    if fetched is None:
+        raise FileNotFoundError(f"checkpoint {source!r}/{default_file} not found locally or remotely")
+    return checkpoint.load(fetched)
+
+
+def extract_weights(payload: dict[str, Any]) -> dict[str, Any]:
+    if "weights" in payload:
+        return payload["weights"]
+    if "task" in payload and isinstance(payload["task"], dict) and "weights" in payload["task"]:
+        return payload["task"]["weights"]
+    return payload
+
+
+def load_pca_teacher(store: ArtifactStore, source: str | Path, device: torch.device) -> PCATeacher:
+    payload = fetch_checkpoint(store, source, default_file=PCA_FILE)
+    pca_data = payload["pca"] if "pca" in payload else payload
+    return PCATeacher.from_payload(pca_data, device=device)
+
+
+@contextlib.contextmanager
+def eval_context(modules: Sequence[nn.Module], optimizer: torch.optim.Optimizer | None = None) -> Iterator[None]:
+    """Switch modules and (if schedule-free) optimizer to eval mode, restoring train mode on exit."""
+    was_training = [m.training for m in modules]
+    for m in modules:
+        m.eval()
+    if optimizer is not None and hasattr(optimizer, "eval"):
+        optimizer.eval()
+    try:
+        yield
+    finally:
+        if optimizer is not None and hasattr(optimizer, "train"):
+            optimizer.train()
+        for m, prev in zip(modules, was_training, strict=True):
+            m.train(prev)
+
+
+def kept_energy_share(code: ExactCode, energy: torch.Tensor) -> torch.Tensor:
+    kept = code.amplitudes.detach().float().square().sum(dim=-1)
+    total = energy.detach().float().square().sum(dim=-1).clamp_min(1e-12)
+    return (kept / total).mean()
+
+
+def support_entropy(code: ExactCode, value_count: int) -> torch.Tensor:
+    counts = torch.bincount(code.sources.detach().flatten(), minlength=value_count)
+    return normalized_entropy(counts)
+
+
+@torch.no_grad()
+def evaluate_tier_exact(
+    energy: torch.Tensor,
+    target: torch.Tensor,
+    geometry: PairGeometry,
+    *,
+    surrogate: nn.Module | None,
+    resolver: nn.Module,
+    restorer: nn.Module,
+    renderer: nn.Module,
+    ce_weight_power: float,
+    use_triton: bool = True,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Run exact LPAP forward for one lossy tier and return ``(reconstruction, metrics)``."""
+    tokens = geometry.fold(energy)
+    code = exact_code(energy, geometry, use_triton=use_triton)
+    inputs = frontend(tokens, code, geometry, logits=None)
+    p_logits = resolver(inputs.amplitudes, inputs.dib_weights)
+    dec_e = decoded_energy(inputs, p_logits, geometry)
+    recon = renderer(restorer(dec_e))
+
+    weights = amplitude_weights(code, ce_weight_power)
+    res_acc, res_wacc = accuracies(p_logits, code.probes, weights)
+    metrics: dict[str, torch.Tensor] = {
+        "rec": signal_l2(recon, target),
+        "res_acc": res_acc,
+        "res_wacc": res_wacc,
+        "kept_share": kept_energy_share(code, energy),
+        "support_entropy": support_entropy(code, geometry.value_count),
+    }
+    if surrogate is not None:
+        s_logits = surrogate(tokens)
+        surr_acc, surr_wacc = accuracies(s_logits, code.local_classes, weights)
+        metrics["surr_acc"] = surr_acc
+        metrics["surr_wacc"] = surr_wacc
+    return recon, metrics
+
+
+def resolve_configs(
+    model_overrides: dict[str, Any] | None = None,
+    storage_overrides: dict[str, Any] | None = None,
+) -> tuple[ModelConfig, StorageConfig]:
+    return load_model(model_overrides), load_storage(storage_overrides)
+
+
+def set_lr(optimizer: torch.optim.Optimizer, lr: float) -> None:
+    for group in optimizer.param_groups:
+        group["lr"] = lr
+
+
+def slice_exact_code(code: ExactCode, start: int, end: int) -> ExactCode:
+    return ExactCode(
+        amplitudes=code.amplitudes[start:end],
+        dibs=code.dibs[start:end],
+        probes=code.probes[start:end],
+        sources=code.sources[start:end],
+        local_classes=code.local_classes[start:end],
+    )
+
+
+def resolver_inputs_detached(inputs: ResolverInputs) -> tuple[torch.Tensor, torch.Tensor]:
+    return inputs.amplitudes.detach(), inputs.dib_weights.detach()
+
+
+def write_signal_gallery(path: Path, rows: Sequence[torch.Tensor], dataset: ImageSet) -> Path:
+    tiles = [signal_tiles(row, mean=dataset.mean, std=dataset.std) for row in rows]
+    return write_png(path, grid(tiles))

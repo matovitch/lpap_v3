@@ -1,0 +1,13 @@
+.pixi/*
+!.pixi/config.toml
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.pytest_cache/
+data/
+checkpoints/
+logs/
+secrets.toml
+*.egg-info/
+lpap_root/
+__marimo__/

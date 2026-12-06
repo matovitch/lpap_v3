@@ -1,0 +1,49 @@
+value_count = 1024
+image_side = 32
+normalize = false
+
+# Cumulative bit-matched PCA rung widths (C_eff) and tapered ResMLP depths.
+rung_widths = [148, 296, 584, 1024]
+lifter_blocks = [4, 3, 2, 1]
+restorer_blocks = [3, 2, 1]
+renderer_blocks = 4
+energizer_blocks = 6
+
+[resmlp]
+d_model = 1024
+d_ff = 2048
+
+[surrogate]
+hidden_dim = 256
+layer_count = 12
+head_count = 8
+rms_eps = 1e-6
+
+[resolver]
+hidden_dim = 256
+layer_count = 8
+head_count = 8
+position = false
+
+[[pairs]]
+name = "c128_k16"
+bucket_count = 128
+k_max = 16
+permutation_seed = 123
+
+[[pairs]]
+name = "c256_k24"
+bucket_count = 256
+k_max = 24
+permutation_seed = 256
+
+[[pairs]]
+name = "c512_k32"
+bucket_count = 512
+k_max = 32
+permutation_seed = 512
+
+[[pairs]]
+name = "lossless"
+bucket_count = 1024
+k_max = 1
