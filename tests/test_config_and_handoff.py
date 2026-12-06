@@ -16,7 +16,6 @@ from lpap.runtime.run import RunConfig
 from lpap.stages import phase1, phase2, phase3b
 from lpap.stages.phase3a import Phase3aConfig, Phase3aTask
 from lpap.stages.phase3b import Phase3bConfig, Phase3bTask
-from lpap.stages.phase4 import Phase4Config, Phase4Task
 from lpap.surrogate import SurrogateConfig
 
 
@@ -162,7 +161,7 @@ def test_checkpoint_model_config_mismatch_raises(tmp_path: Path):
             device=device,
         )
 
-    # Direct task-level checks for Phase 3a, Phase 3b, Phase 4.
+    # Direct task-level checks for Phase 3a and Phase 3b.
     pca = PCATeacher.fit(dataset.iter_train(16), model_a.rung_widths)
     p2_task = phase2.Phase2Task(
         model_a,
@@ -210,15 +209,3 @@ def test_checkpoint_model_config_mismatch_raises(tmp_path: Path):
             phase3a_weights=p3a_weights,
             device=device,
         )
-
-    p3b_task = Phase3bTask(
-        model_a,
-        cfg3b,
-        dataset,
-        phase2_weights=p2_weights,
-        phase3a_weights=p3a_weights,
-        device=device,
-    )
-    cfg4 = load(Phase4Config, "phase4", {"batch_size": 8, "compile": False})
-    with pytest.raises(ConfigError, match="mismatch"):
-        Phase4Task(model_b, cfg4, dataset, p3b_task.weights(), device=device)

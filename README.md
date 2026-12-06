@@ -1,6 +1,6 @@
 # LPAP v3
 
-Layout-agnostic, non-flow LPAP reboot using a frozen exact-PCA progressive teacher (Phase 1), an additive tapered lifter stack with 10 upper-triangular LPAP passes (Phase 2), single-energizer distillation + raw end-to-end post-training (Phase 3), and optional exact-LPAP backend polish (Phase 4).
+Layout-agnostic, non-flow LPAP reboot using a frozen exact-PCA progressive teacher (Phase 1), an additive tapered lifter stack with 10 upper-triangular LPAP passes (Phase 2), and single-energizer distillation + raw end-to-end post-training (Phase 3).
 
 - Design spec: [`DESIGN.md`](DESIGN.md)
 - Foundational contracts: [`FOUNDATION.md`](FOUNDATION.md)

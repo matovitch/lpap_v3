@@ -1,4 +1,4 @@
-"""Stage B end-to-end smoke test: Phase 1 → Phase 2 → Phase 3a → Phase 3b → Phase 4 on tiny images."""
+"""Stage B end-to-end smoke test: Phase 1 → Phase 2 → Phase 3a → Phase 3b on tiny images."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from pathlib import Path
 
 import torch
 
-from lpap.stages import phase1, phase2, phase3a, phase3b, phase4
+from lpap.stages import phase1, phase2, phase3a, phase3b
 
 
 def _tiny_model_overrides() -> dict[str, object]:
@@ -48,7 +48,7 @@ def _make_synthetic_archive(path: Path) -> Path:
     return path
 
 
-def test_full_v3_pipeline_phase1_through_phase4(tmp_path: Path) -> None:
+def test_full_v3_pipeline_phase1_through_phase3b(tmp_path: Path) -> None:
     images_path = _make_synthetic_archive(tmp_path / "tiny_images.pt")
     root = tmp_path / "root"
     model_ov = _tiny_model_overrides()
@@ -149,30 +149,3 @@ def test_full_v3_pipeline_phase1_through_phase4(tmp_path: Path) -> None:
     assert p3b.step == 10
     assert (root / "runs" / "p3b" / "best.pt").is_file()
     assert (root / "runs" / "p3b" / "gallery.png").is_file()
-
-    # Phase 4: optional exact-LPAP backend polish.
-    p4 = phase4.train(
-        root,
-        run="p4",
-        phase3b_source="p3b",
-        overrides={
-            "batch_size": 8,
-            "learning_rate": 1e-3,
-            "warmup_steps": 2,
-            "validation_batches": 1,
-            "compile": False,
-            "gallery_samples": 4,
-            "run.steps": 10,
-            "run.log_every": 5,
-            "run.validate_every": 5,
-            "run.checkpoint_every": 10,
-            "run.upload_every": 10,
-        },
-        model_overrides=model_ov,
-        upload=False,
-        images_path=images_path,
-        device=cpu,
-    )
-    assert p4.step == 10
-    assert (root / "runs" / "p4" / "best.pt").is_file()
-    assert (root / "runs" / "p4" / "gallery.png").is_file()

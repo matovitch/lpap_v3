@@ -95,9 +95,6 @@ cross-entropy evaluated on **detached** inputs:
 
 - `surrogate_ce(surrogate(T.detach()), code)` updates `surrogate` only.
 - `probe_ce(resolver(a.detach(), w.detach()), code)` updates `resolver` only.
-- In Phase 4 (optional backend polish), `energizer` is frozen, `surrogate` is
-  removed, `p_logits` is detached into `decoded_energy`, and `resolver` still
-  trains strictly on `probe_ce` while `restorer + renderer` train on `L_rec`.
 
 ---
 

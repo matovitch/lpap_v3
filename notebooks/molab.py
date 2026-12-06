@@ -19,7 +19,7 @@ def _(mo):
     Progressive PCA-bootstrapped, layout-agnostic LPAP. One foreground cell per
     phase: **Phase 1** (exact PCA teacher) → **Phase 2** (additive lifter stack
     + LPAP joint training) → **Phase 3a** (energizer distillation) → **Phase 3b**
-    (raw end-to-end fine-tune) → **Phase 4** (optional exact-LPAP backend polish).
+    (raw end-to-end fine-tune).
 
     Interrupting a training cell saves and uploads; re-running the cell resumes.
 
@@ -309,34 +309,6 @@ def run_phase3b(device, images_path, mo, phase3b_button, progress_view, root, st
     )
     p3b_result
     return (p3b_result,)
-
-
-@app.cell
-def _(mo):
-    mo.md("""
-    ## Phase 4 (Optional) — Exact-LPAP Backend Polish
-    """)
-    phase4_button = mo.ui.run_button(label="Run Phase 4")
-    phase4_button
-    return (phase4_button,)
-
-
-@app.cell
-def run_phase4(device, images_path, mo, phase4_button, progress_view, root, store):
-    mo.stop(not phase4_button.value, mo.md("_Press **Run Phase 4**._"))
-    from lpap.stages import phase4
-
-    p4_result = phase4.train(
-        root,
-        run="phase4-s0",
-        phase3b_source="phase3b-s0",
-        upload=store.remote,
-        images_path=images_path,
-        progress=progress_view("phase4-s0"),
-        device=device,
-    )
-    p4_result
-    return (p4_result,)
 
 
 if __name__ == "__main__":

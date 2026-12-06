@@ -33,7 +33,7 @@ progressive representation in 2 seconds with zero dead dimensions.
 `lpap_v3` is a standalone, layout-agnostic, non-flow reboot that uses frozen
 exact PCA as a progressive teacher to shape the energy space (Phase 2), then
 distills into a single direct `energizer` and fine-tunes end-to-end on raw
-signal L2 (Phase 3, plus optional Phase 4 backend polish).
+signal L2 (Phase 3).
 
 ## Pipeline
 
@@ -172,12 +172,6 @@ quality.**
              + Σ_{C ∈ {128,256,512}} [ λ_s · CE_a2(surrogate_C, e)
                                      + λ_d · CE_a2(resolver_C, e) ]
 
-### Phase 4 (optional): exact-LPAP backend polish
-
-Freeze `energizer` and drop `surrogate_C` completely, then run a short polish
-of `resolver_C + restorer_C + renderer` on the fixed exact LPAP codes (fast,
-zero selection drift, cleans up any residual train/inference mismatch).
-
 ## First checks (empirical baselines on `valA`)
 
 1024-dim, `×1e-3` MSE (lower is better); `N(0,1)` empirical dib entropy
@@ -210,5 +204,5 @@ zero selection drift, cleans up any residual train/inference mismatch).
 - **Diagnostics:** log the usual metrics plus `energy_mean` and `energy_std`
   per prefix `e_C` (since energy is unanchored). Keep a short surrogate/resolver
   warm-up fallback in mind if early Phase 2 runs show noisy STE gradients.
-- **Schedules:** finalize Phase 2 / 3a / 3b / 4 step counts, LR, and warmup
+- **Schedules:** finalize Phase 2 / 3a / 3b step counts, LR, and warmup
   schedules once bring-up throughput on RTX 6000 is measured.

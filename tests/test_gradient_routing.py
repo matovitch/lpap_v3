@@ -1,4 +1,4 @@
-"""Stage A tests for end-to-end gradient routing across Phases 2, 3b, and 4."""
+"""Stage A tests for end-to-end gradient routing across Phases 2 and 3b."""
 
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ from lpap.runtime.config import ModelConfig
 from lpap.runtime.run import RunConfig
 from lpap.stages.phase2 import Phase2Config, Phase2Task
 from lpap.stages.phase3b import Phase3bConfig, Phase3bTask
-from lpap.stages.phase4 import Phase4Config, Phase4Task
 from lpap.surrogate import SurrogateConfig
 
 
@@ -97,7 +96,7 @@ def test_phase2_gradient_routing_isolates_surrogate_and_resolver() -> None:
         assert all(torch.isfinite(p.grad).all() for p in mod.parameters() if p.grad is not None)
 
 
-def test_phase3b_and_phase4_gradient_routing() -> None:
+def test_phase3b_gradient_routing() -> None:
     torch.manual_seed(1)
     model = _tiny_model()
     dataset = _tiny_dataset()
@@ -126,36 +125,3 @@ def test_phase3b_and_phase4_gradient_routing() -> None:
     assert _has_nonzero_grad(task3b.renderer)
     assert _has_zero_or_no_grad(task3b.surrogates)
     assert _has_zero_or_no_grad(task3b.resolvers)
-
-    # Phase 4: energizer is frozen; resolvers train ONLY from CE; restorers+renderer from L_rec.
-    p3b_weights = task3b.weights()
-    cfg4_no_ce = Phase4Config(
-        batch_size=8,
-        learning_rate=1e-3,
-        warmup_steps=0,
-        min_lr_ratio=0.1,
-        weight_decay=0.0,
-        grad_clip=0.0,
-        ce_loss_weight=0.0,
-        validation_batches=1,
-        seed=0,
-        compile=False,
-        gallery_samples=4,
-        run=_tiny_run(),
-    )
-    task4 = Phase4Task(model, cfg4_no_ce, dataset, p3b_weights, device=torch.device("cpu"))
-    loss4, _ = task4.compute_batch_loss(signals)
-    loss4.backward()
-    assert _has_zero_or_no_grad(task4.energizer)
-    assert _has_zero_or_no_grad(task4.resolvers)
-    assert _has_nonzero_grad(task4.restorers)
-    assert _has_nonzero_grad(task4.renderer)
-
-    cfg4_full = Phase4Config(**{**cfg4_no_ce.__dict__, "ce_loss_weight": 0.05})
-    task4_full = Phase4Task(model, cfg4_full, dataset, p3b_weights, device=torch.device("cpu"))
-    loss4_full, _ = task4_full.compute_batch_loss(signals)
-    loss4_full.backward()
-    assert _has_zero_or_no_grad(task4_full.energizer)
-    assert _has_nonzero_grad(task4_full.resolvers)
-    assert _has_nonzero_grad(task4_full.restorers)
-    assert _has_nonzero_grad(task4_full.renderer)

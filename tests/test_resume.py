@@ -1,4 +1,4 @@
-"""Resume round-trip tests for all four trainable stages."""
+"""Resume round-trip tests for all three trainable stages."""
 
 from __future__ import annotations
 
@@ -17,7 +17,6 @@ from lpap.runtime.run import RunConfig
 from lpap.stages.phase2 import Phase2Config, Phase2Task
 from lpap.stages.phase3a import Phase3aConfig, Phase3aTask
 from lpap.stages.phase3b import Phase3bConfig, Phase3bTask
-from lpap.stages.phase4 import Phase4Config, Phase4Task
 from lpap.surrogate import SurrogateConfig
 
 
@@ -141,57 +140,8 @@ def _build_task(stage: str, model: ModelConfig, dataset: ImageSet, pca: PCATeach
     p3a_task.train_step()
     p3a_weights = p3a_task.weights()
 
-    if stage == "phase3b":
-        cfg3b = Phase3bConfig(
-            batch_size=8,
-            learning_rate=1e-3,
-            warmup_steps=2,
-            min_lr_ratio=0.1,
-            weight_decay=0.01,
-            grad_clip=1.0,
-            ce_loss_weight=1.0,
-            validation_batches=1,
-            seed=7,
-            compile=False,
-            gallery_samples=4,
-            run=run_cfg,
-        )
-        return Phase3bTask(
-            model,
-            cfg3b,
-            dataset,
-            phase2_weights=p2_weights,
-            phase3a_weights=p3a_weights,
-            device=device,
-        )
-
-    assert stage == "phase4"
-    p3b_cfg = Phase3bConfig(
-        batch_size=8,
-        learning_rate=1e-3,
-        warmup_steps=1,
-        min_lr_ratio=0.1,
-        weight_decay=0.0,
-        grad_clip=1.0,
-        ce_loss_weight=1.0,
-        validation_batches=1,
-        seed=7,
-        compile=False,
-        gallery_samples=4,
-        run=run_cfg,
-    )
-    p3b_task = Phase3bTask(
-        model,
-        p3b_cfg,
-        dataset,
-        phase2_weights=p2_weights,
-        phase3a_weights=p3a_weights,
-        device=device,
-    )
-    p3b_task.train_step()
-    p3b_weights = p3b_task.weights()
-
-    cfg4 = Phase4Config(
+    assert stage == "phase3b"
+    cfg3b = Phase3bConfig(
         batch_size=8,
         learning_rate=1e-3,
         warmup_steps=2,
@@ -205,10 +155,17 @@ def _build_task(stage: str, model: ModelConfig, dataset: ImageSet, pca: PCATeach
         gallery_samples=4,
         run=run_cfg,
     )
-    return Phase4Task(model, cfg4, dataset, p3b_weights, device=device)
+    return Phase3bTask(
+        model,
+        cfg3b,
+        dataset,
+        phase2_weights=p2_weights,
+        phase3a_weights=p3a_weights,
+        device=device,
+    )
 
 
-@pytest.mark.parametrize("stage", ["phase2", "phase3a", "phase3b", "phase4"])
+@pytest.mark.parametrize("stage", ["phase2", "phase3a", "phase3b"])
 def test_resume_round_trip_exact(tmp_path: Path, stage: str):
     model = _tiny_model()
     dataset = _tiny_dataset(torch.device("cpu"))

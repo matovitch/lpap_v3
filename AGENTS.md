@@ -5,7 +5,7 @@
 - Design spec: [`DESIGN.md`](DESIGN.md) (visual: [`docs/lpap_v3_architecture.html`](docs/lpap_v3_architecture.html)).
 - Foundational invariants (LPAP math, §3 gradient routing, §7 runtime): [`FOUNDATION.md`](FOUNDATION.md).
 - Terminology contract: [`GLOSSARY.md`](GLOSSARY.md).
-- Default configs live in `src/lpap/configs/{model,storage,phase2,phase3a,phase3b,phase4}.toml`.
+- Default configs live in `src/lpap/configs/{model,storage,phase2,phase3a,phase3b}.toml`.
   **Never guess config keys — inspect `src/lpap/configs/*.toml` or the dataclass in `src/lpap/stages/*.py`.**
 
 ## Pipeline overview
@@ -14,7 +14,6 @@
 2. **Phase 2 (`lpap.stages.phase2.train`)**: tapered additive lifter stack (`lift_128 + delta_256 + delta_512 + delta_ll`) + layout-agnostic LPAP backend (`surrogates`, `resolvers`, `restorers`, `renderer`) trained via 10 deterministic upper-triangular sublosses.
 3. **Phase 3a (`lpap.stages.phase3a.train`)**: freeze PCA + lifters; distill direct 6-block `energizer(x) → e_ll` on MSE with downstream exact-LPAP validation checks.
 4. **Phase 3b (`lpap.stages.phase3b.train`)**: discard PCA + lifters; fine-tune `energizer + surrogates + resolvers + restorers + renderer` end-to-end on raw signal L2 (equal `1/4` tier weights). Requires both `phase2_source` and `phase3a_source` unless `from_scratch=True` is explicitly set.
-5. **Phase 4 (`lpap.stages.phase4.train`, optional)**: freeze `energizer`, drop `surrogates`, polish `resolvers + restorers + renderer` on exact LPAP codes.
 
 ## Precision & checkpoint invariants
 
