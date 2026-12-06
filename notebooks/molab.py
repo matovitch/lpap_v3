@@ -243,11 +243,11 @@ def run_phase2(device, images_path, mo, phase2_button, progress_view, root, stor
 
     p2_result = phase2.train(
         root,
-        run="phase2-s0",
+        run="phase2-s1",
         pca_source="phase1-pca",
         upload=store.remote,
         images_path=images_path,
-        progress=progress_view("phase2-s0"),
+        progress=progress_view("phase2-s1"),
         device=device,
     )
     p2_result
@@ -272,7 +272,7 @@ def run_phase3a(device, images_path, mo, phase3a_button, progress_view, root, st
     p3a_result = phase3a.train(
         root,
         run="phase3a-s0",
-        phase2_source="phase2-s0",
+        phase2_source="phase2-s1",
         upload=store.remote,
         images_path=images_path,
         progress=progress_view("phase3a-s0"),
@@ -300,7 +300,7 @@ def run_phase3b(device, images_path, mo, phase3b_button, progress_view, root, st
     p3b_result = phase3b.train(
         root,
         run="phase3b-s0",
-        phase2_source="phase2-s0",
+        phase2_source="phase2-s1",
         phase3a_source="phase3a-s0",
         upload=store.remote,
         images_path=images_path,

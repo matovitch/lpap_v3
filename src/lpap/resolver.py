@@ -11,6 +11,8 @@ from torch import nn
 from lpap.geometry import PairGeometry
 from lpap.transformer import TransformerBlock
 
+RMS_EPS = 1e-6
+
 
 @dataclass(frozen=True)
 class ResolverConfig:
@@ -44,9 +46,12 @@ class Resolver(nn.Module):
         amplitudes: Float[torch.Tensor, "batch c"],
         dib_weights: Float[torch.Tensor, "batch c k"],
     ) -> Float[torch.Tensor, "batch c p"]:
+        amp_f = amplitudes.float()
+        rms = amp_f.square().mean(dim=-1, keepdim=True).add(RMS_EPS).sqrt()
+        normed = (amp_f / rms).to(amplitudes.dtype)
         lanes = self.source_lane(self.source_lanes)
         hidden = (
-            self.amplitude(amplitudes.unsqueeze(-1))
+            self.amplitude(normed.unsqueeze(-1))
             + torch.einsum("bck,ckh->bch", dib_weights.to(lanes.dtype), lanes)
             + self.dib(dib_weights.to(self.dib.weight.dtype))
         )

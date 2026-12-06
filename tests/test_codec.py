@@ -77,3 +77,22 @@ def test_dib_entropy_bits_bounds() -> None:
     unif_code = ExactCode(amplitudes=dummy, dibs=uniform, probes=zeros, sources=zeros, local_classes=zeros)
     assert float(dib_entropy_bits(const_code, k_max=8)) == pytest.approx(0.0, abs=1e-6)
     assert float(dib_entropy_bits(unif_code, k_max=8)) == pytest.approx(3.0, abs=1e-5)
+
+
+def test_resolver_rms_scale_invariance_and_zero_safe() -> None:
+    torch.manual_seed(3)
+    geom = _tiny_pair()
+    resolver = Resolver(geom, ResolverConfig(hidden_dim=16, layer_count=1, head_count=2)).eval()
+    amplitudes = torch.randn(4, geom.bucket_count) + 0.5
+    dibs = torch.randint(0, geom.k_max, (4, geom.bucket_count))
+    dib_weights = torch.nn.functional.one_hot(dibs, geom.k_max).float()
+
+    base = resolver(amplitudes, dib_weights)
+    scaled = resolver(amplitudes * 10.0, dib_weights)
+    assert torch.allclose(base, scaled, atol=1e-4)
+
+    zeros = torch.zeros(2, geom.bucket_count, requires_grad=True)
+    zero_out = resolver(zeros, dib_weights[:2])
+    assert torch.isfinite(zero_out).all()
+    zero_out.square().mean().backward()
+    assert zeros.grad is not None and torch.isfinite(zeros.grad).all()

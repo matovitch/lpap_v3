@@ -119,8 +119,9 @@ grade against `x_C*`:
 - **Explicit departures from `lpap_v2` `FOUNDATION.md`:**
   1. Direct Pre-Norm ResMLPs replace the 4-step 1D-Hilbert `FlowField`.
   2. Energy `e_C` is left **free** (no per-sample mean anchoring).
-  3. Fixed `a²`-weighted CE and raw-amplitude, position-free `resolver` adopted
-     from S6–S8.
+  3. Fixed `a²`-weighted CE and position-free `resolver` with per-sample
+     RMS-normalized amplitudes (matching `surrogate`, insulating `resolver`
+     from unconstrained energy scale drift).
 
 **Balanced sizing (RTX 6000 96 GB, `B = 64`, `bf16`):**
 All Pre-Norm ResMLPs use `d_model = 1024`, hidden width `d_ff = 2048` (~4.2M
