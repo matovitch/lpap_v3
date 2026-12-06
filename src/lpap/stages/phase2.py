@@ -10,10 +10,8 @@ from typing import Any
 import torch
 from torch import nn
 
-from lpap.codec import decoded_energy, frontend, resolver_through, surrogate_through
 from lpap.data import ImageSet
 from lpap.losses import accuracies, amplitude_weights, probe_ce, signal_l2, surrogate_ce
-from lpap.lpap import exact_code
 from lpap.pca import PCATeacher
 from lpap.runtime.config import ModelConfig, load, to_dict
 from lpap.runtime.optim import learning_rate, make_optimizer
@@ -35,10 +33,10 @@ from lpap.stages._common import (
     load_pca_teacher,
     lossless_pair,
     lossy_pairs,
+    lossy_tier_train_forward,
     make_store,
     maybe_compile,
     resolve_configs,
-    resolver_inputs_detached,
     set_lr,
     slice_exact_code,
     support_entropy,
@@ -133,18 +131,19 @@ class Phase2Task:
         rung_count = len(self.pair_names)
         slices, targets = self.pca.slices_and_targets(signals)
 
+        # Lifters run in fp32 outside autocast so energies and exact LPAP codes are invariant to bf16 rounding.
+        prefixes = self._run_lifters(slices)
+        rec_losses: list[torch.Tensor] = []
+        surr_ce_total = signals.new_zeros((), dtype=torch.float32)
+        res_ce_total = signals.new_zeros((), dtype=torch.float32)
+        metrics: dict[str, torch.Tensor] = {}
+
+        for prefix_name, energy in zip(self.pair_names, prefixes, strict=True):
+            e_fp32 = energy.detach().float()
+            metrics[f"energy_mean/{prefix_name}"] = e_fp32.mean()
+            metrics[f"energy_std/{prefix_name}"] = e_fp32.std(unbiased=False)
+
         with autocast(self.device):
-            prefixes = self._run_lifters(slices)
-            rec_losses: list[torch.Tensor] = []
-            surr_ce_total = signals.new_zeros((), dtype=torch.float32)
-            res_ce_total = signals.new_zeros((), dtype=torch.float32)
-            metrics: dict[str, torch.Tensor] = {}
-
-            for prefix_name, energy in zip(self.pair_names, prefixes, strict=True):
-                e_fp32 = energy.detach().float()
-                metrics[f"energy_mean/{prefix_name}"] = e_fp32.mean()
-                metrics[f"energy_std/{prefix_name}"] = e_fp32.std(unbiased=False)
-
             # Lossy tiers C in {c128, c256, c512}: stack all prefixes C' >= C into one batch.
             for tier_idx, spec in enumerate(self.lossy_specs):
                 name = spec.name
@@ -154,20 +153,23 @@ class Phase2Task:
                 k_count = len(active_prefixes)
                 e_stack = torch.cat(active_prefixes, dim=0)
 
-                tokens = geometry.fold(e_stack)
-                code = exact_code(e_stack, geometry)
-                s_logits_through = surrogate_through(self.surrogates[name], tokens)
-                inputs = frontend(tokens, code, geometry, s_logits_through)
-                p_logits_through = resolver_through(self.resolvers[name], inputs)
-                dec_e = decoded_energy(inputs, p_logits_through, geometry)
-                x_hat_stack = self._run_renderer(self._run_restorers[name](dec_e))
+                out = lossy_tier_train_forward(
+                    e_stack,
+                    geometry,
+                    surrogate=self.surrogates[name],
+                    resolver=self.resolvers[name],
+                    run_surrogate=self._run_surrogates[name],
+                    run_resolver=self._run_resolvers[name],
+                    run_restorer=self._run_restorers[name],
+                    run_renderer=self._run_renderer,
+                )
 
                 # Per-prefix reconstruction MSE (identical to K separate passes).
                 target_c = targets[tier_idx]
                 tier_mses: list[torch.Tensor] = []
                 for k_idx, prefix_name in enumerate(active_names):
                     lo, hi = k_idx * batch_size, (k_idx + 1) * batch_size
-                    pair_mse = signal_l2(x_hat_stack[lo:hi], target_c)
+                    pair_mse = signal_l2(out.recon[lo:hi], target_c)
                     tier_mses.append(pair_mse)
                     metrics[f"rec_pair/{name}_from_{prefix_name}"] = pair_mse.detach()
                 tier_mse = torch.stack(tier_mses).mean()
@@ -175,17 +177,13 @@ class Phase2Task:
                 metrics[f"rec/{name}"] = tier_mse.detach()
 
                 # Detached CE losses averaged per prefix (÷K) so denominator matches K separate passes.
-                s_logits_det = self._run_surrogates[name](tokens.detach())
-                amp_det, dib_w_det = resolver_inputs_detached(inputs)
-                p_logits_det = self._run_resolvers[name](amp_det, dib_w_det)
-
                 s_ces: list[torch.Tensor] = []
                 r_ces: list[torch.Tensor] = []
                 for k_idx in range(k_count):
                     lo, hi = k_idx * batch_size, (k_idx + 1) * batch_size
-                    sub_code = slice_exact_code(code, lo, hi)
-                    s_ces.append(surrogate_ce(s_logits_det[lo:hi], sub_code))
-                    r_ces.append(probe_ce(p_logits_det[lo:hi], sub_code))
+                    sub_code = slice_exact_code(out.code, lo, hi)
+                    s_ces.append(surrogate_ce(out.surr_logits_det[lo:hi], sub_code))
+                    r_ces.append(probe_ce(out.res_logits_det[lo:hi], sub_code))
                 s_ce_tier = torch.stack(s_ces).mean()
                 r_ce_tier = torch.stack(r_ces).mean()
                 surr_ce_total = surr_ce_total + s_ce_tier
@@ -196,10 +194,10 @@ class Phase2Task:
 
                 # Track accuracies & support stats on full-stack prefix e_ll (last chunk).
                 ll_lo = (k_count - 1) * batch_size
-                ll_code = slice_exact_code(code, ll_lo, k_count * batch_size)
+                ll_code = slice_exact_code(out.code, ll_lo, k_count * batch_size)
                 ll_weights = amplitude_weights(ll_code)
-                s_acc, s_wacc = accuracies(s_logits_det[ll_lo:], ll_code.local_classes, ll_weights)
-                r_acc, r_wacc = accuracies(p_logits_det[ll_lo:], ll_code.probes, ll_weights)
+                s_acc, s_wacc = accuracies(out.surr_logits_det[ll_lo:], ll_code.local_classes, ll_weights)
+                r_acc, r_wacc = accuracies(out.res_logits_det[ll_lo:], ll_code.probes, ll_weights)
                 metrics[f"surr_acc/{name}"] = s_acc
                 metrics[f"surr_wacc/{name}"] = s_wacc
                 metrics[f"res_acc/{name}"] = r_acc
@@ -247,16 +245,16 @@ class Phase2Task:
         with eval_context(self.trainable_modules):
             for signals in val_batches:
                 slices, targets = self.pca.slices_and_targets(signals)
+                prefixes = self.lifters(slices)
+                e_ll = prefixes[-1]
+                batch_metrics: dict[str, torch.Tensor] = {}
+
+                for prefix_name, energy in zip(self.pair_names, prefixes, strict=True):
+                    e_fp32 = energy.float()
+                    batch_metrics[f"energy_mean/{prefix_name}"] = e_fp32.mean()
+                    batch_metrics[f"energy_std/{prefix_name}"] = e_fp32.std(unbiased=False)
+
                 with autocast(self.device):
-                    prefixes = self.lifters(slices)
-                    e_ll = prefixes[-1]
-                    batch_metrics: dict[str, torch.Tensor] = {}
-
-                    for prefix_name, energy in zip(self.pair_names, prefixes, strict=True):
-                        e_fp32 = energy.float()
-                        batch_metrics[f"energy_mean/{prefix_name}"] = e_fp32.mean()
-                        batch_metrics[f"energy_std/{prefix_name}"] = e_fp32.std(unbiased=False)
-
                     tier_rec_means: list[torch.Tensor] = []
                     tier_vs_x: list[torch.Tensor] = []
 
@@ -306,8 +304,8 @@ class Phase2Task:
         signals = self.dataset.batch(self.dataset.validation[: self.config.gallery_samples])
         with eval_context(self.trainable_modules):
             slices, _ = self.pca.slices_and_targets(signals)
+            e_ll = self.lifters(slices)[-1]
             with autocast(self.device):
-                e_ll = self.lifters(slices)[-1]
                 columns = [signals]
                 for spec in self.lossy_specs:
                     name = spec.name

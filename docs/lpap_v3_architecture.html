@@ -602,7 +602,7 @@
 
         <rect x="362" y="234" width="344" height="42" rx="7" fill="rgba(245,158,11,0.10)" stroke="#f59e0b"/>
         <text x="534" y="252" text-anchor="middle" fill="#f59e0b" font-size="11.5" font-weight="700">L2(x̂_{C,C'}, x_C*)  +  λ_s·surrogate_ce  +  λ_d·probe_ce</text>
-        <text x="534" y="267" text-anchor="middle" fill="#93a1b8" font-size="10">a²-weighted CEs · FOUNDATION §3 straight-through routing</text>
+        <text x="534" y="267" text-anchor="middle" fill="#93a1b8" font-size="10">a²-weighted CEs · FOUNDATION §2 straight-through routing</text>
 
         <!-- Arrows Phase 2 -> Phase 3 -->
         <path d="M 724 102 L 762 102" stroke="#a78bfa" stroke-width="2" marker-end="url(#arr-purple)"/>
@@ -627,7 +627,7 @@
         <text x="917" y="198" text-anchor="middle" fill="#e6ecf5" font-size="8.2" font-family="var(--mono)">energizer → surr/LPAP → resolver → restorer → rend</text>
         <text x="917" y="218" text-anchor="middle" fill="#cbd5e1" font-size="10.8">Equal 1/4 tier weight on raw signal (4 passes/step):</text>
         <text x="917" y="238" text-anchor="middle" fill="#4ade80" font-size="11" font-weight="700" font-family="var(--mono)">L2(x̂_C, x) + λ·CE (a² wt)</text>
-        <text x="917" y="259" text-anchor="middle" fill="#93a1b8" font-size="10">Init backend from Ph2 · FOUNDATION §3 routing</text>
+        <text x="917" y="259" text-anchor="middle" fill="#93a1b8" font-size="10">Init backend from Ph2 · FOUNDATION §2 routing</text>
       </svg>
     </div>
   </section>
@@ -809,7 +809,7 @@
     <div class="sec-head">
       <div>
         <h2><span class="sec-num">03</span> Inside One Lossy Pass: Forward vs. Backward Gradient Routing</h2>
-        <p class="sec-sub">Exact <code>FOUNDATION §3</code> contract preserved from <code>lpap_v2</code> (plus <code>a²</code>-weighted CEs and raw-amplitude, position-free <code>resolver</code>).</p>
+        <p class="sec-sub">Exact <code>FOUNDATION §2</code> straight-through routing (with <code>a²</code>-weighted CEs and raw-amplitude, position-free <code>resolver</code>).</p>
       </div>
       <div class="btn-group" id="grad-toggle">
         <button class="btn active" data-mode="both">Both</button>

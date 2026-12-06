@@ -1,12 +1,14 @@
-"""Stage A tests for codec gradient routing (§3): exact forward & detached-param STE."""
+"""Stage A tests for codec gradient routing (§2): exact forward & detached-param STE."""
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 from lpap.codec import decoded_energy, frontend, resolver_through, surrogate_through
 from lpap.geometry import PairGeometry, PairSpec
-from lpap.lpap import exact_code
+from lpap.losses import dib_entropy_bits
+from lpap.lpap import ExactCode, exact_code
 from lpap.resolver import Resolver, ResolverConfig
 from lpap.surrogate import Surrogate, SurrogateConfig
 
@@ -65,3 +67,13 @@ def test_decoded_energy_oracle_scatter_matches_exact_code() -> None:
     oracle = torch.nn.functional.one_hot(code.probes, geom.probe_count).float() * 1e3
     dec = decoded_energy(inputs, oracle, geom)
     assert torch.allclose(dec.gather(1, code.sources), code.amplitudes, atol=1e-5)
+
+
+def test_dib_entropy_bits_bounds() -> None:
+    zeros = torch.zeros((2, 8), dtype=torch.long)
+    uniform = torch.arange(8, dtype=torch.long).repeat(2, 1)
+    dummy = torch.zeros((2, 8))
+    const_code = ExactCode(amplitudes=dummy, dibs=zeros, probes=zeros, sources=zeros, local_classes=zeros)
+    unif_code = ExactCode(amplitudes=dummy, dibs=uniform, probes=zeros, sources=zeros, local_classes=zeros)
+    assert float(dib_entropy_bits(const_code, k_max=8)) == pytest.approx(0.0, abs=1e-6)
+    assert float(dib_entropy_bits(unif_code, k_max=8)) == pytest.approx(3.0, abs=1e-5)

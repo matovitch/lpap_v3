@@ -3,7 +3,7 @@
 ## Architecture & authority
 
 - Design spec: [`DESIGN.md`](DESIGN.md) (visual: [`docs/lpap_v3_architecture.html`](docs/lpap_v3_architecture.html)).
-- Foundational invariants (LPAP math, §3 gradient routing, §7 runtime): [`FOUNDATION.md`](FOUNDATION.md).
+- Foundational invariants (LPAP math §1, gradient routing §2, runtime §3): [`FOUNDATION.md`](FOUNDATION.md).
 - Terminology contract: [`GLOSSARY.md`](GLOSSARY.md).
 - Default configs live in `src/lpap/configs/{model,storage,phase2,phase3a,phase3b}.toml`.
   **Never guess config keys — inspect `src/lpap/configs/*.toml` or the dataclass in `src/lpap/stages/*.py`.**
@@ -17,7 +17,7 @@
 
 ## Precision & checkpoint invariants
 
-- `ResMLP` / `LifterStack` residual streams and outputs stay **fp32** under CUDA `bf16` autocast; `exact_code`, `frontend`, and `decoded_energy` always run in **fp32**.
+- Energy producers (`LifterStack`, `energizer`) run in **fp32 outside autocast**, and `exact_code`, `frontend`, and `decoded_energy` always run in **fp32**; backend modules (`surrogate`, `resolver`, `restorer`, `renderer`) run under CUDA `bf16` autocast.
 - `last.pt` (`state_dict()`) saves weights + AdamW optimizer + step + RNG state for exact resume; `best.pt` (`weights()`) saves weights + embedded `model` config for evaluation and handoffs.
 - All upstream and resume checkpoint loads check `verify_model_match(...)` against the active `ModelConfig`.
 

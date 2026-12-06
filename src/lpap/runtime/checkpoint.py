@@ -18,7 +18,7 @@ def save(payload: dict[str, Any], path: Path) -> Path:
 
 
 def load(path: Path, map_location: str | torch.device = "cpu") -> dict[str, Any]:
-    return torch.load(path, map_location=map_location, weights_only=False)
+    return torch.load(path, map_location=map_location, weights_only=True)
 
 
 def rng_state() -> dict[str, Any]:

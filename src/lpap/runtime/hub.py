@@ -1,4 +1,4 @@
-"""Run artifacts on a private Hugging Face model repo (FOUNDATION §7).
+"""Run artifacts on a private Hugging Face model repo (FOUNDATION §3).
 
 Remote layout: ``<run>/last.pt``, ``<run>/best.pt``, ``<run>/log.sqlite``.
 Files pushed together land in one commit, so a checkpoint and its log never

@@ -31,21 +31,24 @@ A signal `x ∈ ℝ^N` (`N = 1024`) is mapped to an unconstrained energy vector
   3. Emitted non-zero amplitudes plus remaining values form an exact multiset partition of `e`.
   4. `0 <= d*_b < k_max` and `c*_b == d*_b · P + p*_b`.
   5. For the lossless pair `(C = N, k_max = 1)`, LPAP is the identity (`a = e`).
-- **Precision invariant:** `ResMLP` / `LifterStack` keep their residual streams
-  and output energies in **fp32** even under `bf16` autocast, and `exact_code`,
-  `frontend`, and `decoded_energy` always operate in **fp32**. Dense linear and
-  Transformer GEMMs use `bf16` tensor cores under CUDA autocast without ever
-  introducing bf16 rounding flips into discrete LPAP bucket selection.
+- **Precision invariant:** The energy producers (`LifterStack` in Phase 2 / 3a
+  and `energizer` in Phase 3a / 3b) always run in **fp32 outside autocast**, and
+  `exact_code`, `frontend`, and `decoded_energy` always operate in **fp32**.
+  This guarantees bit-consistent energies and discrete LPAP bucket selections
+  between CUDA training, validation, and fp32 inference (no bf16 rounding flips
+  in LPAP argmax). The backend Transformers and `ResMLP` decoders (`surrogate`,
+  `resolver`, `restorer`, `renderer`) run under CUDA `bf16` autocast (with fp32
+  residual accumulation inside `ResMLP`).
 
 ---
 
-## §3. Gradient Routing & Module Contracts
+## §2. Gradient Routing & Module Contracts
 
 Exact LPAP selection is piecewise constant with respect to `e`, so training
 routes reconstruction gradients cleanly through a differentiable **surrogate**
 while keeping the **forward** pass strictly exact:
 
-### §3.1 Exact forward, detached-parameter backward (`surrogate_through`, `resolver_through`)
+### §2.1 Exact forward, detached-parameter backward (`surrogate_through`, `resolver_through`)
 
 - **Surrogate (`Surrogate`):** maps folded tokens `T ∈ ℝ^{B×C×P}` to local-class
   logits `ℓ_s ∈ ℝ^{B×C×(k_max·P)}` using an LPAP-ring Transformer (relative
@@ -58,7 +61,7 @@ while keeping the **forward** pass strictly exact:
   parameters** (`surrogate_through`, `resolver_through`): gradients flow *through*
   them into `e` (via `T`), never *into* their weights.
 
-### §3.2 Frontend straight-through (`frontend`)
+### §2.2 Frontend straight-through (`frontend`)
 
 Given folded tokens `T`, exact code `(a*, d*, c*)`, and optional surrogate
 logits `ℓ_s`:
@@ -76,7 +79,7 @@ w           = sum_p choice.unflatten(-1, (k_max, P))[..., p]         # shape (B,
   2. categorical straight-through gradient through `softmax(ℓ_s)` into `T`
      (which learns to move mass across bucket/probe boundaries).
 
-### §3.3 Soft-scatter decoded energy (`decoded_energy`)
+### §2.3 Soft-scatter decoded energy (`decoded_energy`)
 
 Given `ResolverInputs(a, w)` and resolver probe logits `ℓ_p`:
 
@@ -88,7 +91,7 @@ p_prob = softmax(ℓ_p, dim=-1)
 Forward is the exact expectation under the resolver's probe posterior; backward
 is plain autograd through `a`, `w`, and `ℓ_p`.
 
-### §3.4 Decoupled auxiliary CE losses
+### §2.4 Decoupled auxiliary CE losses
 
 `surrogate` and `resolver` weights train **exclusively** on `a²`-weighted
 cross-entropy evaluated on **detached** inputs:
@@ -98,7 +101,7 @@ cross-entropy evaluated on **detached** inputs:
 
 ---
 
-## §7. Runtime, Storage, and molab Execution Contract
+## §3. Runtime, Storage, and molab Execution Contract
 
 - **Foreground-only execution:** Training runs synchronously inside the calling
   Python process / notebook cell (`lpap.runtime.run.run`). No background daemons,

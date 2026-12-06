@@ -4,17 +4,18 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import torch
 from torch import nn
 
-from lpap.codec import ResolverInputs, decoded_energy, frontend
+from lpap.codec import ResolverInputs, decoded_energy, frontend, resolver_through, surrogate_through
 from lpap.data import ImageSet, ensure_images, load_images
 from lpap.gallery import grid, signal_tiles, write_png
 from lpap.geometry import PairGeometry, PairSpec
-from lpap.losses import accuracies, amplitude_weights, normalized_entropy, signal_l2
+from lpap.losses import accuracies, amplitude_weights, dib_entropy_bits, normalized_entropy, signal_l2
 from lpap.lpap import ExactCode, exact_code
 from lpap.pca import PCATeacher
 from lpap.resmlp import LifterStack, ResMLP
@@ -179,6 +180,45 @@ def support_entropy(code: ExactCode, value_count: int) -> torch.Tensor:
     return normalized_entropy(counts)
 
 
+@dataclass(frozen=True)
+class TierTrainOutputs:
+    recon: torch.Tensor
+    code: ExactCode
+    surr_logits_det: torch.Tensor
+    res_logits_det: torch.Tensor
+
+
+def lossy_tier_train_forward(
+    energy: torch.Tensor,
+    geometry: PairGeometry,
+    *,
+    surrogate: nn.Module,
+    resolver: nn.Module,
+    run_surrogate: nn.Module,
+    run_resolver: nn.Module,
+    run_restorer: nn.Module,
+    run_renderer: nn.Module,
+) -> TierTrainOutputs:
+    """Run one lossy tier's FOUNDATION §2 forward (exact LPAP + STE) and detached CE heads."""
+    tokens = geometry.fold(energy)
+    code = exact_code(energy, geometry)
+    s_logits_through = surrogate_through(surrogate, tokens)
+    inputs = frontend(tokens, code, geometry, s_logits_through)
+    p_logits_through = resolver_through(resolver, inputs)
+    dec_e = decoded_energy(inputs, p_logits_through, geometry)
+    recon = run_renderer(run_restorer(dec_e))
+
+    s_logits_det = run_surrogate(tokens.detach())
+    amp_det, dib_w_det = resolver_inputs_detached(inputs)
+    p_logits_det = run_resolver(amp_det, dib_w_det)
+    return TierTrainOutputs(
+        recon=recon,
+        code=code,
+        surr_logits_det=s_logits_det,
+        res_logits_det=p_logits_det,
+    )
+
+
 @torch.no_grad()
 def evaluate_tier_exact(
     energy: torch.Tensor,
@@ -200,12 +240,16 @@ def evaluate_tier_exact(
 
     weights = amplitude_weights(code)
     res_acc, res_wacc = accuracies(p_logits, code.probes, weights)
+    dib_bits = dib_entropy_bits(code, geometry.spec.k_max)
+    c_eff = geometry.spec.bucket_count * (16.0 + dib_bits) / 16.0
     metrics: dict[str, torch.Tensor] = {
         "rec": signal_l2(recon, target),
         "res_acc": res_acc,
         "res_wacc": res_wacc,
         "kept_share": kept_energy_share(code, energy),
         "support_entropy": support_entropy(code, geometry.value_count),
+        "dib_bits": dib_bits,
+        "c_eff": c_eff,
     }
     if surrogate is not None:
         s_logits = surrogate(tokens)

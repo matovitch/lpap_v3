@@ -52,3 +52,10 @@ def normalized_entropy(counts: Float[torch.Tensor, " n"]) -> torch.Tensor:
     """Entropy of ``counts / Σ counts`` over ``log n``: 1 = uniform, 0 = a single site."""
     share = counts.float() / counts.float().sum().clamp_min(WEIGHT_EPS)
     return -(share * share.clamp_min(WEIGHT_EPS).log()).sum() / math.log(share.numel())
+
+
+def dib_entropy_bits(code: ExactCode, k_max: int) -> torch.Tensor:
+    """Empirical Shannon entropy ``H(dib)`` in bits over the batch (``0 .. log2(k_max)``)."""
+    counts = torch.bincount(code.dibs.detach().flatten(), minlength=k_max).float()
+    share = counts / counts.sum().clamp_min(WEIGHT_EPS)
+    return -(share * share.clamp_min(WEIGHT_EPS).log2()).sum()

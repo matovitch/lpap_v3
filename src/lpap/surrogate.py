@@ -1,4 +1,4 @@
-"""Surrogate: a differentiable model of exact LPAP (FOUNDATION §2.4)."""
+"""Surrogate: a differentiable model of exact LPAP (FOUNDATION §2.1)."""
 
 from __future__ import annotations
 

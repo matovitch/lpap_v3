@@ -2461,13 +2461,13 @@ packages:
 - pypi: ./
   name: lpap
   version: 3.0.0.dev0
-  sha256: 4aaabcb3a7eb1fa2b2de667a86f77c42c207125277af367aeff870f6ec6aa86e
+  sha256: ae5d1e20f7ded50d2c30bc195ef7aba6da8fd72c68d4faf1e3b85dbb11188c8c
   requires_dist:
   - torch>=2.8
   - jaxtyping>=0.3
   - huggingface-hub>=0.34
   - zstandard>=0.23
-  - tocsin @ git+https://github.com/matovitch/tocsin@main
+  - tocsin @ git+https://github.com/matovitch/tocsin@6d1f84dc2a163e393b60fc3379bb2ca49c65b9b5
   requires_python: '>=3.11'
 - conda: https://conda.anaconda.org/conda-forge/noarch/marimo-0.25.2-pyh5ded981_0.conda
   sha256: 30a88d3c6dbe1b08e99bed91082184781f4ceda8c2f96cb07ffde8a389e83bf0

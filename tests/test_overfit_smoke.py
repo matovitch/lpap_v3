@@ -95,6 +95,8 @@ def test_full_v3_pipeline_phase1_through_phase3b(tmp_path: Path) -> None:
     assert (root / "runs" / "p2" / "best.pt").is_file()
     assert (root / "runs" / "p2" / "gallery.png").is_file()
     assert "energy_std/lossless" in p2.last_validation
+    assert "dib_bits/c8_k4" in p2.last_validation
+    assert "c_eff/c8_k4" in p2.last_validation
 
     # Phase 3a: energizer distillation against frozen Phase 2 e_ll.
     p3a = phase3a.train(
@@ -119,8 +121,12 @@ def test_full_v3_pipeline_phase1_through_phase3b(tmp_path: Path) -> None:
         device=cpu,
     )
     assert p3a.step == 20
+    assert phase3a.Phase3aTask.best_metric == "rec_vs_x/mean"
     assert (root / "runs" / "p3a" / "best.pt").is_file()
     assert "rec_vs_x/mean" in p3a.last_validation
+    assert p3a.best <= p3a.last_validation["rec_vs_x/mean"]
+    assert "dib_bits/c8_k4" in p3a.last_validation
+    assert "c_eff/c8_k4" in p3a.last_validation
 
     # Phase 3b: raw end-to-end fine-tune.
     p3b = phase3b.train(
@@ -149,3 +155,5 @@ def test_full_v3_pipeline_phase1_through_phase3b(tmp_path: Path) -> None:
     assert p3b.step == 10
     assert (root / "runs" / "p3b" / "best.pt").is_file()
     assert (root / "runs" / "p3b" / "gallery.png").is_file()
+    assert "dib_bits/c8_k4" in p3b.last_validation
+    assert "c_eff/c8_k4" in p3b.last_validation

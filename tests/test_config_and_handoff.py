@@ -88,6 +88,26 @@ def test_model_config_rejects_bad_pair_order_and_rung_widths():
             restorer_blocks=(1, 1),
         )
 
+    # Non-increasing lossy bucket_counts.
+    with pytest.raises(ConfigError, match="bucket_count"):
+        ModelConfig(
+            **common,
+            pairs=(PairSpec("c16_k4", 16, 4, 22), PairSpec("c8_k4", 8, 4, 11), PairSpec("lossless", 64, 1)),
+            rung_widths=(16, 32, 64),
+            lifter_blocks=(1, 1, 1),
+            restorer_blocks=(1, 1),
+        )
+
+
+def test_notify_missing_tocsin_is_silent_noop(monkeypatch: pytest.MonkeyPatch):
+    import sys
+
+    from lpap.runtime import notify
+
+    monkeypatch.setitem(sys.modules, "tocsin", None)
+    assert notify.enabled() is False
+    assert notify.send("title", "body") is False
+
 
 def test_phase3b_from_scratch_guard(tmp_path: Path):
     model = _base_model()

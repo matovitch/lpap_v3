@@ -1,4 +1,4 @@
-"""Exact LPAP operator (FOUNDATION §1, §2.3)."""
+"""Exact LPAP operator (FOUNDATION §1)."""
 
 from __future__ import annotations
 

@@ -10,10 +10,8 @@ from typing import Any
 import torch
 from torch import nn
 
-from lpap.codec import decoded_energy, frontend, resolver_through, surrogate_through
 from lpap.data import ImageSet
 from lpap.losses import accuracies, amplitude_weights, probe_ce, signal_l2, surrogate_ce
-from lpap.lpap import exact_code
 from lpap.runtime.config import ModelConfig, load, to_dict
 from lpap.runtime.optim import learning_rate, make_optimizer
 from lpap.runtime.run import BEST, ProgressFn, RunConfig, RunResult
@@ -35,10 +33,10 @@ from lpap.stages._common import (
     load_dataset,
     lossless_pair,
     lossy_pairs,
+    lossy_tier_train_forward,
     make_store,
     maybe_compile,
     resolve_configs,
-    resolver_inputs_detached,
     set_lr,
     support_entropy,
     verify_model_match,
@@ -143,52 +141,53 @@ class Phase3bTask:
 
     def compute_batch_loss(self, signals: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         rung_count = len(self.model.pairs)
+        # Energizer runs in fp32 outside autocast so energies and exact LPAP codes are invariant to bf16 rounding.
+        energy = self._run_energizer(signals)
+        e_fp32 = energy.detach().float()
+        metrics: dict[str, torch.Tensor] = {
+            "energy_mean": e_fp32.mean(),
+            "energy_std": e_fp32.std(unbiased=False),
+        }
+
+        rec_losses: list[torch.Tensor] = []
+        surr_ce_total = signals.new_zeros((), dtype=torch.float32)
+        res_ce_total = signals.new_zeros((), dtype=torch.float32)
+
         with autocast(self.device):
-            energy = self._run_energizer(signals)
-            e_fp32 = energy.detach().float()
-            metrics: dict[str, torch.Tensor] = {
-                "energy_mean": e_fp32.mean(),
-                "energy_std": e_fp32.std(unbiased=False),
-            }
-
-            rec_losses: list[torch.Tensor] = []
-            surr_ce_total = signals.new_zeros((), dtype=torch.float32)
-            res_ce_total = signals.new_zeros((), dtype=torch.float32)
-
             for spec in self.lossy_specs:
                 name = spec.name
                 geometry = self.geometries[name]
-                tokens = geometry.fold(energy)
-                code = exact_code(energy, geometry)
-                s_logits_through = surrogate_through(self.surrogates[name], tokens)
-                inputs = frontend(tokens, code, geometry, s_logits_through)
-                p_logits_through = resolver_through(self.resolvers[name], inputs)
-                dec_e = decoded_energy(inputs, p_logits_through, geometry)
-                x_hat = self._run_renderer(self._run_restorers[name](dec_e))
+                out = lossy_tier_train_forward(
+                    energy,
+                    geometry,
+                    surrogate=self.surrogates[name],
+                    resolver=self.resolvers[name],
+                    run_surrogate=self._run_surrogates[name],
+                    run_resolver=self._run_resolvers[name],
+                    run_restorer=self._run_restorers[name],
+                    run_renderer=self._run_renderer,
+                )
 
-                mse = signal_l2(x_hat, signals)
+                mse = signal_l2(out.recon, signals)
                 rec_losses.append(mse)
                 metrics[f"rec/{name}"] = mse.detach()
 
-                s_logits_det = self._run_surrogates[name](tokens.detach())
-                amp_det, dib_w_det = resolver_inputs_detached(inputs)
-                p_logits_det = self._run_resolvers[name](amp_det, dib_w_det)
-                s_ce = surrogate_ce(s_logits_det, code)
-                r_ce = probe_ce(p_logits_det, code)
+                s_ce = surrogate_ce(out.surr_logits_det, out.code)
+                r_ce = probe_ce(out.res_logits_det, out.code)
                 surr_ce_total = surr_ce_total + s_ce
                 res_ce_total = res_ce_total + r_ce
 
-                weights = amplitude_weights(code)
-                s_acc, s_wacc = accuracies(s_logits_det, code.local_classes, weights)
-                r_acc, r_wacc = accuracies(p_logits_det, code.probes, weights)
+                weights = amplitude_weights(out.code)
+                s_acc, s_wacc = accuracies(out.surr_logits_det, out.code.local_classes, weights)
+                r_acc, r_wacc = accuracies(out.res_logits_det, out.code.probes, weights)
                 metrics[f"surr_ce/{name}"] = s_ce.detach()
                 metrics[f"res_ce/{name}"] = r_ce.detach()
                 metrics[f"surr_acc/{name}"] = s_acc
                 metrics[f"surr_wacc/{name}"] = s_wacc
                 metrics[f"res_acc/{name}"] = r_acc
                 metrics[f"res_wacc/{name}"] = r_wacc
-                metrics[f"kept_share/{name}"] = kept_energy_share(code, energy)
-                metrics[f"support_entropy/{name}"] = support_entropy(code, self.model.value_count)
+                metrics[f"kept_share/{name}"] = kept_energy_share(out.code, energy)
+                metrics[f"support_entropy/{name}"] = support_entropy(out.code, self.model.value_count)
 
             x_hat_ll = self._run_renderer(energy)
             mse_ll = signal_l2(x_hat_ll, signals)
@@ -227,13 +226,13 @@ class Phase3bTask:
 
         with eval_context(self.trainable_modules):
             for signals in val_batches:
+                energy = self.energizer(signals)
+                e_fp32 = energy.float()
+                batch_metrics: dict[str, torch.Tensor] = {
+                    "energy_mean": e_fp32.mean(),
+                    "energy_std": e_fp32.std(unbiased=False),
+                }
                 with autocast(self.device):
-                    energy = self.energizer(signals)
-                    e_fp32 = energy.float()
-                    batch_metrics: dict[str, torch.Tensor] = {
-                        "energy_mean": e_fp32.mean(),
-                        "energy_std": e_fp32.std(unbiased=False),
-                    }
                     tier_recs: list[torch.Tensor] = []
                     for spec in self.lossy_specs:
                         name = spec.name
@@ -262,8 +261,8 @@ class Phase3bTask:
     def gallery(self, path: Path) -> None:
         signals = self.dataset.batch(self.dataset.validation[: self.config.gallery_samples])
         with eval_context(self.trainable_modules):
+            energy = self.energizer(signals)
             with autocast(self.device):
-                energy = self.energizer(signals)
                 columns = [signals]
                 for spec in self.lossy_specs:
                     name = spec.name

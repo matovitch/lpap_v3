@@ -83,7 +83,7 @@ def session(os):
 
 @app.cell
 def smoke(device, geometries, torch):
-    # Exact code and §3 forward on random energies, for every pair.
+    # Exact code and §2 forward on random energies, for every pair.
     from lpap.codec import decoded_energy, frontend
     from lpap.lpap import exact_code
 

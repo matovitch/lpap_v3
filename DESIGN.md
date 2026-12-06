@@ -104,15 +104,18 @@ grade against `x_C*`:
          + Σ_{C ∈ {128,256,512}} mean_{C' ≥ C} [ λ_s · CE_a2(surrogate_C, e_{C'})
                                                + λ_d · CE_a2(resolver_C, e_{C'}) ]
 
-- Exact `FOUNDATION §3` straight-through gradient routing from `lpap_v2`:
-  exact LPAP forward (`a, d, b_idx` from `lpap_triton`), `surrogate_through` and
-  `resolver_through` evaluated with detached parameters for the L2 backward path,
-  while `surrogate_ce` and `probe_ce` train `surrogate_C` and `resolver_C` on
-  detached inputs/codes.
+- Exact `FOUNDATION §2` straight-through gradient routing (carried over from
+  `lpap_v2`): exact LPAP forward (`a, d, b_idx` from `lpap_triton`),
+  `surrogate_through` and `resolver_through` evaluated with detached parameters
+  for the L2 backward path, while `surrogate_ce` and `probe_ce` train
+  `surrogate_C` and `resolver_C` on detached inputs/codes.
 - CE weights & hyperparams: shared `λ_ce = 0.05` (`ce_loss_weight`) for both
   surrogate and resolver, **`a²`-weighted** CE, averaged per tier across
-  prefixes (`÷4`, `÷3`, `÷2`) so every tier's `surrogate` and `resolver` receive
-  equal CE step scale.
+  prefixes (`÷4`, `÷3`, `÷2`) and **summed** across lossy tiers. Summing across
+  tiers is intentional: each tier's `surrogate_C` and `resolver_C` have disjoint
+  parameters and train on detached inputs, so summing does not trade off against
+  `L_rec` and keeps every tier's CE gradient scale invariant to the number of
+  lossy tiers.
 - **Explicit departures from `lpap_v2` `FOUNDATION.md`:**
   1. Direct Pre-Norm ResMLPs replace the 4-step 1D-Hilbert `FlowField`.
   2. Energy `e_C` is left **free** (no per-sample mean anchoring).
@@ -165,8 +168,8 @@ quality.**
    and lifters; initialize `surrogate_C`, `resolver_C`, `restorer_C`, and
    `renderer` from their Phase 2 weights; fine-tune the full system on raw
    signal L2 with equal `1/4` tier weights (`C ∈ {128, 256, 512, ll}`) plus
-   `λ_s · CE_a2 + λ_d · CE_a2` under the same `FOUNDATION §3` routing (exact
-   LPAP forward, `surrogate_C` for backward STE):
+   `λ_ce · (CE_a2(surrogate_C) + CE_a2(resolver_C))` under the same
+   `FOUNDATION §2` routing (exact LPAP forward, `surrogate_C` for backward STE):
 
        L_p3b = (1/4) · Σ_{C ∈ {128,256,512,ll}} MSE(x̂_C, x)
              + Σ_{C ∈ {128,256,512}} [ λ_s · CE_a2(surrogate_C, e)
@@ -192,17 +195,26 @@ quality.**
   (unit tests on PCA/RMS/shapes/zero-init/gradient routing → 1-batch overfit &
   grad-norm audit → short smoke run inspecting `energy_mean`/`energy_std`,
   `surrogate_weighted_acc`, `probe_weighted_acc`, and per-tier MSEs).
-- **Precision contract (fp32 energy & LPAP codes under bf16 autocast):**
-  MLP/Transformer GEMMs run under `torch.amp.autocast("cuda", dtype=torch.bfloat16)`,
-  while `ResMLP` / `LifterStack` keep their residual streams and outputs in
-  **fp32**, and `exact_code`, `frontend`, and `decoded_energy` always operate in
-  **fp32**. This prevents bf16 rounding from flipping discrete LPAP bucket
-  selections across autocast vs fp32 evaluation, while preserving bf16
-  tensor-core throughput on the dense linear and attention layers. (The 16-bit
-  figure in `C_eff ≈ C · (16 + H(dib)) / 16` refers only to serialized
-  wire-format amplitudes.)
+- **Precision contract (fp32 energy producers & LPAP codes; bf16 backend):**
+  The energy producers (`LifterStack` in Phase 2/3a and `energizer` in
+  Phase 3a/3b) run in **fp32 outside autocast**, and `exact_code`, `frontend`,
+  and `decoded_energy` always operate in **fp32**. This guarantees exact parity
+  between CUDA training/validation and fp32 inference with zero bf16 rounding
+  flips in discrete LPAP bucket selection (at negligible cost relative to the
+  LPAP-ring Transformers). Backend modules (`surrogate`, `resolver`, `restorer`,
+  `renderer`) run under `torch.amp.autocast("cuda", dtype=torch.bfloat16)` with
+  fp32 residual accumulation in `ResMLP`. (The 16-bit figure in
+  `C_eff ≈ C · (16 + H(dib)) / 16` refers only to serialized wire-format
+  amplitudes.)
+- **Checkpoint selection (`best.pt`):** Phase 2 selects on `rec/mean` (10-pass
+  MSE against PCA targets `x_C*`, matching its goal of separating all progressive
+  rungs); Phase 3a selects on downstream `rec_vs_x/mean` (exact-LPAP signal MSE
+  through the frozen Phase 2 backend, with `loss/energy_mse` as training loss and
+  diagnostic); Phase 3b selects on `rec/mean` (raw signal MSE across all 4 tiers).
 - **Diagnostics:** log the usual metrics plus `energy_mean` and `energy_std`
-  per prefix `e_C` (since energy is unanchored). Keep a short surrogate/resolver
-  warm-up fallback in mind if early Phase 2 runs show noisy STE gradients.
+  per prefix `e_C` (since energy is unanchored), and empirical `dib_bits`
+  (`H(dib)`) + implied `c_eff` per tier at validation to verify bit-matching on
+  the learned energy. Keep a short surrogate/resolver warm-up fallback in mind if
+  early Phase 2 runs show noisy STE gradients.
 - **Schedules:** finalize Phase 2 / 3a / 3b step counts, LR, and warmup
   schedules once bring-up throughput on RTX 6000 is measured.

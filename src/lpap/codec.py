@@ -1,4 +1,4 @@
-"""Gradient routing between energy, surrogate, resolver and decoded energy (FOUNDATION §3).
+"""Gradient routing between energy, surrogate, resolver and decoded energy (FOUNDATION §2).
 
 Every forward value here equals the exact LPAP code. Only the backward
 differs from plain autograd, through straight-through terms of the form
@@ -43,12 +43,12 @@ def frozen_call(module: nn.Module, *args: torch.Tensor) -> torch.Tensor:
 
 
 def surrogate_through(surrogate: nn.Module, tokens: Float[torch.Tensor, "batch c p"]) -> torch.Tensor:
-    """Frontend call (§3.4): tokens live, surrogate params detached."""
+    """Frontend call (§2.1): tokens live, surrogate params detached."""
     return frozen_call(surrogate, tokens)
 
 
 def resolver_through(resolver: nn.Module, inputs: ResolverInputs) -> torch.Tensor:
-    """Live reconstruction call (§3.4): resolver inputs live, resolver params detached."""
+    """Live reconstruction call (§2.1): resolver inputs live, resolver params detached."""
     return frozen_call(resolver, inputs.amplitudes, inputs.dib_weights)
 
 
@@ -58,7 +58,7 @@ def frontend(
     geometry: PairGeometry,
     logits: Float[torch.Tensor, "batch c classes"] | None = None,
 ) -> ResolverInputs:
-    """Exact code as resolver inputs (§3.2), kept in fp32.
+    """Exact code as resolver inputs (§2.2), kept in fp32.
 
     Forward: ``a = e[i*]``, ``w = one_hot(d*)``. ``a`` always has its direct
     gradient at the winning coordinate. With ``logits``, ``a`` and ``w`` also
@@ -79,7 +79,7 @@ def decoded_energy(
     probe_logits: Float[torch.Tensor, "batch c p"],
     geometry: PairGeometry,
 ) -> Float[torch.Tensor, "batch n"]:
-    """Soft scatter over the resolver's probe distribution (§3.3), computed in fp32.
+    """Soft scatter over the resolver's probe distribution (§2.3), computed in fp32.
 
     Forward scatters ``a_b · softmax(ℓ_b)_p`` to ``s(b, d*_b, p)`` (exact expectation
     under the resolver posterior). Backward is plain autograd through ``a``, ``ℓ``, and ``w``.

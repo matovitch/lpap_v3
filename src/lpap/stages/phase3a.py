@@ -58,7 +58,7 @@ class Phase3aConfig:
 class Phase3aTask:
     """Pure L2 distillation ``energizer(x) → e_ll`` with downstream exact-LPAP validation checks."""
 
-    best_metric = "loss/energy_mse"
+    best_metric = "rec_vs_x/mean"
 
     def __init__(
         self,
@@ -114,14 +114,13 @@ class Phase3aTask:
     @torch.no_grad()
     def teacher_energy(self, signals: torch.Tensor) -> torch.Tensor:
         slices, _ = self.pca.slices_and_targets(signals)
-        with autocast(self.device):
-            return self.lifters(slices)[-1]
+        return self.lifters(slices)[-1]
 
     def compute_batch_loss(self, signals: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         target_e = self.teacher_energy(signals)
-        with autocast(self.device):
-            pred_e = self._run_energizer(signals)
-            loss = signal_l2(pred_e, target_e)
+        # Energizer runs in fp32 outside autocast so distilled energies match exact LPAP fp32 inference.
+        pred_e = self._run_energizer(signals)
+        loss = signal_l2(pred_e, target_e)
         pred_fp32 = pred_e.detach().float()
         tgt_fp32 = target_e.detach().float()
         rel_l2 = (pred_fp32 - tgt_fp32).square().mean() / tgt_fp32.square().mean().clamp_min(1e-12)
@@ -158,18 +157,17 @@ class Phase3aTask:
         with eval_context(self.trainable_modules):
             for signals in val_batches:
                 target_e = self.teacher_energy(signals)
+                pred_e = self.energizer(signals)
+                mse = signal_l2(pred_e, target_e)
+                pred_fp32 = pred_e.float()
+                tgt_fp32 = target_e.float()
+                batch_metrics: dict[str, torch.Tensor] = {
+                    "loss/energy_mse": mse,
+                    "energy_rel_l2": (pred_fp32 - tgt_fp32).square().mean() / tgt_fp32.square().mean().clamp_min(1e-12),
+                    "energy_mean/hat": pred_fp32.mean(),
+                    "energy_std/hat": pred_fp32.std(unbiased=False),
+                }
                 with autocast(self.device):
-                    pred_e = self.energizer(signals)
-                    mse = signal_l2(pred_e, target_e)
-                    pred_fp32 = pred_e.float()
-                    tgt_fp32 = target_e.float()
-                    batch_metrics: dict[str, torch.Tensor] = {
-                        "loss/energy_mse": mse,
-                        "energy_rel_l2": (pred_fp32 - tgt_fp32).square().mean()
-                        / tgt_fp32.square().mean().clamp_min(1e-12),
-                        "energy_mean/hat": pred_fp32.mean(),
-                        "energy_std/hat": pred_fp32.std(unbiased=False),
-                    }
                     # Downstream exact-LPAP check through frozen Phase 2 backend.
                     tier_recs: list[torch.Tensor] = []
                     for spec in self.lossy_specs:
@@ -185,6 +183,8 @@ class Phase3aTask:
                         )
                         tier_recs.append(tier_m["rec"])
                         batch_metrics[f"rec_vs_x/{name}"] = tier_m["rec"]
+                        batch_metrics[f"dib_bits/{name}"] = tier_m["dib_bits"]
+                        batch_metrics[f"c_eff/{name}"] = tier_m["c_eff"]
                     mse_ll = signal_l2(self.renderer(pred_e), signals)
                     tier_recs.append(mse_ll)
                     batch_metrics[f"rec_vs_x/{self.lossless_spec.name}"] = mse_ll

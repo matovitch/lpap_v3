@@ -1,4 +1,4 @@
-"""Foreground training loop: step target, wall-clock budget, interrupt = save (FOUNDATION §7).
+"""Foreground training loop: step target, wall-clock budget, interrupt = save (FOUNDATION §3).
 
 No threads, no subprocesses. The loop runs inside the notebook cell that
 called it. A kernel interrupt is caught: the checkpoint is saved and

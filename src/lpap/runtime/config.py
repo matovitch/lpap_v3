@@ -56,6 +56,9 @@ class ModelConfig:
                 raise ConfigError(
                     f"non-final pair {spec.name!r} must be lossy and divide value_count={self.value_count}"
                 )
+        bucket_counts = [spec.bucket_count for spec in self.pairs]
+        if any(a >= b for a, b in zip(bucket_counts, bucket_counts[1:], strict=False)):
+            raise ConfigError(f"pairs must have strictly increasing bucket_count, got {bucket_counts}")
         if len(self.lifter_blocks) != len(self.pairs):
             raise ConfigError("lifter_blocks length must match pairs length")
         if len(self.restorer_blocks) != len(self.pairs) - 1:

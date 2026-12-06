@@ -8,7 +8,8 @@ import pytest
 import torch
 
 from lpap.data import ImageSet
-from lpap.geometry import PairSpec
+from lpap.geometry import PairGeometry, PairSpec
+from lpap.lpap import exact_code
 from lpap.pca import PCATeacher
 from lpap.resmlp import LifterStack, ResMLP
 from lpap.resolver import ResolverConfig
@@ -40,20 +41,33 @@ def _small_cuda_model() -> ModelConfig:
     )
 
 
-def test_resmlp_and_lifter_output_fp32_under_bf16_autocast():
+def test_resmlp_fp32_energy_matches_exact_lpap_codes():
     device = torch.device("cuda")
-    net = ResMLP(64, 64, 2, 128).to(device)
-    lifters = LifterStack(("c16", "c32", "ll"), (16, 16, 32), (2, 1, 1), 64, 128).to(device)
+    torch.manual_seed(0)
+    energizer = ResMLP(64, 64, 2, 128).to(device).eval()
+    lifters = LifterStack(("c16", "c32", "ll"), (16, 16, 32), (2, 1, 1), 64, 128).to(device).eval()
+    geometry = PairGeometry(PairSpec("c16_k4", 16, 4, 11), 64).to(device)
 
-    x = torch.randn(8, 64, device=device)
-    slices = (torch.randn(8, 16, device=device), torch.randn(8, 16, device=device), torch.randn(8, 32, device=device))
+    x = torch.randn(16, 64, device=device)
+    slices = (
+        torch.randn(16, 16, device=device),
+        torch.randn(16, 16, device=device),
+        torch.randn(16, 32, device=device),
+    )
 
-    with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
-        out = net(x)
+    with torch.no_grad():
+        # Energy producers run in fp32 outside autocast (FOUNDATION §1).
+        e_out = energizer(x)
         prefixes = lifters(slices)
+        assert e_out.dtype == torch.float32
+        assert all(p.dtype == torch.float32 for p in prefixes)
 
-    assert out.dtype == torch.float32
-    assert all(p.dtype == torch.float32 for p in prefixes)
+        # Exact LPAP produces identical codes whether called directly or inside an autocast region.
+        code_fp32 = exact_code(e_out, geometry)
+        with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
+            code_in_autocast = exact_code(e_out, geometry)
+        assert torch.equal(code_fp32.sources, code_in_autocast.sources)
+        assert torch.equal(code_fp32.amplitudes, code_in_autocast.amplitudes)
 
 
 def test_cuda_bf16_compile_phase2_and_phase3b_smoke():
