@@ -60,7 +60,11 @@ class ArtifactStore:
         return self.run_dir(run) / filename
 
     def fetch(self, run: str, filename: str, *, refresh: bool = False) -> Path | None:
-        """Local file if present, else download it; ``None`` when it exists nowhere."""
+        """Local file if present, else download it; ``None`` when it exists nowhere.
+
+        With ``refresh=True``, checks Hugging Face via ETag and downloads only when
+        the remote file changed (0 bytes transferred when already up to date).
+        """
         path = self.local(run, filename)
         if not refresh and path.is_file():
             return path
@@ -71,7 +75,7 @@ class ArtifactStore:
                 self.repo_id,
                 f"{run}/{filename}",
                 local_dir=self.root / "runs",
-                force_download=refresh,
+                force_download=False,
             )
         except (EntryNotFoundError, RepositoryNotFoundError):
             return path if path.is_file() else None

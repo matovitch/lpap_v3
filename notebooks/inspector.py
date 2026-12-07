@@ -98,7 +98,7 @@ def controls(mo, refresh_list_button):
         label="Val samples",
     )
     stitch_toggle = mo.ui.checkbox(value=True, label="Stitch curves (parent -> run)")
-    force_refresh = mo.ui.checkbox(value=False, label="Re-download from HF")
+    force_refresh = mo.ui.checkbox(value=True, label="Check HF for updates")
     inspect_button = mo.ui.run_button(label="Inspect run", kind="success")
 
     mo.vstack(
@@ -222,7 +222,7 @@ def load_and_analyze(
         compare_energy = None
         if _cmp_run is not None:
             try:
-                _cmp_loaded = load_run_checkpoint(store, _cmp_run, filename="best.pt", device=device, refresh=False)
+                _cmp_loaded = load_run_checkpoint(store, _cmp_run, filename="best.pt", device=device, refresh=_refresh)
                 if _cmp_loaded.has_codec:
                     compare_eval = evaluate_run(_cmp_loaded, dataset, n_eval=_n_eval, pca=pca_teacher)
                     compare_energy = analyze_energies(_cmp_loaded, dataset, n_eval=_n_eval)

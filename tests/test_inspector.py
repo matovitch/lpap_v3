@@ -175,3 +175,33 @@ def test_end_to_end_inspect_and_plots(tmp_path: Path) -> None:
     _assert_renders_png(plot_energy_spectrum_and_atoms(loaded, stats, compare_stats=stats))
     _assert_renders_png(plot_atom_inspector(loaded, stats, ds, rank=0, val_position=0))
     _assert_renders_png(plot_single_image_deep_dive(loaded, stats, ds, val_position=0, pca=pca, ceff_k=20))
+
+
+def test_artifact_store_fetch_uses_etag_on_refresh(tmp_path: Path) -> None:
+    calls: list[dict[str, object]] = []
+
+    class FakeApi:
+        def hf_hub_download(self, repo_id: str, filename: str, *, local_dir: Path, force_download: bool) -> str:
+            calls.append({"repo_id": repo_id, "filename": filename, "force_download": force_download})
+            out = Path(local_dir) / filename
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(b"updated")
+            return str(out)
+
+    store = ArtifactStore(tmp_path, repo_id=None)
+    store.repo_id = "user/repo"
+    store.api = FakeApi()  # type: ignore[assignment]
+
+    local_file = store.local("demo-s1", "best.pt")
+    local_file.parent.mkdir(parents=True, exist_ok=True)
+    local_file.write_bytes(b"cached")
+
+    # Default refresh=False returns cached local copy without contacting HF.
+    assert store.fetch("demo-s1", "best.pt") == local_file
+    assert calls == []
+    assert local_file.read_bytes() == b"cached"
+
+    # refresh=True delegates to hf_hub_download with force_download=False (ETag check).
+    assert store.fetch("demo-s1", "best.pt", refresh=True) == local_file
+    assert calls == [{"repo_id": "user/repo", "filename": "demo-s1/best.pt", "force_download": False}]
+    assert local_file.read_bytes() == b"updated"
