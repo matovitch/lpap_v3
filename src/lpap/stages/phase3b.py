@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import contextlib
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -12,9 +13,9 @@ from torch import nn
 
 from lpap.data import ImageSet
 from lpap.losses import accuracies, amplitude_weights, probe_ce, signal_l2, surrogate_ce
-from lpap.runtime.config import ModelConfig, load, to_dict
-from lpap.runtime.optim import learning_rate, make_optimizer
-from lpap.runtime.run import BEST, ProgressFn, RunConfig, RunResult
+from lpap.runtime.config import ConfigError, ModelConfig, load, to_dict
+from lpap.runtime.optim import VALID_SCHEDULES, learning_rate, make_optimizer
+from lpap.runtime.run import BEST, LAST, ProgressFn, RunConfig, RunResult
 from lpap.runtime.run import run as run_loop
 from lpap.stages._common import (
     autocast,
@@ -27,6 +28,8 @@ from lpap.stages._common import (
     default_device,
     eval_context,
     evaluate_tier_exact,
+    extract_ema,
+    extract_optimizer,
     extract_weights,
     fetch_checkpoint,
     kept_energy_share,
@@ -58,6 +61,14 @@ class Phase3bConfig:
     compile: bool
     gallery_samples: int
     run: RunConfig
+    schedule: str | None = None
+    ema_decay: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.schedule is not None and self.schedule not in VALID_SCHEDULES:
+            raise ConfigError(f"phase3b.schedule: expected one of {VALID_SCHEDULES}, got {self.schedule!r}")
+        if self.ema_decay is not None and not (0.0 < self.ema_decay < 1.0):
+            raise ConfigError(f"phase3b.ema_decay: expected value in (0, 1), got {self.ema_decay!r}")
 
 
 class Phase3bTask:
@@ -74,6 +85,8 @@ class Phase3bTask:
         phase2_weights: dict[str, Any] | None = None,
         phase3a_weights: dict[str, Any] | None = None,
         phase3b_weights: dict[str, Any] | None = None,
+        phase3b_optimizer: dict[str, Any] | None = None,
+        phase3b_ema: dict[str, Any] | None = None,
         from_scratch: bool = False,
         device: torch.device,
     ) -> None:
@@ -89,6 +102,8 @@ class Phase3bTask:
             raise ValueError(
                 "Phase3bTask requires both phase2_weights and phase3a_weights unless phase3b_weights or from_scratch=True is set"
             )
+        if (phase3b_optimizer is not None or phase3b_ema is not None) and phase3b_weights is None:
+            raise ValueError("phase3b_optimizer and phase3b_ema require phase3b_weights")
         if phase2_weights is not None:
             verify_model_match(phase2_weights, model, label="phase2 checkpoint")
         if phase3a_weights is not None:
@@ -112,11 +127,7 @@ class Phase3bTask:
         self.renderer = build_renderer(model, device)
 
         if phase3b_weights is not None:
-            self.energizer.load_state_dict(phase3b_weights["energizer"])
-            self.surrogates.load_state_dict(phase3b_weights["surrogates"])
-            self.resolvers.load_state_dict(phase3b_weights["resolvers"])
-            self.restorers.load_state_dict(phase3b_weights["restorers"])
-            self.renderer.load_state_dict(phase3b_weights["renderer"])
+            self._load_module_weights(phase3b_weights)
         else:
             if phase3a_weights is not None:
                 self.energizer.load_state_dict(phase3a_weights["energizer"])
@@ -151,6 +162,18 @@ class Phase3bTask:
             lr=config.learning_rate,
             weight_decay=config.weight_decay,
         )
+        if phase3b_optimizer is not None:
+            self.optimizer.load_state_dict(phase3b_optimizer)
+            for group in self.optimizer.param_groups:
+                group["lr"] = config.learning_rate
+                group["weight_decay"] = config.weight_decay
+
+        self._ema_params: list[torch.Tensor] | None = None
+        if config.ema_decay is not None:
+            if phase3b_ema is not None:
+                self._ema_params = self._load_ema_params(phase3b_ema)
+            else:
+                self._ema_params = [p.detach().clone() for p in self.all_params]
 
         self.step_count = 0
         self.rng = torch.Generator(device="cpu").manual_seed(config.seed)
@@ -220,6 +243,54 @@ class Phase3bTask:
         metrics["rec/mean"] = rec_mean.detach()
         return total, metrics
 
+    def _module_weights(self) -> dict[str, Any]:
+        return {
+            "stage": "phase3b",
+            "model": to_dict(self.model),
+            "energizer": {k: v.detach().cpu().clone() for k, v in self.energizer.state_dict().items()},
+            "surrogates": {k: v.detach().cpu().clone() for k, v in self.surrogates.state_dict().items()},
+            "resolvers": {k: v.detach().cpu().clone() for k, v in self.resolvers.state_dict().items()},
+            "restorers": {k: v.detach().cpu().clone() for k, v in self.restorers.state_dict().items()},
+            "renderer": {k: v.detach().cpu().clone() for k, v in self.renderer.state_dict().items()},
+        }
+
+    def _load_module_weights(self, w: dict[str, Any]) -> None:
+        self.energizer.load_state_dict(w["energizer"])
+        self.surrogates.load_state_dict(w["surrogates"])
+        self.resolvers.load_state_dict(w["resolvers"])
+        self.restorers.load_state_dict(w["restorers"])
+        self.renderer.load_state_dict(w["renderer"])
+
+    def _load_ema_params(self, ema_w: dict[str, Any]) -> list[torch.Tensor]:
+        verify_model_match(ema_w, self.model, label="phase3b EMA checkpoint")
+        backup = [p.detach().clone() for p in self.all_params]
+        try:
+            self._load_module_weights(ema_w)
+            return [p.detach().clone() for p in self.all_params]
+        finally:
+            with torch.no_grad():
+                torch._foreach_copy_(self.all_params, backup)
+
+    def _update_ema(self) -> None:
+        if self._ema_params is None or self.config.ema_decay is None:
+            return
+        with torch.no_grad():
+            torch._foreach_lerp_(self._ema_params, [p.detach() for p in self.all_params], 1.0 - self.config.ema_decay)
+
+    @contextlib.contextmanager
+    def _use_ema_weights(self) -> Iterator[None]:
+        if self._ema_params is None:
+            yield
+            return
+        backup = [p.detach().clone() for p in self.all_params]
+        with torch.no_grad():
+            torch._foreach_copy_(self.all_params, self._ema_params)
+        try:
+            yield
+        finally:
+            with torch.no_grad():
+                torch._foreach_copy_(self.all_params, backup)
+
     def train_step(self) -> Mapping[str, torch.Tensor | float]:
         set_lr(self.optimizer, learning_rate(self.config, self.step_count))
         signals = self.dataset.sample_train(self.config.batch_size, self.rng)
@@ -230,12 +301,13 @@ class Phase3bTask:
             grad_norm = torch.nn.utils.clip_grad_norm_(self.all_params, self.config.grad_clip)
             metrics["grad_norm"] = grad_norm.detach()
         self.optimizer.step()
+        self._update_ema()
         self.step_count += 1
         metrics["lr"] = float(self.optimizer.param_groups[0]["lr"])
         return metrics
 
     @torch.no_grad()
-    def validate(self) -> Mapping[str, float]:
+    def _validate_current(self) -> dict[str, float]:
         totals: dict[str, float] = {}
         val_batches = self.dataset.validation_batches(self.config.batch_size, self.config.validation_batches)
         batches = max(len(val_batches), 1)
@@ -274,9 +346,19 @@ class Phase3bTask:
         return totals
 
     @torch.no_grad()
+    def validate(self) -> Mapping[str, float]:
+        if self._ema_params is None:
+            return self._validate_current()
+        raw_metrics = self._validate_current()
+        with self._use_ema_weights():
+            ema_metrics = self._validate_current()
+        ema_metrics["raw/rec/mean"] = raw_metrics["rec/mean"]
+        return ema_metrics
+
+    @torch.no_grad()
     def gallery(self, path: Path) -> None:
         signals = self.dataset.batch(self.dataset.validation[: self.config.gallery_samples])
-        with eval_context(self.trainable_modules):
+        with self._use_ema_weights(), eval_context(self.trainable_modules):
             energy = self.energizer(signals)
             with autocast(self.device):
                 columns = [signals]
@@ -296,33 +378,34 @@ class Phase3bTask:
         write_signal_gallery(path, columns)
 
     def weights(self) -> dict[str, Any]:
-        return {
-            "stage": "phase3b",
-            "model": to_dict(self.model),
-            "energizer": {k: v.detach().cpu().clone() for k, v in self.energizer.state_dict().items()},
-            "surrogates": {k: v.detach().cpu().clone() for k, v in self.surrogates.state_dict().items()},
-            "resolvers": {k: v.detach().cpu().clone() for k, v in self.resolvers.state_dict().items()},
-            "restorers": {k: v.detach().cpu().clone() for k, v in self.restorers.state_dict().items()},
-            "renderer": {k: v.detach().cpu().clone() for k, v in self.renderer.state_dict().items()},
-        }
+        """Evaluation weights (EMA weights when ``ema_decay`` is set, else raw weights)."""
+        with self._use_ema_weights():
+            return self._module_weights()
 
     def state_dict(self) -> dict[str, Any]:
-        return {
-            "weights": self.weights(),
+        state: dict[str, Any] = {
+            "weights": self._module_weights(),
             "optimizer": self.optimizer.state_dict(),
             "step_count": self.step_count,
             "rng": self.rng.get_state(),
         }
+        if self._ema_params is not None:
+            state["ema"] = self.weights()
+        return state
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
         w = state["weights"]
         verify_model_match(w, self.model, label="phase3b resume checkpoint")
-        self.energizer.load_state_dict(w["energizer"])
-        self.surrogates.load_state_dict(w["surrogates"])
-        self.resolvers.load_state_dict(w["resolvers"])
-        self.restorers.load_state_dict(w["restorers"])
-        self.renderer.load_state_dict(w["renderer"])
+        self._load_module_weights(w)
         self.optimizer.load_state_dict(state["optimizer"])
+        for group in self.optimizer.param_groups:
+            group["weight_decay"] = self.config.weight_decay
+        if self._ema_params is not None:
+            ema_state = state.get("ema")
+            if ema_state is not None:
+                self._ema_params = self._load_ema_params(ema_state)
+            else:
+                self._ema_params = [p.detach().clone() for p in self.all_params]
         self.step_count = int(state["step_count"])
         self.rng.set_state(state["rng"])
 
@@ -335,7 +418,8 @@ def train(
     phase3a_source: str | Path | None = None,
     phase3b_source: str | Path | None = None,
     from_scratch: bool = False,
-    checkpoint_file: str = BEST,
+    load_optimizer: bool = False,
+    checkpoint_file: str | None = None,
     overrides: dict[str, Any] | None = None,
     model_overrides: dict[str, Any] | None = None,
     storage_overrides: dict[str, Any] | None = None,
@@ -356,27 +440,38 @@ def train(
         raise ValueError(
             "phase3b.train requires both phase2_source and phase3a_source unless phase3b_source or from_scratch=True is set"
         )
+    if load_optimizer and not has_p3b:
+        raise ValueError("load_optimizer=True requires phase3b_source")
 
+    default_ckpt = checkpoint_file if checkpoint_file is not None else (LAST if load_optimizer else BEST)
     root = Path(root)
     device = device or default_device()
     model, storage = resolve_configs(model_overrides, storage_overrides)
     config = load(Phase3bConfig, "phase3b", overrides)
     store = make_store(root, storage, upload=upload)
     p2_weights = (
-        extract_weights(fetch_checkpoint(store, phase2_source, default_file=checkpoint_file))
+        extract_weights(fetch_checkpoint(store, phase2_source, default_file=default_ckpt))
         if phase2_source is not None
         else None
     )
     p3a_weights = (
-        extract_weights(fetch_checkpoint(store, phase3a_source, default_file=checkpoint_file))
+        extract_weights(fetch_checkpoint(store, phase3a_source, default_file=default_ckpt))
         if phase3a_source is not None
         else None
     )
-    p3b_weights = (
-        extract_weights(fetch_checkpoint(store, phase3b_source, default_file=checkpoint_file))
-        if phase3b_source is not None
-        else None
-    )
+    p3b_weights = None
+    p3b_optimizer = None
+    p3b_ema = None
+    if phase3b_source is not None:
+        p3b_payload = fetch_checkpoint(store, phase3b_source, default_file=default_ckpt)
+        p3b_weights = extract_weights(p3b_payload)
+        if load_optimizer:
+            p3b_optimizer = extract_optimizer(p3b_payload)
+            if p3b_optimizer is None:
+                raise ValueError(
+                    f"load_optimizer=True requested, but checkpoint {phase3b_source!r}/{default_ckpt} has no optimizer state"
+                )
+            p3b_ema = extract_ema(p3b_payload)
     dataset = load_dataset(root, storage, device, images_path=images_path)
     task = Phase3bTask(
         model,
@@ -385,6 +480,8 @@ def train(
         phase2_weights=p2_weights,
         phase3a_weights=p3a_weights,
         phase3b_weights=p3b_weights,
+        phase3b_optimizer=p3b_optimizer,
+        phase3b_ema=p3b_ema,
         from_scratch=from_scratch,
         device=device,
     )
@@ -396,6 +493,7 @@ def train(
             "model": to_dict(model),
             "phase3b": to_dict(config),
             "from_scratch": from_scratch,
+            "load_optimizer": load_optimizer,
             "phase2_source": str(phase2_source) if phase2_source else None,
             "phase3a_source": str(phase3a_source) if phase3a_source else None,
             "phase3b_source": str(phase3b_source) if phase3b_source else None,

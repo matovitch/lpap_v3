@@ -129,6 +129,24 @@ def extract_weights(payload: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+def extract_optimizer(payload: dict[str, Any]) -> dict[str, Any] | None:
+    if "optimizer" in payload and isinstance(payload["optimizer"], dict):
+        return payload["optimizer"]
+    task = payload.get("task")
+    if isinstance(task, dict) and isinstance(task.get("optimizer"), dict):
+        return task["optimizer"]
+    return None
+
+
+def extract_ema(payload: dict[str, Any]) -> dict[str, Any] | None:
+    if "ema" in payload and isinstance(payload["ema"], dict):
+        return payload["ema"]
+    task = payload.get("task")
+    if isinstance(task, dict) and isinstance(task.get("ema"), dict):
+        return task["ema"]
+    return None
+
+
 def verify_model_match(payload: dict[str, Any], model: ModelConfig, *, label: str) -> None:
     """Ensure a checkpoint's embedded ``model`` config matches the current ``ModelConfig``."""
     raw = payload.get("model")

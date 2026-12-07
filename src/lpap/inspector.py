@@ -887,6 +887,9 @@ def plot_training_curves(
             ax.plot(tx / 1000.0, _smooth(ty, 15) * 1e3, color="#4292c6", lw=1.3, alpha=0.8)
     if vx.size:
         ax.plot(vx / 1000.0, vy * 1e3, color="#08519c", lw=2.0, label="val rec/mean")
+    rvx, rvy = stitched.get("validation", "raw/rec/mean")
+    if rvx.size:
+        ax.plot(rvx / 1000.0, rvy * 1e3, color="#6baed6", ls=":", lw=1.4, label="val raw rec/mean")
     if compare is not None:
         cvx, cvy = compare.get("validation", "rec/mean")
         if cvx.size:

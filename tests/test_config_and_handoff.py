@@ -325,3 +325,151 @@ def test_checkpoint_model_config_mismatch_raises(tmp_path: Path):
             phase3a_weights=p3a_weights,
             device=device,
         )
+
+
+def test_lr_schedules_and_config_validation():
+    from types import SimpleNamespace
+
+    from lpap.runtime.optim import learning_rate
+
+    def _cfg(schedule: str | None, *, lr: float = 1e-4, warmup: int = 10, steps: int = 110, min_ratio: float = 0.1):
+        return SimpleNamespace(
+            schedule=schedule,
+            learning_rate=lr,
+            warmup_steps=warmup,
+            min_lr_ratio=min_ratio,
+            run=SimpleNamespace(steps=steps),
+        )
+
+    # Constant (WSD stable): warms up, then holds LR even past run.steps.
+    c_const = _cfg("constant", lr=4e-6, warmup=10, steps=50)
+    assert learning_rate(c_const, 0) == pytest.approx(4e-7)
+    assert learning_rate(c_const, 9) == pytest.approx(4e-6)
+    assert learning_rate(c_const, 10) == pytest.approx(4e-6)
+    assert learning_rate(c_const, 1000) == pytest.approx(4e-6)
+
+    # Linear (WSD cooldown): zero-warmup immediate decay to min_lr_ratio.
+    c_lin = _cfg("linear", lr=4e-6, warmup=0, steps=100, min_ratio=0.125)
+    assert learning_rate(c_lin, 0) == pytest.approx(4e-6)
+    assert learning_rate(c_lin, 50) == pytest.approx(4e-6 * (1.0 + 0.125) / 2.0)
+    assert learning_rate(c_lin, 100) == pytest.approx(5e-7)
+    assert learning_rate(c_lin, 200) == pytest.approx(5e-7)
+
+    # Cosine (default when schedule is None) matches explicit "cosine".
+    c_none = _cfg(None, lr=1e-5, warmup=10, steps=110, min_ratio=0.1)
+    c_cos = _cfg("cosine", lr=1e-5, warmup=10, steps=110, min_ratio=0.1)
+    for s in (0, 5, 10, 60, 110):
+        assert learning_rate(c_none, s) == pytest.approx(learning_rate(c_cos, s))
+    assert learning_rate(c_cos, 60) == pytest.approx(1e-5 * 0.55)
+    assert learning_rate(c_cos, 110) == pytest.approx(1e-6)
+
+    with pytest.raises(ValueError, match="unknown LR schedule"):
+        learning_rate(_cfg("bogus"), 0)
+    with pytest.raises(ConfigError, match="schedule"):
+        load(Phase3bConfig, "phase3b", {"schedule": "bogus"})
+    with pytest.raises(ConfigError, match="ema_decay"):
+        load(Phase3bConfig, "phase3b", {"ema_decay": 1.0})
+
+
+def test_phase3b_ema_and_load_optimizer_branch(tmp_path: Path):
+    device = torch.device("cpu")
+    model = _base_model(d_ff=128)
+    raw = torch.randint(0, 256, (48, 1, 8, 8), dtype=torch.uint8, generator=torch.Generator().manual_seed(5))
+    images_path = tmp_path / "images.pt"
+    torch.save({"images": raw}, images_path)
+
+    stable_overrides = {
+        "batch_size": 8,
+        "learning_rate": 1e-3,
+        "warmup_steps": 1,
+        "schedule": "constant",
+        "ema_decay": 0.5,
+        "weight_decay": 0.01,
+        "validation_batches": 1,
+        "compile": False,
+        "gallery_samples": 2,
+        "run": {
+            "steps": 4,
+            "budget_minutes": 5.0,
+            "log_every": 2,
+            "validate_every": 4,
+            "checkpoint_every": 4,
+            "upload_every": 4,
+        },
+    }
+    res_stable = phase3b.train(
+        tmp_path,
+        run="p3b-stable",
+        from_scratch=True,
+        overrides=stable_overrides,
+        model_overrides=to_dict(model),
+        upload=False,
+        images_path=images_path,
+        device=device,
+    )
+    assert "raw/rec/mean" in res_stable.last_validation
+
+    best_ckpt = torch.load(tmp_path / "runs" / "p3b-stable" / "best.pt", map_location="cpu", weights_only=False)
+    last_ckpt = torch.load(tmp_path / "runs" / "p3b-stable" / "last.pt", map_location="cpu", weights_only=False)
+    raw_w = last_ckpt["task"]["weights"]
+    ema_w = last_ckpt["task"]["ema"]
+    key = next(iter(raw_w["energizer"]))
+    # best.pt stores EMA weights, which differ from raw training weights in last.pt.
+    assert torch.equal(best_ckpt["weights"]["energizer"][key], ema_w["energizer"][key])
+    assert not torch.equal(raw_w["energizer"][key], ema_w["energizer"][key])
+
+    # Branching with load_optimizer=True from best.pt (no optimizer state) fails clearly.
+    with pytest.raises(ValueError, match="no optimizer state"):
+        phase3b.train(
+            tmp_path,
+            run="p3b-bad-opt",
+            phase3b_source="p3b-stable",
+            load_optimizer=True,
+            checkpoint_file="best.pt",
+            overrides=stable_overrides,
+            model_overrides=to_dict(model),
+            upload=False,
+            images_path=images_path,
+            device=device,
+        )
+
+    # Branching with load_optimizer=True defaults to last.pt and preserves raw weights, AdamW moments, and EMA.
+    cool_overrides = {
+        **stable_overrides,
+        "learning_rate": 5e-4,
+        "warmup_steps": 0,
+        "schedule": "linear",
+        "weight_decay": 0.02,
+        "run": {**stable_overrides["run"], "steps": 2, "validate_every": 2, "checkpoint_every": 2},
+    }
+    cool_cfg = load(Phase3bConfig, "phase3b", cool_overrides)
+    cool_task = Phase3bTask(
+        model,
+        cool_cfg,
+        ImageSet(raw, device),
+        phase3b_weights=raw_w,
+        phase3b_optimizer=last_ckpt["task"]["optimizer"],
+        phase3b_ema=ema_w,
+        device=device,
+    )
+    assert cool_task.optimizer.param_groups[0]["weight_decay"] == pytest.approx(0.02)
+    assert cool_task.optimizer.param_groups[0]["lr"] == pytest.approx(5e-4)
+    first_param = cool_task.all_params[0]
+    assert cool_task.optimizer.state[first_param]["step"] == 4
+    # Task exposes EMA weights via weights() and raw weights via state_dict()["weights"].
+    assert torch.equal(cool_task.weights()["energizer"][key], ema_w["energizer"][key])
+    assert torch.equal(cool_task.state_dict()["weights"]["energizer"][key], raw_w["energizer"][key])
+
+    res_cool = phase3b.train(
+        tmp_path,
+        run="p3b-cool",
+        phase3b_source="p3b-stable",
+        load_optimizer=True,
+        overrides=cool_overrides,
+        model_overrides=to_dict(model),
+        upload=False,
+        images_path=images_path,
+        device=device,
+    )
+    assert res_cool.step == 2
+    assert res_cool.reason == "target"

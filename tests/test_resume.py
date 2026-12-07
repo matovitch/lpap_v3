@@ -200,3 +200,49 @@ def test_resume_round_trip_exact(tmp_path: Path, stage: str):
 
     assert resumed_losses == pytest.approx(expected_losses, rel=0.0, abs=1e-6)
     _assert_weights_equal(resumed.weights(), expected_final)
+
+
+def test_phase3b_resume_round_trip_with_ema(tmp_path: Path):
+    model = _tiny_model()
+    device = torch.device("cpu")
+    dataset = _tiny_dataset(device)
+    cfg = Phase3bConfig(
+        batch_size=8,
+        learning_rate=1e-3,
+        warmup_steps=2,
+        min_lr_ratio=0.1,
+        weight_decay=0.01,
+        grad_clip=1.0,
+        ce_loss_weight=1.0,
+        validation_batches=1,
+        seed=7,
+        compile=False,
+        gallery_samples=4,
+        run=_run_cfg(),
+        schedule="constant",
+        ema_decay=0.8,
+    )
+    torch.manual_seed(42)
+    task = Phase3bTask(model, cfg, dataset, from_scratch=True, device=device)
+    for _ in range(4):
+        task.train_step()
+
+    ckpt_path = tmp_path / "phase3b_ema_last.pt"
+    checkpoint.save(task.state_dict(), ckpt_path)
+    ema_before = task.weights()
+    raw_before = task.state_dict()["weights"]
+
+    expected_losses = [float(task.train_step()["loss/total"]) for _ in range(3)]
+    expected_ema_final = task.weights()
+    expected_raw_final = task.state_dict()["weights"]
+
+    torch.manual_seed(99)
+    resumed = Phase3bTask(model, cfg, dataset, from_scratch=True, device=device)
+    resumed.load_state_dict(checkpoint.load(ckpt_path))
+    _assert_weights_equal(resumed.weights(), ema_before)
+    _assert_weights_equal(resumed.state_dict()["weights"], raw_before)
+
+    resumed_losses = [float(resumed.train_step()["loss/total"]) for _ in range(3)]
+    assert resumed_losses == pytest.approx(expected_losses, rel=0.0, abs=1e-6)
+    _assert_weights_equal(resumed.weights(), expected_ema_final)
+    _assert_weights_equal(resumed.state_dict()["weights"], expected_raw_final)
