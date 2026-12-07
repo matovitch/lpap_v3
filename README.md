@@ -13,4 +13,5 @@ Layout-agnostic, non-flow LPAP reboot using a frozen exact-PCA progressive teach
 pixi run test
 pixi run lint
 pixi run notebook
+pixi run inspect
 ```

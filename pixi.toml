@@ -11,6 +11,7 @@ test = "pytest -q"
 lint = "ruff check src tests notebooks && ruff format --check src tests notebooks"
 format = "ruff format src tests notebooks && ruff check --fix src tests notebooks"
 notebook = "marimo edit notebooks/molab.py"
+inspect = "marimo edit notebooks/inspector.py"
 
 [dependencies]
 python = "3.13.*"

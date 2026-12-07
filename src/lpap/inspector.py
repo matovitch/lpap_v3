@@ -1,0 +1,1716 @@
+"""Reusable inspection, evaluation, energy analysis, and plotting for LPAP v3 runs."""
+
+from __future__ import annotations
+
+import json
+import math
+import sqlite3
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import matplotlib
+import numpy as np
+import torch
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.figure import Figure
+from matplotlib.gridspec import GridSpec
+from torch import nn
+
+from lpap.codec import decoded_energy, frontend
+from lpap.data import IMAGES_LOCAL, ImageSet, ensure_images, hilbert_unflatten, load_images
+from lpap.geometry import PairGeometry, PairSpec
+from lpap.losses import signal_l2
+from lpap.lpap import ExactCode, exact_code
+from lpap.pca import PCATeacher
+from lpap.runtime import checkpoint
+from lpap.runtime.config import ModelConfig, StorageConfig, from_dict, load_model, load_storage
+from lpap.runtime.hub import ArtifactStore, load_hf_token
+from lpap.stages._common import (
+    PCA_FILE,
+    autocast,
+    build_energizer,
+    build_geometries,
+    build_lifters,
+    build_renderer,
+    build_resolvers,
+    build_restorers,
+    build_surrogates,
+    evaluate_tier_exact,
+    extract_weights,
+    lossless_pair,
+    lossy_pairs,
+)
+
+DEFAULT_LOCAL_ROOT = Path("/tmp/lpap_local")
+TIER_COLORS: tuple[str, ...] = ("#e41a1c", "#377eb8", "#4daf4a", "#984ea3", "#ff7f00")
+
+
+def mse_to_psnr(mse: float) -> float:
+    if not math.isfinite(mse) or mse <= 0.0:
+        return float("inf")
+    return 10.0 * math.log10(1.0 / mse)
+
+
+def open_local_store(
+    root: str | Path = DEFAULT_LOCAL_ROOT,
+    *,
+    storage: StorageConfig | None = None,
+    secrets_path: Path | None = None,
+) -> ArtifactStore:
+    """Create a local-cache ``ArtifactStore`` backed by HF when a token is available."""
+    cfg = storage or load_storage()
+    token = load_hf_token(secrets_path)
+    return ArtifactStore(Path(root), cfg.artifacts_repo if token else None, token=token)
+
+
+def find_local_images(root: str | Path = DEFAULT_LOCAL_ROOT, *, storage: StorageConfig | None = None) -> Path:
+    """Locate a cached ``images_32x32_gray.pt`` locally, or download it into ``root``."""
+    root_path = Path(root)
+    repo_root = Path(__file__).resolve().parents[2]
+    candidates = [
+        root_path / IMAGES_LOCAL,
+        DEFAULT_LOCAL_ROOT / IMAGES_LOCAL,
+        repo_root / "lpap_root" / IMAGES_LOCAL,
+        repo_root.parent / "lpap_v2" / "lpap_root" / IMAGES_LOCAL,
+    ]
+    for path in candidates:
+        if path.is_file():
+            return path
+    cfg = storage or load_storage()
+    return ensure_images(root_path, bucket=cfg.images_bucket, remote=cfg.images_remote)
+
+
+def load_local_dataset(
+    device: torch.device | str,
+    *,
+    root: str | Path = DEFAULT_LOCAL_ROOT,
+    images_path: Path | None = None,
+    storage: StorageConfig | None = None,
+) -> ImageSet:
+    path = images_path or find_local_images(root, storage=storage)
+    return ImageSet(load_images(path), device)
+
+
+# ---------------------------------------------------------------------------
+# Metric log loading & multi-run stitching
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RunSession:
+    session: int
+    started: float
+    start_step: int
+    config: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class RunLog:
+    run: str
+    path: Path
+    sessions: tuple[RunSession, ...]
+    series: dict[tuple[str, str], tuple[np.ndarray, np.ndarray]]
+
+    def get(self, split: str, name: str) -> tuple[np.ndarray, np.ndarray]:
+        return self.series.get((split, name), (np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)))
+
+    @property
+    def max_step(self) -> int:
+        best = 0
+        for steps, _ in self.series.values():
+            if steps.size:
+                best = max(best, int(steps[-1]))
+        return best
+
+    @property
+    def latest_config(self) -> dict[str, Any]:
+        return self.sessions[-1].config if self.sessions else {}
+
+    def metric_names(self, split: str | None = None) -> list[str]:
+        names = {name for sp, name in self.series if split is None or sp == split}
+        return sorted(names)
+
+
+@dataclass(frozen=True)
+class StitchedLog:
+    runs: tuple[str, ...]
+    boundaries: tuple[tuple[int, str], ...]
+    series: dict[tuple[str, str], tuple[np.ndarray, np.ndarray]]
+    logs: tuple[RunLog, ...]
+
+    def get(self, split: str, name: str) -> tuple[np.ndarray, np.ndarray]:
+        return self.series.get((split, name), (np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)))
+
+    @property
+    def label(self) -> str:
+        return " -> ".join(self.runs)
+
+
+def load_run_log(path: str | Path, *, run: str | None = None) -> RunLog:
+    """Read all sessions and metric series from a run's ``log.sqlite`` in one pass."""
+    db_path = Path(path)
+    run_name = run or db_path.parent.name
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        raw_sessions = conn.execute(
+            "SELECT session, started, start_step, config_json FROM sessions ORDER BY session"
+        ).fetchall()
+        sessions = tuple(
+            RunSession(session=int(s), started=float(ts), start_step=int(st), config=json.loads(cfg))
+            for s, ts, st, cfg in raw_sessions
+        )
+        rows = conn.execute("SELECT split, name, step, value FROM metrics ORDER BY split, name, step").fetchall()
+    finally:
+        conn.close()
+
+    buckets: dict[tuple[str, str], tuple[list[float], list[float]]] = {}
+    for split, name, step, value in rows:
+        key = (str(split), str(name))
+        if key not in buckets:
+            buckets[key] = ([], [])
+        buckets[key][0].append(float(step))
+        buckets[key][1].append(float(value))
+
+    series = {
+        key: (np.asarray(steps, dtype=np.float64), np.asarray(vals, dtype=np.float64))
+        for key, (steps, vals) in buckets.items()
+    }
+    return RunLog(run=run_name, path=db_path, sessions=sessions, series=series)
+
+
+def stitch_logs(logs: Sequence[RunLog]) -> StitchedLog:
+    """Concatenate ordered continuation runs onto a single cumulative step axis."""
+    if not logs:
+        return StitchedLog(runs=(), boundaries=(), series={}, logs=())
+    offset = 0
+    boundaries: list[tuple[int, str]] = []
+    combined: dict[tuple[str, str], tuple[list[np.ndarray], list[np.ndarray]]] = {}
+    for idx, log in enumerate(logs):
+        if idx > 0:
+            boundaries.append((offset, log.run))
+        for key, (steps, vals) in log.series.items():
+            if not steps.size:
+                continue
+            shifted = steps + offset
+            if key not in combined:
+                combined[key] = ([], [])
+            combined[key][0].append(shifted)
+            combined[key][1].append(vals)
+        offset += log.max_step
+    merged = {
+        key: (np.concatenate(step_chunks), np.concatenate(val_chunks))
+        for key, (step_chunks, val_chunks) in combined.items()
+    }
+    return StitchedLog(
+        runs=tuple(log.run for log in logs),
+        boundaries=tuple(boundaries),
+        series=merged,
+        logs=tuple(logs),
+    )
+
+
+def infer_parent_chain(log: RunLog) -> list[str]:
+    """Extract an ancestor run name (e.g. ``phase3b_source``) from a run's saved config."""
+    cfg = log.latest_config
+    for key in ("phase3b_source", "phase3a_source", "phase2_source"):
+        val = cfg.get(key)
+        if isinstance(val, str) and val and val != log.run and not val.startswith("phase1"):
+            return [val]
+    return []
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint & model loading
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class LoadedRun:
+    run: str
+    filename: str
+    stage: str
+    step: int | None
+    best_metric: float | None
+    model: ModelConfig
+    device: torch.device
+    geometries: dict[str, PairGeometry]
+    energizer: nn.Module | None = None
+    lifters: nn.Module | None = None
+    pca: PCATeacher | None = None
+    surrogates: nn.ModuleDict | None = None
+    resolvers: nn.ModuleDict | None = None
+    restorers: nn.ModuleDict | None = None
+    renderer: nn.Module | None = None
+
+    @property
+    def lossy_specs(self) -> tuple[PairSpec, ...]:
+        return lossy_pairs(self.model)
+
+    @property
+    def lossless_spec(self) -> PairSpec:
+        return lossless_pair(self.model)
+
+    @property
+    def has_codec(self) -> bool:
+        return (
+            self.can_energize
+            and self.resolvers is not None
+            and self.restorers is not None
+            and self.renderer is not None
+        )
+
+    @property
+    def can_energize(self) -> bool:
+        return self.energizer is not None or (self.lifters is not None and self.pca is not None)
+
+    @torch.no_grad()
+    def energize(self, signal: torch.Tensor) -> torch.Tensor:
+        """Produce float32 energies ``(B, N)`` for either Phase 2 (lifters) or Phase 3 (energizer)."""
+        if self.energizer is not None:
+            with autocast(self.device):
+                return self.energizer(signal).float()
+        if self.lifters is not None and self.pca is not None:
+            slices, _ = self.pca.slices_and_targets(signal)
+            with autocast(self.device):
+                return self.lifters(slices)[-1].float()
+        raise RuntimeError(f"run {self.run!r} (stage={self.stage}) cannot compute energies")
+
+    @torch.no_grad()
+    def reconstruct_lossless(self, energy: torch.Tensor) -> torch.Tensor:
+        if self.renderer is None:
+            raise RuntimeError(f"run {self.run!r} has no renderer")
+        with autocast(self.device):
+            return self.renderer(energy).float()
+
+    @torch.no_grad()
+    def reconstruct_tier(
+        self, energy: torch.Tensor, tier: str
+    ) -> tuple[torch.Tensor, torch.Tensor, ExactCode, torch.Tensor, torch.Tensor | None]:
+        """Run exact LPAP + resolver + restorer + renderer for one lossy tier.
+
+        Returns ``(recon, restored_energy, code, resolver_logits, surrogate_logits)``.
+        """
+        if not self.has_codec or self.resolvers is None or self.restorers is None or self.renderer is None:
+            raise RuntimeError(f"run {self.run!r} does not contain full codec weights")
+        geom = self.geometries[tier]
+        tokens = geom.fold(energy.float())
+        code = exact_code(energy.float(), geom)
+        inputs = frontend(tokens, code, geom, logits=None)
+        with autocast(self.device):
+            p_logits = self.resolvers[tier](inputs.amplitudes, inputs.dib_weights)
+            s_logits = self.surrogates[tier](tokens) if self.surrogates is not None else None
+            dec_e = decoded_energy(inputs, p_logits, geom)
+            restored = self.restorers[tier](dec_e)
+            recon = self.renderer(restored)
+        return (
+            recon.float(),
+            restored.float(),
+            code,
+            p_logits.float(),
+            s_logits.float() if s_logits is not None else None,
+        )
+
+
+def load_run_checkpoint(
+    store: ArtifactStore,
+    run: str,
+    *,
+    filename: str = "best.pt",
+    device: torch.device | str | None = None,
+    refresh: bool = False,
+) -> LoadedRun:
+    """Fetch (if needed) and instantiate a checkpoint for inspection."""
+    dev = torch.device(device) if device is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    fetched = store.fetch(run, filename, refresh=refresh)
+    if fetched is None:
+        raise FileNotFoundError(f"artifact {run}/{filename} not found locally or remotely")
+    payload = checkpoint.load(fetched, map_location="cpu")
+
+    step = int(payload["step"]) if "step" in payload else None
+    best_metric = float(payload["best"]) if "best" in payload and payload["best"] is not None else None
+
+    # Phase 1 PCA-only artifact (pca.pt)
+    if "pca" in payload and "weights" not in payload and "stage" not in payload:
+        model = from_dict(ModelConfig, payload["model"]) if "model" in payload else load_model()
+        pca = PCATeacher.from_payload(payload["pca"], device=dev)
+        return LoadedRun(
+            run=run,
+            filename=filename,
+            stage="phase1",
+            step=step,
+            best_metric=best_metric,
+            model=model,
+            device=dev,
+            geometries=build_geometries(model, dev),
+            pca=pca,
+        )
+
+    w = extract_weights(payload)
+    stage = str(w.get("stage", "unknown"))
+    model = from_dict(ModelConfig, w["model"]) if "model" in w else load_model()
+    geoms = build_geometries(model, dev)
+
+    energizer = None
+    if "energizer" in w:
+        energizer = build_energizer(model, dev)
+        energizer.load_state_dict(w["energizer"])
+        energizer.eval()
+
+    pca = None
+    lifters = None
+    if "pca" in w:
+        pca = PCATeacher.from_payload(w["pca"], device=dev)
+    if "lifters" in w:
+        slice_widths = pca.slice_widths if pca is not None else _slice_widths_from_rungs(model.rung_widths)
+        lifters = build_lifters(model, slice_widths, dev)
+        lifters.load_state_dict(w["lifters"])
+        lifters.eval()
+
+    surrogates = None
+    if "surrogates" in w:
+        surrogates = build_surrogates(model, geoms, dev)
+        surrogates.load_state_dict(w["surrogates"])
+        surrogates.eval()
+
+    resolvers = None
+    if "resolvers" in w:
+        resolvers = build_resolvers(model, geoms, dev)
+        resolvers.load_state_dict(w["resolvers"])
+        resolvers.eval()
+
+    restorers = None
+    if "restorers" in w:
+        restorers = build_restorers(model, dev)
+        restorers.load_state_dict(w["restorers"])
+        restorers.eval()
+
+    renderer = None
+    if "renderer" in w:
+        renderer = build_renderer(model, dev)
+        renderer.load_state_dict(w["renderer"])
+        renderer.eval()
+
+    return LoadedRun(
+        run=run,
+        filename=filename,
+        stage=stage,
+        step=step,
+        best_metric=best_metric,
+        model=model,
+        device=dev,
+        geometries=geoms,
+        energizer=energizer,
+        lifters=lifters,
+        pca=pca,
+        surrogates=surrogates,
+        resolvers=resolvers,
+        restorers=restorers,
+        renderer=renderer,
+    )
+
+
+def _slice_widths_from_rungs(rungs: tuple[int, ...]) -> tuple[int, ...]:
+    out: list[int] = []
+    prev = 0
+    for end in rungs:
+        out.append(end - prev)
+        prev = end
+    return tuple(out)
+
+
+def load_pca_for_inspection(
+    store: ArtifactStore,
+    device: torch.device | str,
+    *,
+    pca_run: str = "phase1-pca",
+    refresh: bool = False,
+) -> PCATeacher | None:
+    path = store.fetch(pca_run, PCA_FILE, refresh=refresh)
+    if path is None:
+        return None
+    payload = checkpoint.load(path, map_location="cpu")
+    data = payload["pca"] if "pca" in payload else payload
+    return PCATeacher.from_payload(data, device=device)
+
+
+# ---------------------------------------------------------------------------
+# Exact evaluation & PCA apples-to-apples comparison
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TierEval:
+    name: str
+    bucket_count: int
+    k_max: int
+    rec: float
+    psnr: float
+    c_eff: float
+    dib_bits: float | None = None
+    surr_acc: float | None = None
+    surr_wacc: float | None = None
+    res_acc: float | None = None
+    res_wacc: float | None = None
+    kept_share: float | None = None
+    support_entropy: float | None = None
+    pca_at_c: float | None = None
+    pca_at_ceff: float | None = None
+
+
+@dataclass(frozen=True)
+class EvalReport:
+    run: str
+    filename: str
+    n_eval: int
+    tiers: tuple[TierEval, ...]
+    mean_rec: float
+    pca_mean_at_c: float | None
+    pca_mean_at_ceff: float | None
+    pca_curve_k: np.ndarray | None = None
+    pca_curve_mse: np.ndarray | None = None
+
+    def tier(self, name: str) -> TierEval:
+        for item in self.tiers:
+            if item.name == name:
+                return item
+        raise KeyError(name)
+
+
+@torch.no_grad()
+def pca_mse_curve(pca: PCATeacher, ds: ImageSet, n_eval: int, *, batch_size: int = 512) -> np.ndarray:
+    """Exact PCA reconstruction MSE for every rank ``k = 1..N`` on ``val[:n_eval]``.
+
+    Uses orthonormal Parseval identity: ``MSE(k) = (1/N) * mean_x sum_{j>=k} z_j^2``.
+    """
+    n_dim = pca.value_count
+    sq_sum = torch.zeros(n_dim, device=ds.device, dtype=torch.float64)
+    idx = ds.validation[:n_eval]
+    for chunk in idx.split(batch_size):
+        z = pca.project(ds.batch(chunk)).to(torch.float64)
+        sq_sum += z.square().sum(dim=0)
+    mean_sq = sq_sum / float(idx.numel())
+    # residual[k-1] = sum_{j=k}^{N-1} mean_sq[j] / N
+    tail = torch.flip(torch.cumsum(torch.flip(mean_sq, dims=(0,)), dim=0), dims=(0,))
+    mse = torch.zeros(n_dim, dtype=torch.float64)
+    mse[:-1] = (tail[1:] / float(n_dim)).cpu()
+    mse[-1] = 0.0
+    return mse.numpy()
+
+
+@torch.no_grad()
+def pca_reconstruct(pca: PCATeacher, signal: torch.Tensor, k: int) -> torch.Tensor:
+    """Reconstruct ``signal`` using the top ``k`` principal components."""
+    z = pca.project(signal)
+    return pca.mean + z[:, :k] @ pca.components[:, :k].T
+
+
+@torch.no_grad()
+def evaluate_run(
+    loaded: LoadedRun,
+    ds: ImageSet,
+    *,
+    n_eval: int = 2048,
+    batch_size: int = 256,
+    pca: PCATeacher | None = None,
+) -> EvalReport:
+    """Run exact LPAP evaluation across all tiers + apples-to-apples PCA baselines."""
+    if not loaded.has_codec or loaded.resolvers is None or loaded.restorers is None or loaded.renderer is None:
+        raise RuntimeError(f"run {loaded.run!r} does not contain full codec weights for evaluation")
+
+    idx = ds.validation[:n_eval]
+    total_n = int(idx.numel())
+    lossy = loaded.lossy_specs
+    ll = loaded.lossless_spec
+
+    accum: dict[str, dict[str, float]] = {spec.name: {} for spec in lossy}
+    ll_rec_sum = 0.0
+
+    for chunk in idx.split(batch_size):
+        b = int(chunk.numel())
+        sig = ds.batch(chunk)
+        energy = loaded.energize(sig)
+        with autocast(loaded.device):
+            ll_recon = loaded.renderer(energy)
+        ll_rec_sum += float(signal_l2(ll_recon.float(), sig).item()) * b
+
+        for spec in lossy:
+            geom = loaded.geometries[spec.name]
+            with autocast(loaded.device):
+                _, metrics = evaluate_tier_exact(
+                    energy,
+                    sig,
+                    geom,
+                    surrogate=loaded.surrogates[spec.name] if loaded.surrogates is not None else None,
+                    resolver=loaded.resolvers[spec.name],
+                    restorer=loaded.restorers[spec.name],
+                    renderer=loaded.renderer,
+                )
+            bucket = accum[spec.name]
+            for key, val in metrics.items():
+                bucket[key] = bucket.get(key, 0.0) + float(val.item()) * b
+
+    pca_teacher = pca or loaded.pca
+    pca_curve = pca_mse_curve(pca_teacher, ds, total_n) if pca_teacher is not None else None
+    pca_k = np.arange(1, loaded.model.value_count + 1) if pca_curve is not None else None
+
+    tiers: list[TierEval] = []
+    for spec in lossy:
+        avg = {k: v / total_n for k, v in accum[spec.name].items()}
+        c_eff = avg["c_eff"]
+        pca_c = float(pca_curve[spec.bucket_count - 1]) if pca_curve is not None else None
+        ceff_idx = max(1, min(loaded.model.value_count, int(round(c_eff)))) - 1
+        pca_ceff = float(pca_curve[ceff_idx]) if pca_curve is not None else None
+        tiers.append(
+            TierEval(
+                name=spec.name,
+                bucket_count=spec.bucket_count,
+                k_max=spec.k_max,
+                rec=avg["rec"],
+                psnr=mse_to_psnr(avg["rec"]),
+                c_eff=c_eff,
+                dib_bits=avg.get("dib_bits"),
+                surr_acc=avg.get("surr_acc"),
+                surr_wacc=avg.get("surr_wacc"),
+                res_acc=avg.get("res_acc"),
+                res_wacc=avg.get("res_wacc"),
+                kept_share=avg.get("kept_share"),
+                support_entropy=avg.get("support_entropy"),
+                pca_at_c=pca_c,
+                pca_at_ceff=pca_ceff,
+            )
+        )
+
+    ll_rec = ll_rec_sum / total_n
+    tiers.append(
+        TierEval(
+            name=ll.name,
+            bucket_count=ll.bucket_count,
+            k_max=ll.k_max,
+            rec=ll_rec,
+            psnr=mse_to_psnr(ll_rec),
+            c_eff=float(ll.bucket_count),
+            pca_at_c=0.0 if pca_curve is not None else None,
+            pca_at_ceff=0.0 if pca_curve is not None else None,
+        )
+    )
+
+    mean_rec = sum(t.rec for t in tiers) / len(tiers)
+    pca_mean_c = (
+        sum(t.pca_at_c for t in tiers if t.pca_at_c is not None) / len(tiers) if pca_curve is not None else None
+    )
+    pca_mean_ceff = (
+        sum(t.pca_at_ceff for t in tiers if t.pca_at_ceff is not None) / len(tiers) if pca_curve is not None else None
+    )
+    return EvalReport(
+        run=loaded.run,
+        filename=loaded.filename,
+        n_eval=total_n,
+        tiers=tuple(tiers),
+        mean_rec=mean_rec,
+        pca_mean_at_c=pca_mean_c,
+        pca_mean_at_ceff=pca_mean_ceff,
+        pca_curve_k=pca_k,
+        pca_curve_mse=pca_curve,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Energy spectrum, selection frequency, and per-image extreme finder
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class EnergyStats:
+    run: str
+    n_eval: int
+    mean: float
+    std: float
+    kurtosis: float
+    eff_dim: float
+    quantiles: dict[str, float]
+    e_mean: np.ndarray  # (N,)
+    slot_rms: np.ndarray  # (N,)
+    order: np.ndarray  # (N,) indices sorting slot_rms descending
+    sel_freq: dict[str, np.ndarray]  # tier -> (N,)
+    diag_corr: np.ndarray  # (N,) corr(e_i, x_i)
+    hist_centers: np.ndarray
+    hist_density: np.ndarray
+    dead_counts: dict[str, int] = field(default_factory=dict)
+
+
+@torch.no_grad()
+def analyze_energies(
+    loaded: LoadedRun,
+    ds: ImageSet,
+    *,
+    n_eval: int = 2048,
+    batch_size: int = 256,
+) -> EnergyStats:
+    """Compute energy distribution, per-slot RMS, LPAP selection frequencies, and pixel correlations."""
+    if not loaded.can_energize:
+        raise RuntimeError(f"run {loaded.run!r} cannot produce energies")
+    idx = ds.validation[:n_eval]
+    total_n = int(idx.numel())
+    n_dim = loaded.model.value_count
+    lossy = loaded.lossy_specs
+
+    sel_counts = {spec.name: torch.zeros(n_dim, device=loaded.device) for spec in lossy}
+    e_chunks: list[torch.Tensor] = []
+    x_chunks: list[torch.Tensor] = []
+
+    for chunk in idx.split(batch_size):
+        sig = ds.batch(chunk)
+        e = loaded.energize(sig).float()
+        e_chunks.append(e.cpu())
+        x_chunks.append(sig.cpu())
+        for spec in lossy:
+            code = exact_code(e, loaded.geometries[spec.name])
+            mask = torch.zeros_like(e, dtype=torch.bool)
+            mask.scatter_(1, code.sources, True)
+            sel_counts[spec.name] += mask.float().sum(dim=0)
+
+    e_all = torch.cat(e_chunks, dim=0)
+    x_all = torch.cat(x_chunks, dim=0)
+    e_mean = e_all.mean(dim=0)
+    slot_rms = e_all.square().mean(dim=0).sqrt()
+    order = torch.argsort(slot_rms, descending=True)
+
+    ec = e_all - e_mean.unsqueeze(0)
+    xc = x_all - x_all.mean(dim=0, keepdim=True)
+    diag_corr = (ec * xc).mean(dim=0) / (ec.std(dim=0) * xc.std(dim=0) + 1e-8)
+
+    flat = e_all.reshape(-1)
+    mean_val = float(flat.mean().item())
+    std_val = float(flat.std().item())
+    kurt_val = float(((flat - mean_val).pow(4).mean() / (flat.var().pow(2) + 1e-12)).item())
+    var_per_slot = e_all.var(dim=0)
+    probs = var_per_slot / var_per_slot.sum().clamp_min(1e-12)
+    eff_dim = float((1.0 / probs.square().sum()).item())
+
+    abs_e = flat.abs()
+    q50, q90, q99 = torch.quantile(abs_e, torch.tensor([0.5, 0.9, 0.99])).tolist()
+    quantiles = {"50%": float(q50), "90%": float(q90), "99%": float(q99), "max": float(abs_e.max().item())}
+
+    hist_range = max(7.0, min(14.0, float(math.ceil(q99 * 1.6))))
+    bins = np.linspace(-hist_range, hist_range, 141)
+    density, edges = np.histogram(flat.numpy(), bins=bins, density=True)
+    centers = 0.5 * (edges[:-1] + edges[1:])
+
+    sel_freq = {name: (counts / total_n).cpu().numpy() for name, counts in sel_counts.items()}
+    dead_counts = {name: int((freq == 0.0).sum()) for name, freq in sel_freq.items()}
+
+    return EnergyStats(
+        run=loaded.run,
+        n_eval=total_n,
+        mean=mean_val,
+        std=std_val,
+        kurtosis=kurt_val,
+        eff_dim=eff_dim,
+        quantiles=quantiles,
+        e_mean=e_mean.numpy(),
+        slot_rms=slot_rms.numpy(),
+        order=order.numpy(),
+        sel_freq=sel_freq,
+        diag_corr=diag_corr.numpy(),
+        hist_centers=centers,
+        hist_density=density,
+        dead_counts=dead_counts,
+    )
+
+
+def slot_overlap(a: EnergyStats, b: EnergyStats, k: int) -> int:
+    return len(set(a.order[:k].tolist()) & set(b.order[:k].tolist()))
+
+
+@dataclass(frozen=True)
+class ExtremePicks:
+    tier: str
+    ceff_k: int
+    n_eval: int
+    lpap_mse: np.ndarray  # (n_eval,)
+    pca_mse: np.ndarray | None  # (n_eval,)
+    biggest_wins_vs_pca: tuple[int, ...]
+    biggest_losses_vs_pca: tuple[int, ...]
+    hardest: tuple[int, ...]
+    easiest: tuple[int, ...]
+
+
+@torch.no_grad()
+def find_extreme_images(
+    loaded: LoadedRun,
+    ds: ImageSet,
+    *,
+    tier: str | None = None,
+    pca: PCATeacher | None = None,
+    ceff_k: int | None = None,
+    n_eval: int = 2048,
+    batch_size: int = 256,
+    top_k: int = 8,
+) -> ExtremePicks:
+    """Rank validation images by LPAP error and by LPAP-vs-PCA advantage at ``tier``."""
+    tier_name = tier or loaded.lossy_specs[0].name
+    spec = loaded.model.pair(tier_name)
+    idx = ds.validation[:n_eval]
+    lpap_errs: list[torch.Tensor] = []
+    pca_errs: list[torch.Tensor] = []
+    pca_teacher = pca or loaded.pca
+    k_eff = ceff_k if ceff_k is not None else spec.bucket_count
+
+    # If ceff_k not given, measure actual mean c_eff on first chunk.
+    if ceff_k is None and pca_teacher is not None:
+        first_e = loaded.energize(ds.batch(idx[: min(batch_size, idx.numel())]))
+        geom = loaded.geometries[tier_name]
+        code0 = exact_code(first_e, geom)
+        counts = torch.bincount(code0.dibs.flatten(), minlength=spec.k_max).float()
+        probs = counts / counts.sum().clamp_min(1.0)
+        dib_bits = float(-(probs[probs > 0] * probs[probs > 0].log2()).sum().item())
+        k_eff = max(1, min(loaded.model.value_count, int(round(spec.bucket_count * (16.0 + dib_bits) / 16.0))))
+
+    for chunk in idx.split(batch_size):
+        sig = ds.batch(chunk)
+        e = loaded.energize(sig)
+        recon, _, _, _, _ = loaded.reconstruct_tier(e, tier_name)
+        lpap_errs.append((recon - sig).square().mean(dim=-1).cpu())
+        if pca_teacher is not None:
+            p_rec = pca_reconstruct(pca_teacher, sig, k_eff)
+            pca_errs.append((p_rec - sig).square().mean(dim=-1).cpu())
+
+    lpap_np = torch.cat(lpap_errs, dim=0).numpy()
+    hardest = tuple(int(i) for i in np.argsort(-lpap_np)[:top_k])
+    easiest = tuple(int(i) for i in np.argsort(lpap_np)[:top_k])
+
+    if pca_errs:
+        pca_np = torch.cat(pca_errs, dim=0).numpy()
+        delta = pca_np - lpap_np  # positive = LPAP beats PCA
+        wins = tuple(int(i) for i in np.argsort(-delta)[:top_k])
+        losses = tuple(int(i) for i in np.argsort(delta)[:top_k])
+    else:
+        pca_np = None
+        wins = hardest
+        losses = easiest
+
+    return ExtremePicks(
+        tier=tier_name,
+        ceff_k=k_eff,
+        n_eval=int(idx.numel()),
+        lpap_mse=lpap_np,
+        pca_mse=pca_np,
+        biggest_wins_vs_pca=wins,
+        biggest_losses_vs_pca=losses,
+        hardest=hardest,
+        easiest=easiest,
+    )
+
+
+@torch.no_grad()
+def compute_renderer_atoms(
+    loaded: LoadedRun,
+    stats: EnergyStats,
+    ranks: Sequence[int],
+    *,
+    sigma_scale: float = 2.0,
+) -> np.ndarray:
+    """Compute central-difference 32×32 renderer atoms for the given sorted-RMS ``ranks``."""
+    if loaded.renderer is None:
+        raise RuntimeError(f"run {loaded.run!r} has no renderer")
+    e_mean = torch.from_numpy(stats.e_mean).to(loaded.device, dtype=torch.float32)
+    n_atoms = len(ranks)
+    ep = e_mean.unsqueeze(0).repeat(n_atoms, 1)
+    em = e_mean.unsqueeze(0).repeat(n_atoms, 1)
+    for i, rk in enumerate(ranks):
+        slot = int(stats.order[rk])
+        delta = float(sigma_scale * stats.slot_rms[slot])
+        ep[i, slot] += delta
+        em[i, slot] -= delta
+    with autocast(loaded.device):
+        diff = 0.5 * (loaded.renderer(ep).float() - loaded.renderer(em).float())
+    return hilbert_unflatten(diff).cpu().numpy()
+
+
+# ---------------------------------------------------------------------------
+# Matplotlib figure builders (stateless OO Figure + FigureCanvasAgg)
+# ---------------------------------------------------------------------------
+
+
+def _new_figure(figsize: tuple[float, float], dpi: int = 135) -> Figure:
+    fig = Figure(figsize=figsize, dpi=dpi)
+    FigureCanvasAgg(fig)
+    return fig
+
+
+def _smooth(y: np.ndarray, window: int = 9) -> np.ndarray:
+    if y.size < window or window <= 1:
+        return y
+    kernel = np.ones(window, dtype=np.float64) / window
+    pad_left = window // 2
+    pad_right = window - 1 - pad_left
+    return np.convolve(np.pad(y, (pad_left, pad_right), mode="edge"), kernel, mode="valid")
+
+
+def _draw_boundaries(ax: Any, boundaries: Sequence[tuple[int, str]], *, label_top: bool = False) -> None:
+    for step, name in boundaries:
+        ax.axvline(step / 1000.0, color="#444444", ls="--", lw=1.0, alpha=0.65)
+        if label_top:
+            ax.text(
+                step / 1000.0,
+                0.98,
+                f" {name}",
+                transform=ax.get_xaxis_transform(),
+                ha="left",
+                va="top",
+                fontsize=7.5,
+                color="#333333",
+                alpha=0.85,
+            )
+
+
+def plot_training_curves(
+    stitched: StitchedLog,
+    *,
+    eval_report: EvalReport | None = None,
+    compare: StitchedLog | None = None,
+) -> Figure:
+    """2×3 dashboard of reconstruction loss, per-tier MSE, CEs, accuracies, LR/grad, and energy stats."""
+    fig = _new_figure((16.5, 9.6), dpi=135)
+    fig.suptitle(f"Training & Validation Trajectory — {stitched.label}", fontsize=13, fontweight="bold")
+    axes = fig.subplots(2, 3)
+
+    # Panel 1: Overall rec/mean
+    ax = axes[0, 0]
+    tx, ty = stitched.get("train", "rec/mean")
+    vx, vy = stitched.get("validation", "rec/mean")
+    if tx.size:
+        ax.plot(tx / 1000.0, ty * 1e3, color="#9ecae1", lw=0.9, alpha=0.55, label="train rec/mean")
+        if tx.size >= 15:
+            ax.plot(tx / 1000.0, _smooth(ty, 15) * 1e3, color="#4292c6", lw=1.3, alpha=0.8)
+    if vx.size:
+        ax.plot(vx / 1000.0, vy * 1e3, color="#08519c", lw=2.0, label="val rec/mean")
+    if compare is not None:
+        cvx, cvy = compare.get("validation", "rec/mean")
+        if cvx.size:
+            ax.plot(cvx / 1000.0, cvy * 1e3, color="#d95f02", ls="--", lw=1.6, label=f"cmp: {compare.label}")
+    if eval_report is not None:
+        if eval_report.pca_mean_at_c is not None:
+            ax.axhline(
+                eval_report.pca_mean_at_c * 1e3,
+                color="#444444",
+                ls="--",
+                lw=1.1,
+                label=f"PCA@C ({eval_report.pca_mean_at_c * 1e3:.2f})",
+            )
+        if eval_report.pca_mean_at_ceff is not None:
+            ax.axhline(
+                eval_report.pca_mean_at_ceff * 1e3,
+                color="#1b7837",
+                ls=":",
+                lw=1.3,
+                label=f"PCA@C_eff ({eval_report.pca_mean_at_ceff * 1e3:.2f})",
+            )
+    _draw_boundaries(ax, stitched.boundaries, label_top=True)
+    ax.set_title("Overall Reconstruction MSE (×1e-3)")
+    ax.set_xlabel("Step (k)")
+    ax.set_ylabel("MSE × 1e-3")
+    ax.grid(alpha=0.25)
+    if ax.get_legend_handles_labels()[0]:
+        ax.legend(fontsize=7.5, loc="upper right")
+
+    # Panel 2: Per-tier val MSE
+    ax = axes[0, 1]
+    tier_metrics = sorted(
+        name for sp, name in stitched.series if sp == "validation" and name.startswith("rec/") and name != "rec/mean"
+    )
+    for i, mname in enumerate(tier_metrics):
+        col = TIER_COLORS[i % len(TIER_COLORS)]
+        x, y = stitched.get("validation", mname)
+        tier_short = mname.split("/", 1)[1]
+        ax.plot(x / 1000.0, y * 1e3, color=col, lw=1.8, label=f"{tier_short} ({y[-1] * 1e3:.2f})")
+        if eval_report is not None:
+            for te in eval_report.tiers:
+                if te.name == tier_short and te.pca_at_ceff is not None and te.pca_at_ceff > 0:
+                    ax.axhline(te.pca_at_ceff * 1e3, color=col, ls=":", lw=1.0, alpha=0.7)
+    _draw_boundaries(ax, stitched.boundaries)
+    ax.set_title("Per-Tier Val MSE (×1e-3; dotted = PCA@C_eff)")
+    ax.set_xlabel("Step (k)")
+    ax.set_ylabel("MSE × 1e-3")
+    ax.grid(alpha=0.25)
+    if ax.get_legend_handles_labels()[0]:
+        ax.legend(fontsize=7.5)
+
+    # Panel 3: Surrogate & Resolver CE
+    ax = axes[0, 2]
+    ce_specs = [
+        ("train", "loss/surr_ce", "surr_ce (total)", "#d95f02", "-"),
+        ("train", "loss/res_ce", "res_ce (total)", "#7570b3", "-"),
+    ]
+    for sp, key, lbl, col, ls in ce_specs:
+        x, y = stitched.get(sp, key)
+        if x.size:
+            ax.plot(x / 1000.0, y, color=col, ls=ls, lw=1.8, label=f"{lbl} ({y[-1]:.4f})")
+    per_tier_ce = sorted(
+        name
+        for sp, name in stitched.series
+        if sp == "train" and (name.startswith("surr_ce/") or name.startswith("res_ce/"))
+    )
+    for i, mname in enumerate(per_tier_ce):
+        x, y = stitched.get("train", mname)
+        if x.size:
+            ls = "--" if mname.startswith("surr_ce/") else ":"
+            ax.plot(x / 1000.0, y, color=TIER_COLORS[i % len(TIER_COLORS)], ls=ls, lw=1.1, alpha=0.8, label=mname)
+    _draw_boundaries(ax, stitched.boundaries)
+    ax.set_title("Surrogate & Resolver Cross-Entropy")
+    ax.set_xlabel("Step (k)")
+    ax.set_ylabel("CE (nats)")
+    if ax.get_legend_handles_labels()[0]:
+        ax.set_yscale("log")
+    ax.grid(alpha=0.25)
+    if ax.get_legend_handles_labels()[0]:
+        ax.legend(fontsize=7.0, ncol=2)
+
+    # Panel 4: Val wAcc (weighted accuracy)
+    ax = axes[1, 0]
+    wacc_names = sorted(
+        name
+        for sp, name in stitched.series
+        if sp == "validation" and (name.startswith("surr_wacc/") or name.startswith("res_wacc/"))
+    )
+    for i, mname in enumerate(wacc_names):
+        x, y = stitched.get("validation", mname)
+        if x.size:
+            ls = "-" if mname.startswith("surr_wacc/") else "--"
+            tier_idx = i % 3
+            ax.plot(
+                x / 1000.0,
+                y * 100.0,
+                color=TIER_COLORS[tier_idx],
+                ls=ls,
+                lw=1.5,
+                label=f"{mname} ({y[-1] * 100:.2f}%)",
+            )
+    _draw_boundaries(ax, stitched.boundaries)
+    ax.set_title("Amplitude-Weighted Accuracy (Val)")
+    ax.set_xlabel("Step (k)")
+    ax.set_ylabel("wAcc (%)")
+    ax.grid(alpha=0.25)
+    if ax.get_legend_handles_labels()[0]:
+        ax.legend(fontsize=7.0, loc="lower right")
+
+    # Panel 5: Unweighted Acc + dib_bits on twin axis
+    ax = axes[1, 1]
+    acc_names = sorted(
+        name
+        for sp, name in stitched.series
+        if sp == "validation" and (name.startswith("surr_acc/") or name.startswith("res_acc/"))
+    )
+    for i, mname in enumerate(acc_names):
+        x, y = stitched.get("validation", mname)
+        if x.size:
+            ls = "-" if mname.startswith("surr_acc/") else "--"
+            ax.plot(x / 1000.0, y * 100.0, color=TIER_COLORS[i % 3], ls=ls, lw=1.4, label=mname)
+    dib_names = sorted(name for sp, name in stitched.series if sp == "validation" and name.startswith("dib_bits/"))
+    if dib_names:
+        ax2 = ax.twinx()
+        dx, dy = stitched.get("validation", dib_names[0])
+        if dx.size:
+            ax2.plot(dx / 1000.0, dy, color="#111111", ls=":", lw=1.5, label=f"{dib_names[0]} ({dy[-1]:.2f})")
+            ax2.set_ylabel("dib_bits (tier 0)", fontsize=8.5)
+            ax2.legend(fontsize=7.0, loc="upper right")
+    _draw_boundaries(ax, stitched.boundaries)
+    ax.set_title("Unweighted Accuracy & DIB Entropy")
+    ax.set_xlabel("Step (k)")
+    ax.set_ylabel("Acc (%)")
+    ax.grid(alpha=0.25)
+    if ax.get_legend_handles_labels()[0]:
+        ax.legend(fontsize=6.8, loc="lower left", ncol=2)
+
+    # Panel 6: Grad norm, LR, energy_std
+    ax = axes[1, 2]
+    gx, gy = stitched.get("train", "grad_norm")
+    ex, ey = stitched.get("validation", "energy_std")
+    lx, ly = stitched.get("train", "lr")
+    if gx.size:
+        ax.plot(gx / 1000.0, gy, color="#e7298a", lw=1.1, alpha=0.75, label=f"grad_norm ({gy[-1]:.4f})")
+    if lx.size:
+        scale = 1e4
+        ax.plot(lx / 1000.0, ly * scale, color="#66a61e", ls="--", lw=1.4, label=f"lr ×1e4 ({ly[-1]:.1e})")
+    if ex.size:
+        ax2 = ax.twinx()
+        ax2.plot(ex / 1000.0, ey, color="#08519c", lw=1.8, label=f"val energy_std ({ey[-1]:.3f})")
+        ax2.set_ylabel("energy_std", color="#08519c", fontsize=8.5)
+        ax2.tick_params(axis="y", labelcolor="#08519c")
+        ax2.legend(fontsize=7.2, loc="lower right")
+    _draw_boundaries(ax, stitched.boundaries)
+    ax.set_title("Stability: grad_norm, LR & energy_std")
+    ax.set_xlabel("Step (k)")
+    ax.set_ylabel("grad_norm / lr×1e4")
+    ax.grid(alpha=0.25)
+    if ax.get_legend_handles_labels()[0]:
+        ax.legend(fontsize=7.2, loc="upper left")
+
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.95))
+    return fig
+
+
+def plot_rate_distortion(report: EvalReport, *, compare: EvalReport | None = None) -> Figure:
+    """Rate-distortion comparison (MSE & PSNR vs effective budget C_eff) against full PCA(1..N)."""
+    fig = _new_figure((13.5, 4.8), dpi=135)
+    fig.suptitle(f"Rate-Distortion vs Exact PCA (val[:{report.n_eval:,}])", fontsize=12.5, fontweight="bold")
+    axes = fig.subplots(1, 2)
+
+    lossy_tiers = [t for t in report.tiers if t.k_max > 1]
+    ll_tier = next((t for t in report.tiers if t.k_max == 1), None)
+
+    # Left: MSE (log y) vs effective rank / C_eff
+    ax = axes[0]
+    if report.pca_curve_k is not None and report.pca_curve_mse is not None:
+        mask = report.pca_curve_mse > 1e-9
+        ax.semilogy(
+            report.pca_curve_k[mask],
+            report.pca_curve_mse[mask] * 1e3,
+            color="#444444",
+            lw=2.0,
+            label="Exact PCA (rank k)",
+        )
+    xs = [t.c_eff for t in lossy_tiers]
+    ys = [t.rec * 1e3 for t in lossy_tiers]
+    ax.semilogy(xs, ys, "o-", color="#08519c", lw=2.0, ms=7, label=f"{report.run} @ C_eff")
+    ax.semilogy(
+        [t.bucket_count for t in lossy_tiers],
+        ys,
+        "s--",
+        color="#6baed6",
+        lw=1.2,
+        ms=5,
+        alpha=0.8,
+        label=f"{report.run} @ raw C",
+    )
+    for t in lossy_tiers:
+        ax.annotate(
+            f"{t.name.split('_')[0]}\n({t.rec * 1e3:.2f})",
+            (t.c_eff, t.rec * 1e3),
+            textcoords="offset points",
+            xytext=(6, 5),
+            fontsize=8,
+            color="#08519c",
+        )
+    if compare is not None:
+        c_lossy = [t for t in compare.tiers if t.k_max > 1]
+        ax.semilogy(
+            [t.c_eff for t in c_lossy],
+            [t.rec * 1e3 for t in c_lossy],
+            "^:",
+            color="#d95f02",
+            lw=1.7,
+            ms=6.5,
+            label=f"{compare.run} @ C_eff",
+        )
+    if ll_tier is not None:
+        ax.axhline(
+            ll_tier.rec * 1e3, color="#984ea3", ls=":", lw=1.2, label=f"lossless floor ({ll_tier.rec * 1e3:.2f})"
+        )
+    ax.set_title("MSE (×1e-3, lower is better)")
+    ax.set_xlabel("Effective float16 slots (C_eff)")
+    ax.set_ylabel("MSE × 1e-3 (log)")
+    x_hi = max(xs) * 1.25 if xs else 720.0
+    ax.set_xlim(0, x_hi)
+    ax.grid(alpha=0.25, which="both")
+    ax.legend(fontsize=8)
+
+    # Right: PSNR (dB) vs C_eff + delta bar inset text
+    ax = axes[1]
+    if report.pca_curve_k is not None and report.pca_curve_mse is not None:
+        mask = (report.pca_curve_mse > 1e-9) & (report.pca_curve_k <= x_hi)
+        pca_psnr = 10.0 * np.log10(1.0 / report.pca_curve_mse[mask])
+        ax.plot(report.pca_curve_k[mask], pca_psnr, color="#444444", lw=2.0, label="Exact PCA (rank k)")
+    ax.plot(xs, [t.psnr for t in lossy_tiers], "o-", color="#08519c", lw=2.0, ms=7, label=f"{report.run} @ C_eff")
+    for t in lossy_tiers:
+        delta_db = t.psnr - mse_to_psnr(t.pca_at_ceff) if t.pca_at_ceff is not None else 0.0
+        sign = "+" if delta_db >= 0 else ""
+        ax.annotate(
+            f"{t.psnr:.2f} dB ({sign}{delta_db:.2f})",
+            (t.c_eff, t.psnr),
+            textcoords="offset points",
+            xytext=(6, -12),
+            fontsize=8,
+            color="#08519c",
+        )
+    if compare is not None:
+        c_lossy = [t for t in compare.tiers if t.k_max > 1]
+        ax.plot(
+            [t.c_eff for t in c_lossy],
+            [t.psnr for t in c_lossy],
+            "^:",
+            color="#d95f02",
+            lw=1.7,
+            ms=6.5,
+            label=f"{compare.run} @ C_eff",
+        )
+    ax.set_title("PSNR (dB, higher is better)")
+    ax.set_xlabel("Effective float16 slots (C_eff)")
+    ax.set_ylabel("PSNR (dB)")
+    ax.set_xlim(0, x_hi)
+    ax.grid(alpha=0.25)
+    ax.legend(fontsize=8, loc="lower right")
+
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.93))
+    return fig
+
+
+@torch.no_grad()
+def plot_reconstruction_gallery(
+    loaded: LoadedRun,
+    ds: ImageSet,
+    val_positions: Sequence[int],
+    *,
+    pca: PCATeacher | None = None,
+    ceff_k: int | None = None,
+    title: str | None = None,
+) -> Figure:
+    """Visual grid: Input, LPAP tiers, optional PCA@C_eff(tier 0), and error maps."""
+    pos_list = list(val_positions)
+    n_cols = len(pos_list)
+    idx = ds.validation[torch.tensor(pos_list, device=ds.device, dtype=torch.long)]
+    x = ds.batch(idx)
+    e = loaded.energize(x)
+
+    rows: list[tuple[str, np.ndarray, str, float, float, list[str] | None]] = [
+        ("Input x", hilbert_unflatten(x).cpu().numpy(), "gray", 0.0, 1.0, None)
+    ]
+
+    tier0_recon: torch.Tensor | None = None
+    tier0_name = loaded.lossy_specs[0].name
+    for spec in loaded.lossy_specs:
+        rec, _, _, _, _ = loaded.reconstruct_tier(e, spec.name)
+        if spec.name == tier0_name:
+            tier0_recon = rec
+        per_mse = (rec - x).square().mean(dim=-1).cpu().numpy() * 1e3
+        rows.append(
+            (
+                spec.name.split("_")[0],
+                hilbert_unflatten(rec.clamp(0, 1)).cpu().numpy(),
+                "gray",
+                0.0,
+                1.0,
+                [f"{m:.2f}" for m in per_mse],
+            )
+        )
+
+    ll_rec = loaded.reconstruct_lossless(e)
+    ll_mse = (ll_rec - x).square().mean(dim=-1).cpu().numpy() * 1e3
+    rows.append(
+        (
+            "lossless",
+            hilbert_unflatten(ll_rec.clamp(0, 1)).cpu().numpy(),
+            "gray",
+            0.0,
+            1.0,
+            [f"{m:.2f}" for m in ll_mse],
+        )
+    )
+
+    pca_teacher = pca or loaded.pca
+    if pca_teacher is not None and tier0_recon is not None:
+        k_use = ceff_k or loaded.lossy_specs[0].bucket_count
+        p_rec = pca_reconstruct(pca_teacher, x, k_use)
+        p_mse = (p_rec - x).square().mean(dim=-1).cpu().numpy() * 1e3
+        rows.append(
+            (
+                f"PCA@{k_use}",
+                hilbert_unflatten(p_rec.clamp(0, 1)).cpu().numpy(),
+                "gray",
+                0.0,
+                1.0,
+                [f"{m:.2f}" for m in p_mse],
+            )
+        )
+        # Signed advantage: blue = LPAP has lower error, red = PCA has lower error
+        lpap_abs = (tier0_recon - x).abs()
+        pca_abs = (p_rec - x).abs()
+        adv = hilbert_unflatten(pca_abs - lpap_abs).cpu().numpy()
+        rows.append((f"|err| PCA−{tier0_name.split('_')[0]}\n(blue=LPAP wins)", adv, "RdBu", -0.25, 0.25, None))
+
+    fig = _new_figure((max(9.0, 1.55 * n_cols + 1.4), 1.55 * len(rows) + 0.8), dpi=135)
+    fig.suptitle(
+        title or f"{loaded.run} — Reconstructions (numbers = MSE × 1e-3)",
+        fontsize=12,
+        fontweight="bold",
+    )
+    axes = fig.subplots(len(rows), n_cols, squeeze=False)
+    for r, (label, arr, cmap, vmin, vmax, notes) in enumerate(rows):
+        for c in range(n_cols):
+            ax = axes[r, c]
+            ax.imshow(arr[c], cmap=cmap, vmin=vmin, vmax=vmax, interpolation="nearest")
+            ax.set_xticks([])
+            ax.set_yticks([])
+            if r == 0:
+                ax.set_title(f"val[{pos_list[c]}]", fontsize=9)
+            if notes is not None:
+                ax.set_xlabel(notes[c], fontsize=7.5, labelpad=1.5)
+            if c == 0:
+                ax.set_ylabel(label, fontsize=8.5, rotation=0, ha="right", va="center", labelpad=8)
+    fig.tight_layout(rect=(0.09, 0.0, 1.0, 0.96))
+    return fig
+
+
+@torch.no_grad()
+def plot_energy_gallery(
+    loaded: LoadedRun,
+    stats: EnergyStats,
+    ds: ImageSet,
+    val_positions: Sequence[int],
+) -> Figure:
+    """9-row gallery showing Hilbert/sorted energies, kept masks per tier, and tier-0 restoration."""
+    pos_list = list(val_positions)
+    n_cols = len(pos_list)
+    idx = ds.validation[torch.tensor(pos_list, device=ds.device, dtype=torch.long)]
+    x = ds.batch(idx)
+    e = loaded.energize(x).float()
+    ord_t = torch.from_numpy(stats.order).to(loaded.device, dtype=torch.long)
+
+    kept_maps: dict[str, tuple[torch.Tensor, ExactCode]] = {}
+    for spec in loaded.lossy_specs:
+        code = exact_code(e, loaded.geometries[spec.name])
+        mask = torch.zeros_like(e, dtype=torch.bool)
+        mask.scatter_(1, code.sources, True)
+        kept_maps[spec.name] = (e.masked_fill(~mask, float("nan")), code)
+
+    def squash(arr: np.ndarray) -> np.ndarray:
+        return np.arcsinh(arr / 0.25)
+
+    cmap_e = matplotlib.colormaps["RdBu_r"].with_extremes(bad="black")
+
+    tier0 = loaded.lossy_specs[0].name
+    tier0_short = tier0.split("_")[0]
+    side = int(round(loaded.model.value_count**0.5))
+    rows: list[tuple[str, np.ndarray, Any, float, float]] = [
+        ("Input x", hilbert_unflatten(x).cpu().numpy(), "gray", 0.0, 1.0),
+        (f"Energy e\n(Hilbert {side}×{side})", squash(hilbert_unflatten(e).cpu().numpy()), cmap_e, -3.5, 3.5),
+        (
+            "Energy e\n(sorted by RMS)",
+            squash(e[:, ord_t].reshape(n_cols, side, side).cpu().numpy()),
+            cmap_e,
+            -3.5,
+            3.5,
+        ),
+        (
+            f"{tier0_short} kept\n(Hilbert {side}×{side})",
+            squash(hilbert_unflatten(kept_maps[tier0][0]).cpu().numpy()),
+            cmap_e,
+            -3.5,
+            3.5,
+        ),
+    ]
+    for spec in loaded.lossy_specs:
+        short = spec.name.split("_")[0]
+        rows.append(
+            (
+                f"{short} kept\n(sorted by RMS)",
+                squash(kept_maps[spec.name][0][:, ord_t].reshape(n_cols, side, side).cpu().numpy()),
+                cmap_e,
+                -3.5,
+                3.5,
+            )
+        )
+
+    if loaded.has_codec:
+        rec0, rest0, _, _, _ = loaded.reconstruct_tier(e, tier0)
+        rows.append(
+            (
+                f"{tier0_short} restored ê\n(sorted by RMS)",
+                squash(rest0[:, ord_t].reshape(n_cols, side, side).cpu().numpy()),
+                cmap_e,
+                -3.5,
+                3.5,
+            )
+        )
+        rows.append((f"{tier0_short} recon x̂", hilbert_unflatten(rec0.clamp(0, 1)).cpu().numpy(), "gray", 0.0, 1.0))
+
+    fig = _new_figure((max(10.0, 1.55 * n_cols + 1.5), 1.55 * len(rows) + 0.7), dpi=135)
+    fig.suptitle(
+        f"{loaded.run} — Energy Gallery (asinh(e/0.25), black = dropped)",
+        fontsize=12,
+        fontweight="bold",
+    )
+    axes = fig.subplots(len(rows), n_cols, squeeze=False)
+    for r, (label, arr, cmap, vmin, vmax) in enumerate(rows):
+        for c in range(n_cols):
+            ax = axes[r, c]
+            ax.imshow(arr[c], cmap=cmap, vmin=vmin, vmax=vmax, interpolation="nearest")
+            ax.set_xticks([])
+            ax.set_yticks([])
+            if r == 0:
+                ax.set_title(f"val[{pos_list[c]}]", fontsize=9)
+            if c == 0:
+                ax.set_ylabel(label, fontsize=8.5, rotation=0, ha="right", va="center", labelpad=8)
+    fig.tight_layout(rect=(0.09, 0.0, 1.0, 0.96))
+    return fig
+
+
+def plot_energy_spectrum_and_atoms(
+    loaded: LoadedRun,
+    stats: EnergyStats,
+    *,
+    compare_stats: EnergyStats | None = None,
+) -> Figure:
+    """Top: RMS spectrum, selection rates, log-density, Hilbert RMS map. Bottom: 4×16 renderer atoms."""
+    has_atoms = loaded.renderer is not None
+    fig = _new_figure((16.0, 11.5 if has_atoms else 4.6), dpi=135)
+    title_suffix = f" vs {compare_stats.run}" if compare_stats is not None else ""
+    fig.suptitle(
+        f"{loaded.run}{title_suffix} — Energy Spectrum, Selection Rates, Distribution"
+        + (" & Renderer Atoms" if has_atoms else ""),
+        fontsize=13,
+        fontweight="bold",
+    )
+
+    if has_atoms:
+        gs = GridSpec(2, 1, figure=fig, height_ratios=[1.05, 1.35], hspace=0.28)
+        gs_top = gs[0].subgridspec(1, 4, wspace=0.30)
+    else:
+        gs_top = GridSpec(1, 4, figure=fig, wspace=0.30)
+
+    # 1. Per-slot RMS
+    ax = fig.add_subplot(gs_top[0])
+    if compare_stats is not None:
+        ax.semilogy(
+            compare_stats.slot_rms[compare_stats.order],
+            color="#888888",
+            ls="--",
+            lw=1.5,
+            label=compare_stats.run,
+        )
+    ax.semilogy(stats.slot_rms[stats.order], color="#08519c", lw=2.0, label=stats.run)
+    for i, spec in enumerate(loaded.lossy_specs):
+        ax.axvline(spec.bucket_count, color=TIER_COLORS[i % len(TIER_COLORS)], ls=":", lw=1.0)
+    ax.set_title("Per-slot RMS (sorted)")
+    ax.set_xlabel("Slot rank")
+    ax.set_ylabel("RMS(e_i)")
+    ax.grid(alpha=0.25)
+    ax.legend(fontsize=8)
+
+    # 2. Selection frequency
+    ax = fig.add_subplot(gs_top[1])
+    for i, spec in enumerate(loaded.lossy_specs):
+        col = TIER_COLORS[i % len(TIER_COLORS)]
+        short = spec.name.split("_")[0]
+        if compare_stats is not None and spec.name in compare_stats.sel_freq:
+            ax.plot(
+                compare_stats.sel_freq[spec.name][compare_stats.order],
+                color=col,
+                ls="--",
+                lw=1.0,
+                alpha=0.55,
+            )
+        ax.plot(stats.sel_freq[spec.name][stats.order], color=col, lw=1.8, label=short)
+    ax.set_title("Selection freq" + (" (dashed=cmp)" if compare_stats is not None else ""))
+    ax.set_xlabel("Slot rank (sorted by RMS)")
+    ax.set_ylabel("P(kept)")
+    ax.grid(alpha=0.25)
+    ax.legend(fontsize=8)
+
+    # 3. Log-density distribution
+    ax = fig.add_subplot(gs_top[2])
+    if compare_stats is not None:
+        ax.semilogy(
+            compare_stats.hist_centers,
+            np.maximum(compare_stats.hist_density, 1e-6),
+            color="#888888",
+            ls="--",
+            lw=1.4,
+            label=f"{compare_stats.run} (kurt={compare_stats.kurtosis:.1f})",
+        )
+    ax.semilogy(
+        stats.hist_centers,
+        np.maximum(stats.hist_density, 1e-6),
+        color="#08519c",
+        lw=1.8,
+        label=f"{stats.run} (kurt={stats.kurtosis:.1f})",
+    )
+    sig = max(stats.std, 1e-6)
+    gauss = np.exp(-0.5 * (stats.hist_centers / sig) ** 2) / (sig * math.sqrt(2.0 * math.pi))
+    ax.semilogy(stats.hist_centers, np.maximum(gauss, 1e-6), color="#d95f02", ls=":", lw=1.3, label=f"N(0,{sig:.2f}²)")
+    ax.set_title("Energy distribution (log density)")
+    ax.set_xlabel("e")
+    ax.set_ylim(1e-5, 5.0)
+    ax.grid(alpha=0.25)
+    ax.legend(fontsize=7.3)
+
+    # 4. Hilbert spatial map of log10 RMS
+    ax = fig.add_subplot(gs_top[3])
+    rms_map = hilbert_unflatten(torch.from_numpy(stats.slot_rms).unsqueeze(0))[0].numpy()
+    im = ax.imshow(np.log10(rms_map + 1e-6), cmap="viridis", interpolation="nearest")
+    ax.set_title("log10 RMS(e_i) in Hilbert 32×32")
+    ax.set_xticks([])
+    ax.set_yticks([])
+    fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+
+    if has_atoms:
+        n_dim = loaded.model.value_count
+        per_row = min(16, max(1, n_dim // 4))
+        starts = [0, n_dim // 8, (3 * n_dim) // 8, max(0, n_dim - n_dim // 8)]
+        labels = [
+            f"Top {starts[0]}..{starts[0] + per_row - 1}\n(always-on)",
+            f"Mid {starts[1]}..{starts[1] + per_row - 1}\n(tier-0 adaptive)",
+            f"Mid-high {starts[2]}..{starts[2] + per_row - 1}\n(mid tiers)",
+            f"Tail {starts[3]}..{starts[3] + per_row - 1}\n(fine / lossless)",
+        ]
+        bands = [
+            (lbl, [min(n_dim - 1, s + offset) for offset in range(per_row)])
+            for lbl, s in zip(labels, starts, strict=True)
+        ]
+        all_ranks = [rk for _, rks in bands for rk in rks]
+        atoms = compute_renderer_atoms(loaded, stats, all_ranks)
+        gs_bot = gs[1].subgridspec(len(bands), per_row, wspace=0.06, hspace=0.18)
+        cursor = 0
+        for row_i, (band_title, rks) in enumerate(bands):
+            for col_i, rk in enumerate(rks):
+                atom_2d = atoms[cursor]
+                cursor += 1
+                lim = max(float(np.abs(atom_2d).max()), 1e-4)
+                ax = fig.add_subplot(gs_bot[row_i, col_i])
+                ax.imshow(atom_2d, cmap="RdBu_r", vmin=-lim, vmax=lim, interpolation="nearest")
+                ax.set_xticks([])
+                ax.set_yticks([])
+                ax.set_title(f"#{rk}", fontsize=7, pad=1.5)
+                if col_i == 0:
+                    ax.set_ylabel(band_title, fontsize=8, rotation=0, ha="right", va="center", labelpad=6)
+
+    fig.subplots_adjust(left=0.075, right=0.97, top=0.92, bottom=0.04)
+    return fig
+
+
+@torch.no_grad()
+def plot_atom_inspector(
+    loaded: LoadedRun,
+    stats: EnergyStats,
+    ds: ImageSet,
+    rank: int,
+    *,
+    val_position: int = 0,
+    sigma_scale: float = 2.5,
+) -> Figure:
+    """Interactive inspection of one basis slot: atom, Hilbert position, tier selection, and ±σ image edit."""
+    slot = int(stats.order[rank])
+    rms = float(stats.slot_rms[slot])
+    atom = compute_renderer_atoms(loaded, stats, [rank], sigma_scale=sigma_scale)[0]
+    lim = max(float(np.abs(atom).max()), 1e-4)
+
+    # Locate slot in Hilbert 32x32
+    onehot = torch.zeros(1, loaded.model.value_count)
+    onehot[0, slot] = 1.0
+    loc_2d = hilbert_unflatten(onehot)[0].numpy()
+    hy, hx = np.unravel_index(int(np.argmax(loc_2d)), loc_2d.shape)
+
+    # Perturb one validation image along this slot
+    x = ds.batch(ds.validation[val_position : val_position + 1])
+    e = loaded.energize(x).float()
+    e_val = float(e[0, slot].item())
+    ep = e.clone()
+    em = e.clone()
+    ep[0, slot] += sigma_scale * rms
+    em[0, slot] -= sigma_scale * rms
+    base_img = hilbert_unflatten(loaded.reconstruct_lossless(e).clamp(0, 1))[0].cpu().numpy()
+    plus_img = hilbert_unflatten(loaded.reconstruct_lossless(ep).clamp(0, 1))[0].cpu().numpy()
+    minus_img = hilbert_unflatten(loaded.reconstruct_lossless(em).clamp(0, 1))[0].cpu().numpy()
+
+    fig = _new_figure((14.5, 3.3), dpi=135)
+    sel_summary = "  ".join(f"{k.split('_')[0]}={v[slot] * 100:.1f}%" for k, v in stats.sel_freq.items())
+    fig.suptitle(
+        f"Slot rank #{rank} (Hilbert index {slot}, pixel ({hy},{hx}))  |  RMS={rms:.3f}  |  "
+        f"corr(e,x)={stats.diag_corr[slot]:+.2f}  |  P(kept): {sel_summary}",
+        fontsize=10.5,
+        fontweight="bold",
+    )
+    axes = fig.subplots(1, 5)
+
+    axes[0].imshow(atom, cmap="RdBu_r", vmin=-lim, vmax=lim, interpolation="nearest")
+    axes[0].plot(hx, hy, "ko", ms=4, mfc="none", mew=1.2)
+    axes[0].set_title(f"Renderer atom (±{sigma_scale:.1f}σ)\ncircle = Hilbert ({hy},{hx})", fontsize=8.5)
+
+    axes[1].imshow(minus_img, cmap="gray", vmin=0, vmax=1, interpolation="nearest")
+    axes[1].set_title(f"val[{val_position}] − {sigma_scale:.1f}σ", fontsize=8.5)
+
+    axes[2].imshow(base_img, cmap="gray", vmin=0, vmax=1, interpolation="nearest")
+    axes[2].set_title(f"val[{val_position}] lossless (e={e_val:+.2f})", fontsize=8.5)
+
+    axes[3].imshow(plus_img, cmap="gray", vmin=0, vmax=1, interpolation="nearest")
+    axes[3].set_title(f"val[{val_position}] + {sigma_scale:.1f}σ", fontsize=8.5)
+
+    diff = plus_img - minus_img
+    dlim = max(float(np.abs(diff).max()), 1e-4)
+    axes[4].imshow(diff, cmap="RdBu_r", vmin=-dlim, vmax=dlim, interpolation="nearest")
+    axes[4].set_title("Effect on image (+σ − −σ)", fontsize=8.5)
+
+    for ax in axes:
+        ax.set_xticks([])
+        ax.set_yticks([])
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.88))
+    return fig
+
+
+@torch.no_grad()
+def plot_single_image_deep_dive(
+    loaded: LoadedRun,
+    stats: EnergyStats,
+    ds: ImageSet,
+    val_position: int,
+    *,
+    tier: str | None = None,
+    pca: PCATeacher | None = None,
+    ceff_k: int | None = None,
+) -> Figure:
+    """Detailed single-image breakdown: LPAP vs PCA, per-slot kept spectrum, DIB & resolver/surrogate hits."""
+    tier_name = tier or loaded.lossy_specs[0].name
+    tier_short = tier_name.split("_")[0]
+    spec = loaded.model.pair(tier_name)
+    x = ds.batch(ds.validation[val_position : val_position + 1])
+    e = loaded.energize(x).float()
+    rec, rest, code, p_logits, s_logits = loaded.reconstruct_tier(e, tier_name)
+    ll_rec = loaded.reconstruct_lossless(e)
+
+    lpap_mse = float((rec - x).square().mean().item())
+    ll_mse = float((ll_rec - x).square().mean().item())
+
+    pca_teacher = pca or loaded.pca
+    k_use = ceff_k or spec.bucket_count
+    p_rec = pca_reconstruct(pca_teacher, x, k_use) if pca_teacher is not None else None
+    p_mse = float((p_rec - x).square().mean().item()) if p_rec is not None else None
+
+    fig = _new_figure((15.5, 7.2), dpi=135)
+    pca_note = (
+        f"  |  PCA@{k_use} MSE={p_mse * 1e3:.2f} (Δ={(lpap_mse - p_mse) * 1e3:+.2f})" if p_mse is not None else ""
+    )
+    fig.suptitle(
+        f"{loaded.run} — Deep Dive on val[{val_position}] @ {tier_short}: "
+        f"LPAP MSE={lpap_mse * 1e3:.2f} ({mse_to_psnr(lpap_mse):.2f} dB)  |  "
+        f"Lossless={ll_mse * 1e3:.2f}{pca_note}",
+        fontsize=11.5,
+        fontweight="bold",
+    )
+
+    gs = GridSpec(2, 1, figure=fig, height_ratios=[1.0, 1.05], hspace=0.35)
+    gs_top = gs[0].subgridspec(1, 5, wspace=0.14)
+    gs_bot = gs[1].subgridspec(1, 3, width_ratios=[1.8, 1.0, 1.0], wspace=0.28)
+
+    img_x = hilbert_unflatten(x)[0].cpu().numpy()
+    img_rec = hilbert_unflatten(rec.clamp(0, 1))[0].cpu().numpy()
+    img_ll = hilbert_unflatten(ll_rec.clamp(0, 1))[0].cpu().numpy()
+
+    panels: list[tuple[str, np.ndarray, str, float, float]] = [
+        ("Input x", img_x, "gray", 0.0, 1.0),
+        (f"LPAP {tier_short}\nMSE={lpap_mse * 1e3:.2f}", img_rec, "gray", 0.0, 1.0),
+        (f"Lossless\nMSE={ll_mse * 1e3:.2f}", img_ll, "gray", 0.0, 1.0),
+    ]
+    if p_rec is not None and p_mse is not None:
+        img_pca = hilbert_unflatten(p_rec.clamp(0, 1))[0].cpu().numpy()
+        adv = np.abs(img_pca - img_x) - np.abs(img_rec - img_x)
+        panels.append((f"PCA@{k_use}\nMSE={p_mse * 1e3:.2f}", img_pca, "gray", 0.0, 1.0))
+        panels.append(("|err| PCA − LPAP\n(blue = LPAP wins)", adv, "RdBu", -0.25, 0.25))
+    else:
+        err = np.abs(img_rec - img_x)
+        side = int(round(loaded.model.value_count**0.5))
+        panels.append(("|LPAP − x|", err, "magma", 0.0, 0.35))
+        panels.append(
+            (
+                "Restored ê (sorted)",
+                np.arcsinh(rest[0, stats.order].reshape(side, side).cpu().numpy() / 0.25),
+                "RdBu_r",
+                -3.5,
+                3.5,
+            )
+        )
+
+    for i, (ttl, arr, cmap, vmin, vmax) in enumerate(panels):
+        ax = fig.add_subplot(gs_top[i])
+        ax.imshow(arr, cmap=cmap, vmin=vmin, vmax=vmax, interpolation="nearest")
+        ax.set_title(ttl, fontsize=9)
+        ax.set_xticks([])
+        ax.set_yticks([])
+
+    # Bottom left: Per-slot |e_i| sorted by global RMS, colored kept vs dropped
+    ax = fig.add_subplot(gs_bot[0])
+    e_sorted = e[0].cpu().numpy()[stats.order]
+    kept_mask = np.zeros(loaded.model.value_count, dtype=bool)
+    kept_mask[code.sources[0].cpu().numpy()] = True
+    kept_sorted = kept_mask[stats.order]
+    ranks = np.arange(loaded.model.value_count)
+    ax.semilogy(
+        ranks[~kept_sorted],
+        np.maximum(np.abs(e_sorted[~kept_sorted]), 1e-4),
+        ".",
+        color="#bbbbbb",
+        ms=2.5,
+        label=f"dropped ({int((~kept_sorted).sum())})",
+    )
+    ax.semilogy(
+        ranks[kept_sorted],
+        np.maximum(np.abs(e_sorted[kept_sorted]), 1e-4),
+        ".",
+        color="#08519c",
+        ms=4.5,
+        label=f"kept @ {tier_short} ({int(kept_sorted.sum())})",
+    )
+    ax.axvline(spec.bucket_count, color="#e41a1c", ls=":", lw=1.0)
+    kept_share = float((code.amplitudes.square().sum() / e.square().sum().clamp_min(1e-12)).item())
+    ax.set_title(f"|e_i| sorted by global RMS (kept energy share = {kept_share * 100:.1f}%)")
+    ax.set_xlabel("Global RMS slot rank")
+    ax.set_ylabel("|e_i| (log)")
+    ax.grid(alpha=0.25)
+    ax.legend(fontsize=8)
+
+    # Bottom middle: DIB histogram for this image
+    ax = fig.add_subplot(gs_bot[1])
+    dibs = code.dibs[0].cpu().numpy()
+    counts = np.bincount(dibs, minlength=spec.k_max)
+    ax.bar(np.arange(spec.k_max), counts, color="#377eb8", edgecolor="white", linewidth=0.5)
+    probs = counts[counts > 0] / counts.sum()
+    ent = float(-(probs * np.log2(probs)).sum())
+    ax.set_title(f"DIB histogram (H = {ent:.2f} bits, max={int(dibs.max())})")
+    ax.set_xlabel("Distance from home bucket (DIB)")
+    ax.set_ylabel("Buckets")
+    ax.grid(alpha=0.25, axis="y")
+
+    # Bottom right: Surrogate & Resolver hit/miss sorted by |amplitude|
+    ax = fig.add_subplot(gs_bot[2])
+    amps = code.amplitudes[0].abs().cpu().numpy()
+    amp_order = np.argsort(-amps)
+    res_ok = (p_logits[0].argmax(dim=-1) == code.probes[0]).cpu().numpy()[amp_order]
+    res_acc = float(res_ok.mean() * 100.0)
+    bx = np.arange(spec.bucket_count)
+    ax.plot(bx, amps[amp_order], color="#333333", lw=1.3, label="|kept amp|")
+    res_miss = ~res_ok
+    if res_miss.any():
+        ax.scatter(
+            bx[res_miss],
+            amps[amp_order][res_miss],
+            color="#e41a1c",
+            s=22,
+            zorder=5,
+            label=f"res miss ({int(res_miss.sum())}, acc={res_acc:.1f}%)",
+        )
+    else:
+        ax.plot([], [], "o", color="#4daf4a", label="res miss (0, 100%)")
+    if s_logits is not None:
+        surr_ok = (s_logits[0].argmax(dim=-1) == code.local_classes[0]).cpu().numpy()[amp_order]
+        surr_miss = ~surr_ok
+        surr_acc = float(surr_ok.mean() * 100.0)
+        if surr_miss.any():
+            ax.scatter(
+                bx[surr_miss],
+                amps[amp_order][surr_miss],
+                facecolors="none",
+                edgecolors="#ff7f00",
+                s=36,
+                lw=1.3,
+                zorder=4,
+                label=f"surr miss ({int(surr_miss.sum())}, acc={surr_acc:.1f}%)",
+            )
+    ax.set_title("Bucket errors vs |amplitude|")
+    ax.set_xlabel("Bucket rank (by |amplitude|)")
+    ax.set_ylabel("|amplitude|")
+    ax.grid(alpha=0.25)
+    ax.legend(fontsize=7.5)
+
+    fig.subplots_adjust(left=0.055, right=0.98, top=0.90, bottom=0.08)
+    return fig

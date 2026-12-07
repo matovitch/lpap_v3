@@ -1,0 +1,177 @@
+"""Tests for lpap.inspector and ArtifactStore extensions (CPU-friendly, synthetic data)."""
+
+from __future__ import annotations
+
+import io
+from pathlib import Path
+
+import torch
+
+from lpap.data import ImageSet
+from lpap.geometry import PairSpec
+from lpap.inspector import (
+    analyze_energies,
+    evaluate_run,
+    find_extreme_images,
+    load_run_checkpoint,
+    load_run_log,
+    pca_mse_curve,
+    pca_reconstruct,
+    plot_atom_inspector,
+    plot_energy_gallery,
+    plot_energy_spectrum_and_atoms,
+    plot_rate_distortion,
+    plot_reconstruction_gallery,
+    plot_single_image_deep_dive,
+    plot_training_curves,
+    slot_overlap,
+    stitch_logs,
+)
+from lpap.pca import PCATeacher
+from lpap.resolver import ResolverConfig
+from lpap.runtime import checkpoint
+from lpap.runtime.config import ModelConfig, to_dict
+from lpap.runtime.hub import ArtifactStore, load_hf_token
+from lpap.runtime.log import MetricLog
+from lpap.stages._common import (
+    build_energizer,
+    build_geometries,
+    build_renderer,
+    build_resolvers,
+    build_restorers,
+    build_surrogates,
+)
+from lpap.surrogate import SurrogateConfig
+
+
+def _tiny_model() -> ModelConfig:
+    return ModelConfig(
+        value_count=64,
+        rung_widths=(16, 32, 64),
+        lifter_blocks=(1, 1, 1),
+        restorer_blocks=(1, 1),
+        renderer_blocks=1,
+        energizer_blocks=1,
+        resmlp_d_ff=32,
+        surrogate=SurrogateConfig(hidden_dim=16, layer_count=1, head_count=2),
+        resolver=ResolverConfig(hidden_dim=16, layer_count=1, head_count=2),
+        pairs=(
+            PairSpec("c16_k4", bucket_count=16, k_max=4),
+            PairSpec("c32_k4", bucket_count=32, k_max=4),
+            PairSpec("c64_k1", bucket_count=64, k_max=1),
+        ),
+    )
+
+
+def _tiny_dataset(n: int = 80) -> ImageSet:
+    gen = torch.Generator().manual_seed(7)
+    imgs = torch.randint(0, 256, (n, 1, 8, 8), generator=gen, dtype=torch.uint8)
+    return ImageSet(imgs, "cpu")
+
+
+def _assert_renders_png(fig) -> None:
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png")
+    assert buf.getvalue().startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_load_hf_token_from_secrets(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    secrets = tmp_path / "secrets.toml"
+    secrets.write_text('[huggingface]\ntoken = "hf_test_token_123"\n')
+    assert load_hf_token(secrets) == "hf_test_token_123"
+    monkeypatch.setenv("HF_TOKEN", "hf_env_override")
+    assert load_hf_token(secrets) == "hf_env_override"
+
+
+def test_artifact_store_list_runs_local(tmp_path: Path) -> None:
+    store = ArtifactStore(tmp_path, repo_id=None)
+    (tmp_path / "runs" / "run-a").mkdir(parents=True)
+    (tmp_path / "runs" / "run-a" / "best.pt").write_bytes(b"x")
+    (tmp_path / "runs" / "run-a" / "log.sqlite").write_bytes(b"y")
+    (tmp_path / "runs" / "run-b").mkdir(parents=True)
+    (tmp_path / "runs" / "run-b" / "pca.pt").write_bytes(b"z")
+    assert store.list_runs(include_remote=False) == {
+        "run-a": ["best.pt", "log.sqlite"],
+        "run-b": ["pca.pt"],
+    }
+
+
+def test_log_loading_and_stitching(tmp_path: Path) -> None:
+    p1 = tmp_path / "s1" / "log.sqlite"
+    p2 = tmp_path / "s2" / "log.sqlite"
+    log1 = MetricLog(p1, start_step=0, config={"batch_size": 64, "ce_weight": 0.05})
+    log1.write(10, "train", {"rec/mean": 0.01, "loss/rec": 0.01, "loss/surr_ce": 0.05, "loss/res_ce": 0.03, "lr": 1e-4})
+    log1.write(10, "validation", {"rec/mean": 0.009, "rec/c16_k4": 0.012, "surr_wacc/c16_k4": 0.99, "energy_std": 0.7})
+    log1.close()
+
+    log2 = MetricLog(p2, start_step=0, config={"batch_size": 192, "ce_weight": 0.05, "phase3b_source": "s1"})
+    log2.write(
+        5, "train", {"rec/mean": 0.008, "loss/rec": 0.008, "loss/surr_ce": 0.03, "loss/res_ce": 0.02, "lr": 1e-5}
+    )
+    log2.write(5, "validation", {"rec/mean": 0.007, "rec/c16_k4": 0.009, "surr_wacc/c16_k4": 0.995, "energy_std": 0.8})
+    log2.close()
+
+    r1 = load_run_log(p1, run="s1")
+    r2 = load_run_log(p2, run="s2")
+    stitched = stitch_logs([r1, r2])
+    assert stitched.runs == ("s1", "s2")
+    assert stitched.boundaries == ((10, "s2"),)
+    steps, vals = stitched.get("validation", "rec/mean")
+    assert steps.tolist() == [10.0, 15.0]
+    assert vals.tolist() == [0.009, 0.007]
+    _assert_renders_png(plot_training_curves(stitched))
+
+
+def test_pca_mse_curve_matches_direct_reconstruction() -> None:
+    ds = _tiny_dataset(120)
+    pca = PCATeacher.fit(ds.iter_train(chunk_size=64), (16, 32, 64))
+    n_eval = ds.validation.numel()
+    curve = pca_mse_curve(pca, ds, n_eval)
+    val_x = ds.batch(ds.validation[:n_eval])
+    for k in (1, 16, 32, 64):
+        direct = float((pca_reconstruct(pca, val_x, k) - val_x).square().mean().item())
+        assert abs(curve[k - 1] - direct) < 1e-6
+
+
+def test_end_to_end_inspect_and_plots(tmp_path: Path) -> None:
+    model = _tiny_model()
+    ds = _tiny_dataset(200)
+    dev = torch.device("cpu")
+    geoms = build_geometries(model, dev)
+    pca = PCATeacher.fit(ds.iter_train(chunk_size=64), model.rung_widths)
+
+    weights = {
+        "stage": "phase3b",
+        "model": to_dict(model),
+        "energizer": build_energizer(model, dev).state_dict(),
+        "surrogates": build_surrogates(model, geoms, dev).state_dict(),
+        "resolvers": build_resolvers(model, geoms, dev).state_dict(),
+        "restorers": build_restorers(model, dev).state_dict(),
+        "renderer": build_renderer(model, dev).state_dict(),
+    }
+    store = ArtifactStore(tmp_path, repo_id=None)
+    checkpoint.save({"step": 100, "best": 0.01, "weights": weights}, store.local("demo-s1", "best.pt"))
+
+    loaded = load_run_checkpoint(store, "demo-s1", filename="best.pt", device=dev)
+    assert loaded.has_codec
+    assert loaded.step == 100
+
+    n_eval = ds.validation.numel()
+    report = evaluate_run(loaded, ds, n_eval=n_eval, batch_size=8, pca=pca)
+    assert len(report.tiers) == 3
+    assert report.pca_mean_at_ceff is not None
+
+    stats = analyze_energies(loaded, ds, n_eval=n_eval, batch_size=8)
+    assert stats.slot_rms.shape == (64,)
+    assert slot_overlap(stats, stats, 16) == 16
+
+    picks = find_extreme_images(loaded, ds, pca=pca, n_eval=n_eval, batch_size=8, top_k=4)
+    assert len(picks.biggest_wins_vs_pca) == 4
+
+    _assert_renders_png(plot_rate_distortion(report, compare=report))
+    _assert_renders_png(plot_reconstruction_gallery(loaded, ds, [0, 1, 2, 3], pca=pca, ceff_k=20))
+    _assert_renders_png(plot_energy_gallery(loaded, stats, ds, [0, 1, 2, 3]))
+    _assert_renders_png(plot_energy_spectrum_and_atoms(loaded, stats, compare_stats=stats))
+    _assert_renders_png(plot_atom_inspector(loaded, stats, ds, rank=0, val_position=0))
+    _assert_renders_png(plot_single_image_deep_dive(loaded, stats, ds, val_position=0, pca=pca, ceff_k=20))
