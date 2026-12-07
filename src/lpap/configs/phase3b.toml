@@ -1,20 +1,20 @@
 batch_size = 192
-learning_rate = 3e-6
+learning_rate = 1.5e-5
 warmup_steps = 500
 min_lr_ratio = 0.1
 schedule = "constant"
-ema_decay = 0.999
+ema_decay = 0.9995
 weight_decay = 0.01
 grad_clip = 0.2
 ce_loss_weight = 0.05
 validation_batches = 3
-seed = 4
+seed = 5
 compile = true
 gallery_samples = 8
 
 [run]
 steps = 200000
-budget_minutes = 360.0
+budget_minutes = 210.0
 log_every = 100
 validate_every = 1000
 checkpoint_every = 2500
