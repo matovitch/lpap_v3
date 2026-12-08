@@ -82,19 +82,22 @@ reconstructions `x_C*` and `x_ll* = x`) — defines a uniform signal-space
 
 ### Phase 2: additive lifter stack + layout-agnostic LPAP (clean slate)
 
-Build a single `N`-dim energy `e_ll` (`N = 1024`) as an **additive stack** of
-tapered, layout-agnostic **lifters** over the teacher's signal-space base and
-normalized image residuals (`lift_128` largest → `delta_ll` simplest):
+Build a single `N`-dim energy `e_ll` (`N = 1024`) as a **causally conditioned
+additive stack** of tapered, layout-agnostic **lifters** over the teacher's
+signal-space base and normalized image residuals (`lift_128` largest →
+`delta_ll` simplest):
 
     e_128 = lift_128(r_128)
-    e_256 = e_128 + delta_256(r_256)
-    e_512 = e_256 + delta_512(r_512)
-    e_ll  = e_512 + delta_ll(r_ll)
+    e_256 = e_128 + delta_256([e_128, r_256])
+    e_512 = e_256 + delta_512([e_256, r_512])
+    e_ll  = e_512 + delta_ll([e_512, r_ll])
 
-Each lifter consumes only its rung's residual (`r_k ∈ ℝ^N`, orthogonal across
-rungs for PCA and incremental across tiers for a looped-back Phase 3b teacher),
-while the upper-triangular prefix + full-stack supervision below prevents higher
-deltas from clobbering coarser tiers in *energy space*.
+Conditioning each `delta_k` on `[e_{k-1}, r_k] ∈ ℝ^{2N}` (with live gradients
+through `e_{k-1}` and `zero_output_head=True`) preserves strict causality
+(`e_k` depends only on `r_0..r_k`) while letting `delta_k` see which energy
+slots are already occupied for each image, and the upper-triangular prefix +
+full-stack supervision below prevents higher deltas from clobbering coarser
+tiers in *energy space*.
 
 All LPAP backend modules are trained from a **clean slate** (no v2 warm-start),
 starting **purely joint from step 0** (keep a short surrogate/resolver warm-up

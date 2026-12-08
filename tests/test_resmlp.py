@@ -1,7 +1,8 @@
-"""Stage A tests for Pre-Norm ResMLPs and tapered additive LifterStack."""
+"""Stage A tests for Pre-Norm ResMLPs and causally conditioned additive LifterStack."""
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 from lpap.resmlp import LifterStack, ResMLP
@@ -12,12 +13,14 @@ def test_identity_resmlp_is_exact_identity_at_init() -> None:
     net = ResMLP(32, block_count=3, d_ff=64)
     x = torch.randn(4, 32)
     assert torch.equal(net(x), x)
+    with pytest.raises(ValueError, match="d_in == d_model"):
+        ResMLP(32, block_count=1, d_ff=64, d_in=64, zero_output_head=False)
 
 
 def test_zero_output_head_is_exact_zero_at_init_and_learns() -> None:
     torch.manual_seed(0)
-    delta = ResMLP(32, block_count=2, d_ff=64, zero_output_head=True)
-    x = torch.randn(4, 32)
+    delta = ResMLP(32, block_count=2, d_ff=64, d_in=64, zero_output_head=True)
+    x = torch.randn(4, 64)
     y = delta(x)
     assert torch.equal(y, torch.zeros(4, 32))
 
@@ -45,3 +48,46 @@ def test_lifter_stack_prefixes_match_base_at_init() -> None:
     assert torch.equal(prefixes[0], residuals[0])
     for p in prefixes[1:]:
         assert torch.equal(p, prefixes[0])
+
+
+def test_lifter_stack_causal_conditioning_and_live_gradients() -> None:
+    torch.manual_seed(0)
+    d_model = 32
+    stack = LifterStack(("c8", "c16", "c24", "ll"), (2, 1, 1, 1), d_model=d_model, d_ff=64)
+    # Give every zero-init projection non-zero weights so conditioning and grads are active.
+    with torch.no_grad():
+        for module in stack.modules():
+            if isinstance(module, torch.nn.Linear) and module.weight.abs().sum() == 0:
+                module.weight.normal_(std=0.05)
+
+    r_base = [torch.randn(4, d_model) for _ in range(4)]
+    p_base = stack(r_base)
+
+    # Strict causality: perturbing r_j for j > k leaves prefixes[0..k] bitwise identical.
+    for k in range(3):
+        r_perturbed = list(r_base)
+        for j in range(k + 1, 4):
+            r_perturbed[j] = torch.randn_like(r_base[j])
+        p_perturbed = stack(r_perturbed)
+        for i in range(k + 1):
+            assert torch.equal(p_perturbed[i], p_base[i])
+
+    # Conditioning dependence: changing r_0 changes the delta_1 increment itself (not just the skip).
+    r_alt0 = [torch.randn_like(r_base[0]), *r_base[1:]]
+    p_alt0 = stack(r_alt0)
+    delta1_base = p_base[1] - p_base[0]
+    delta1_alt0 = p_alt0[1] - p_alt0[0]
+    assert not torch.allclose(delta1_base, delta1_alt0)
+
+    # Live gradient through e_{k-1} conditioning path (not detached):
+    # subtracting p_grad[0] cancels the additive skip, leaving only delta_1([p_grad[0], r_1]).
+    r_grad = [r.detach().clone().requires_grad_(True) for r in r_base]
+    p_grad = stack(r_grad)
+    delta1_only = p_grad[1] - p_grad[0]
+    delta1_only.square().mean().backward()
+    assert r_grad[0].grad is not None and r_grad[0].grad.abs().sum() > 0
+    delta1_proj = stack.lifters["c16"].input_proj
+    assert isinstance(delta1_proj, torch.nn.Linear) and delta1_proj.weight.grad is not None
+    # Both halves of input_proj ([e_{k-1}, r_k]) receive gradients.
+    assert delta1_proj.weight.grad[:, :d_model].abs().sum() > 0
+    assert delta1_proj.weight.grad[:, d_model:].abs().sum() > 0
