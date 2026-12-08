@@ -228,7 +228,14 @@ def run_phase1(device, images_path, mo, phase1_button, root, store):
     mo.stop(not phase1_button.value, mo.md("_Press **Fit Phase 1 PCA**._"))
     from lpap.stages import phase1
 
-    p1_result = phase1.fit(root, run="phase1-pca", upload=store.remote, images_path=images_path, device=device)
+    p1_result = phase1.fit(
+        root,
+        run="phase1-pca-half",
+        model_overrides={"rung_widths": [74, 148, 296, 1024]},
+        upload=store.remote,
+        images_path=images_path,
+        device=device,
+    )
     p1_result
     return (p1_result,)
 
@@ -250,11 +257,12 @@ def run_phase2(device, images_path, mo, phase2_button, progress_view, root, stor
 
     p2_result = phase2.train(
         root,
-        run="phase2-s1",
-        teacher_source="phase1-pca",
+        run="phase2-res-l1",
+        teacher_source="phase1-pca-half",
+        model_overrides={"rung_widths": [74, 148, 296, 1024]},
         upload=store.remote,
         images_path=images_path,
-        progress=progress_view("phase2-s1"),
+        progress=progress_view("phase2-res-l1"),
         device=device,
     )
     p2_result
