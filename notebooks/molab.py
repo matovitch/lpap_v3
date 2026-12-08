@@ -315,13 +315,16 @@ def run_phase3b(device, images_path, mo, phase3b_button, progress_view, root, st
 
     p3b_result = phase3b.train(
         root,
-        run="phase3b-scratch-l1-c1e5",
-        phase3b_source="phase3b-scratch-l1",
-        checkpoint_file="best.pt",
-        overrides={"run.budget_minutes": 200.0},
+        run="phase3b-proj-scratch",
+        from_scratch=True,
+        overrides={
+            "learning_rate": 1e-4,
+            "schedule": "constant",
+            "run.budget_minutes": 180.0,
+        },
         upload=store.remote,
         images_path=images_path,
-        progress=progress_view("phase3b-scratch-l1-c1e5"),
+        progress=progress_view("phase3b-proj-scratch"),
         device=device,
     )
     p3b_result
