@@ -286,11 +286,12 @@ def run_phase3a(device, images_path, mo, phase3a_button, progress_view, root, st
 
     p3a_result = phase3a.train(
         root,
-        run="phase3a-s0",
-        phase2_source="phase2-s1",
+        run="phase3a-res-l1",
+        phase2_source="phase2-res-l1",
+        model_overrides={"rung_widths": [74, 148, 296, 1024]},
         upload=store.remote,
         images_path=images_path,
-        progress=progress_view("phase3a-s0"),
+        progress=progress_view("phase3a-res-l1"),
         device=device,
     )
     p3a_result
