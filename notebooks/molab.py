@@ -322,7 +322,7 @@ def run_phase3b(device, images_path, mo, phase3b_button, progress_view, root, st
             "learning_rate": 3e-5,
             "warmup_steps": 200,
             "schedule": "constant",
-            "run.budget_minutes": 180.0,
+            "run.budget_minutes": 480.0,
         },
         upload=store.remote,
         images_path=images_path,
