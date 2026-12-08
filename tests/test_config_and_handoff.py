@@ -14,6 +14,7 @@ from lpap.resolver import ResolverConfig
 from lpap.runtime.config import ConfigError, ModelConfig, StorageConfig, load, to_dict
 from lpap.runtime.run import RunConfig
 from lpap.stages import phase1, phase2, phase3b
+from lpap.stages.phase2 import Phase2Config
 from lpap.stages.phase3a import Phase3aConfig, Phase3aTask
 from lpap.stages.phase3b import Phase3bConfig, Phase3bTask
 from lpap.surrogate import SurrogateConfig
@@ -473,3 +474,56 @@ def test_phase3b_ema_and_load_optimizer_branch(tmp_path: Path):
     )
     assert res_cool.step == 2
     assert res_cool.reason == "target"
+
+
+def test_ce_weight_power_l1_vs_l2_and_validation() -> None:
+    from lpap.losses import amplitude_weights, probe_ce
+    from lpap.lpap import ExactCode
+
+    code = ExactCode(
+        amplitudes=torch.tensor([[0.1, 2.0]]),
+        dibs=torch.tensor([[0, 0]]),
+        probes=torch.tensor([[0, 1]]),
+        sources=torch.tensor([[0, 1]]),
+        local_classes=torch.tensor([[0, 1]]),
+    )
+    assert torch.allclose(amplitude_weights(code, power=1.0), torch.tensor([[0.1, 2.0]]))
+    assert torch.allclose(amplitude_weights(code, power=2.0), torch.tensor([[0.01, 4.0]]))
+
+    # Wrong on small amplitude (0.1), confident & right on large amplitude (2.0): L1 CE must exceed L2 CE.
+    logits = torch.tensor([[[-3.0, 3.0], [-3.0, 3.0]]])
+    assert probe_ce(logits, code, power=1.0) > probe_ce(logits, code, power=2.0)
+
+    assert load(Phase2Config, "phase2").ce_weight_power == 1.0
+    assert load(Phase3bConfig, "phase3b").ce_weight_power == 1.0
+    with pytest.raises(ConfigError, match="ce_weight_power"):
+        load(Phase2Config, "phase2", {"ce_weight_power": -0.5})
+    with pytest.raises(ConfigError, match="ce_weight_power"):
+        load(Phase3bConfig, "phase3b", {"ce_weight_power": -1.0})
+
+    # Verify Phase3bTask passes ce_weight_power through to surrogate_ce and probe_ce.
+    model = _base_model(d_ff=64)
+    raw = torch.randint(0, 256, (32, 1, 8, 8), dtype=torch.uint8, generator=torch.Generator().manual_seed(7))
+    ds = ImageSet(raw, "cpu")
+    base_ov = {"batch_size": 8, "compile": False, "validation_batches": 1, "gallery_samples": 2}
+    torch.manual_seed(0)
+    t_l1 = Phase3bTask(
+        model,
+        load(Phase3bConfig, "phase3b", {**base_ov, "ce_weight_power": 1.0}),
+        ds,
+        from_scratch=True,
+        device=torch.device("cpu"),
+    )
+    torch.manual_seed(0)
+    t_l2 = Phase3bTask(
+        model,
+        load(Phase3bConfig, "phase3b", {**base_ov, "ce_weight_power": 2.0}),
+        ds,
+        from_scratch=True,
+        device=torch.device("cpu"),
+    )
+    batch = ds.batch(ds.train[:8])
+    _, m1 = t_l1.compute_batch_loss(batch)
+    _, m2 = t_l2.compute_batch_loss(batch)
+    assert not torch.isclose(m1["loss/res_ce"], m2["loss/res_ce"])
+    assert not torch.isclose(m1["loss/surr_ce"], m2["loss/surr_ce"])

@@ -63,12 +63,15 @@ class Phase3bConfig:
     run: RunConfig
     schedule: str | None = None
     ema_decay: float | None = None
+    ce_weight_power: float | None = None
 
     def __post_init__(self) -> None:
         if self.schedule is not None and self.schedule not in VALID_SCHEDULES:
             raise ConfigError(f"phase3b.schedule: expected one of {VALID_SCHEDULES}, got {self.schedule!r}")
         if self.ema_decay is not None and not (0.0 < self.ema_decay < 1.0):
             raise ConfigError(f"phase3b.ema_decay: expected value in (0, 1), got {self.ema_decay!r}")
+        if self.ce_weight_power is not None and self.ce_weight_power < 0.0:
+            raise ConfigError(f"phase3b.ce_weight_power: expected non-negative float, got {self.ce_weight_power!r}")
 
 
 class Phase3bTask:
@@ -115,6 +118,7 @@ class Phase3bTask:
         self.config = config
         self.dataset = dataset
         self.device = device
+        self._ce_weight_power = 2.0 if config.ce_weight_power is None else config.ce_weight_power
 
         self.lossy_specs = lossy_pairs(model)
         self.lossless_spec = lossless_pair(model)
@@ -211,8 +215,8 @@ class Phase3bTask:
                 rec_losses.append(mse)
                 metrics[f"rec/{name}"] = mse.detach()
 
-                s_ce = surrogate_ce(out.surr_logits_det, out.code)
-                r_ce = probe_ce(out.res_logits_det, out.code)
+                s_ce = surrogate_ce(out.surr_logits_det, out.code, power=self._ce_weight_power)
+                r_ce = probe_ce(out.res_logits_det, out.code, power=self._ce_weight_power)
                 surr_ce_total = surr_ce_total + s_ce
                 res_ce_total = res_ce_total + r_ce
 

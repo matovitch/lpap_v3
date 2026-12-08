@@ -13,7 +13,7 @@ from torch import nn
 from lpap.data import ImageSet
 from lpap.losses import accuracies, amplitude_weights, probe_ce, signal_l2, surrogate_ce
 from lpap.pca import PCATeacher
-from lpap.runtime.config import ModelConfig, load, to_dict
+from lpap.runtime.config import ConfigError, ModelConfig, load, to_dict
 from lpap.runtime.optim import learning_rate, make_optimizer
 from lpap.runtime.run import ProgressFn, RunConfig, RunResult
 from lpap.runtime.run import run as run_loop
@@ -59,6 +59,11 @@ class Phase2Config:
     compile: bool
     gallery_samples: int
     run: RunConfig
+    ce_weight_power: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.ce_weight_power is not None and self.ce_weight_power < 0.0:
+            raise ConfigError(f"phase2.ce_weight_power: expected non-negative float, got {self.ce_weight_power!r}")
 
 
 class Phase2Task:
@@ -79,6 +84,7 @@ class Phase2Task:
         self.config = config
         self.dataset = dataset
         self.device = device
+        self._ce_weight_power = 2.0 if config.ce_weight_power is None else config.ce_weight_power
 
         self.pca = pca.to(device).eval()
         for param in self.pca.parameters():
@@ -182,8 +188,8 @@ class Phase2Task:
                 for k_idx in range(k_count):
                     lo, hi = k_idx * batch_size, (k_idx + 1) * batch_size
                     sub_code = slice_exact_code(out.code, lo, hi)
-                    s_ces.append(surrogate_ce(out.surr_logits_det[lo:hi], sub_code))
-                    r_ces.append(probe_ce(out.res_logits_det[lo:hi], sub_code))
+                    s_ces.append(surrogate_ce(out.surr_logits_det[lo:hi], sub_code, power=self._ce_weight_power))
+                    r_ces.append(probe_ce(out.res_logits_det[lo:hi], sub_code, power=self._ce_weight_power))
                 s_ce_tier = torch.stack(s_ces).mean()
                 r_ce_tier = torch.stack(r_ces).mean()
                 surr_ce_total = surr_ce_total + s_ce_tier

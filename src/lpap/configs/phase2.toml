@@ -5,6 +5,7 @@ min_lr_ratio = 0.1
 weight_decay = 0.01
 grad_clip = 0.2
 ce_loss_weight = 0.05
+ce_weight_power = 1.0
 validation_batches = 8
 seed = 0
 compile = true

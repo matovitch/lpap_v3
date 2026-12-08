@@ -50,6 +50,19 @@ assuming 16-bit serialized float amplitudes (`fp16` / `bf16` wire format):
     C_eff ≈ C · (16 + H(dib)) / 16   →   147.1 / 295.5 / 585.0
 
 Rounded to multiples of 4/8 for clean tensor-core alignment: **`148 / 296 / 584`**.
+
+> **Bit-budget operating regime (DIBs vs. exact support bitmask):**
+> Specifying an arbitrary exact subset of `C` slots out of `N = 1024` (exact
+> global Top-`C` with amplitudes in canonical slot order, zero resolver error,
+> zero Robin-Hood collisions) costs `log₂ C(N, C)` bits (`≈ 5.44 / 4.31 / 3.23 /
+> 1.99` bits/bucket at `C = 64 / 128 / 256 / 512`). Because LPAP's `H(dib)` is
+> roughly constant (`~2.1–2.3` bits/bucket across `C`), LPAP beats an exact
+> support mask below **`C / N ≈ 38%`** (saving `+3.2 / +2.1 / +1.0` bits/bucket
+> at `C = 64 / 128 / 256`), whereas at **`C = 512` (`50%` density)** a plain
+> 1024-bit mask (`C_eff = 576.0`, exact Top-512) is strictly cheaper than `1× dib`
+> (`~1091 bits → C_eff ≈ 580.2`). Likewise, sending a second DIB vector (`2× dib ≈
+> 4.4` bits/bucket) exceeds the exact-mask bound for all `C ≥ 128`.
+
 Each rung `C` defines:
 - A **disjoint orthogonal coordinate slice**, each normalized by its single
   train-split scalar RMS (`rms_C = sqrt(mean(slice^2))` over train) before
