@@ -78,20 +78,21 @@ def build_restorers(model: ModelConfig, device: torch.device) -> nn.ModuleDict:
     )
 
 
-def build_renderer(model: ModelConfig, device: torch.device) -> ResMLP:
-    return ResMLP(model.value_count, model.renderer_blocks, model.resmlp_d_ff).to(device)
+def build_renderer(model: ModelConfig, device: torch.device, *, projected: bool = True) -> ResMLP:
+    return ResMLP(model.value_count, model.renderer_blocks, model.resmlp_d_ff, projected=projected).to(device)
 
 
-def build_energizer(model: ModelConfig, device: torch.device) -> ResMLP:
-    return ResMLP(model.value_count, model.energizer_blocks, model.resmlp_d_ff).to(device)
+def build_energizer(model: ModelConfig, device: torch.device, *, projected: bool = True) -> ResMLP:
+    return ResMLP(model.value_count, model.energizer_blocks, model.resmlp_d_ff, projected=projected).to(device)
 
 
-def build_lifters(model: ModelConfig, device: torch.device) -> LifterStack:
+def build_lifters(model: ModelConfig, device: torch.device, *, base_projected: bool = True) -> LifterStack:
     return LifterStack(
         [spec.name for spec in model.pairs],
         model.lifter_blocks,
         model.value_count,
         model.resmlp_d_ff,
+        base_projected=base_projected,
     ).to(device)
 
 

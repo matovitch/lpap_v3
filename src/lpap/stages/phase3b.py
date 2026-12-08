@@ -13,6 +13,7 @@ from torch import nn
 
 from lpap.data import ImageSet
 from lpap.losses import accuracies, amplitude_weights, probe_ce, signal_l2, surrogate_ce
+from lpap.resmlp import tie_orthogonal_init
 from lpap.runtime.config import ConfigError, ModelConfig, load, to_dict
 from lpap.runtime.optim import VALID_SCHEDULES, learning_rate, make_optimizer
 from lpap.runtime.run import BEST, LAST, ProgressFn, RunConfig, RunResult
@@ -132,6 +133,8 @@ class Phase3bTask:
 
         if phase3b_weights is not None:
             self._load_module_weights(phase3b_weights)
+        elif from_scratch:
+            tie_orthogonal_init(self.energizer, self.renderer, seed=config.seed)
         else:
             if phase3a_weights is not None:
                 self.energizer.load_state_dict(phase3a_weights["energizer"])

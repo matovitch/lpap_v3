@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import gc
 import math
+import os
+
+# Keep TorchInductor compilation single-threaded so small-RAM hosts (16 GiB) do not OOM.
+os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "1")
 
 import pytest
 import torch
@@ -44,7 +49,7 @@ def _small_cuda_model() -> ModelConfig:
 def test_resmlp_fp32_energy_matches_exact_lpap_codes():
     device = torch.device("cuda")
     torch.manual_seed(0)
-    energizer = ResMLP(64, 2, 128).to(device).eval()
+    energizer = ResMLP(64, 2, 128, projected=True).to(device).eval()
     lifters = LifterStack(("c16", "c32", "ll"), (2, 1, 1), 64, 128).to(device).eval()
     geometry = PairGeometry(PairSpec("c16_k4", 16, 4, 11), 64).to(device)
 
@@ -71,6 +76,7 @@ def test_resmlp_fp32_energy_matches_exact_lpap_codes():
 
 
 def test_cuda_bf16_compile_phase2_and_phase3b_smoke():
+    torch._inductor.config.compile_threads = 1
     device = torch.device("cuda")
     model = _small_cuda_model()
     raw = torch.randint(0, 256, (64, 1, 8, 8), dtype=torch.uint8, generator=torch.Generator().manual_seed(0))
@@ -106,6 +112,12 @@ def test_cuda_bf16_compile_phase2_and_phase3b_smoke():
     val2 = p2_task.validate()
     assert math.isfinite(val2["rec/mean"])
 
+    # Release Phase 2 compiled graphs & inductor caches before compiling Phase 3b on tight-RAM hosts.
+    del p2_task
+    torch._dynamo.reset()
+    gc.collect()
+    torch.cuda.empty_cache()
+
     p3b_cfg = Phase3bConfig(
         batch_size=16,
         learning_rate=3e-4,
@@ -126,3 +138,7 @@ def test_cuda_bf16_compile_phase2_and_phase3b_smoke():
         assert math.isfinite(float(m["loss/total"]))
     val3b = p3b_task.validate()
     assert math.isfinite(val3b["rec/mean"])
+    del p3b_task
+    torch._dynamo.reset()
+    gc.collect()
+    torch.cuda.empty_cache()

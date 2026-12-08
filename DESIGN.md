@@ -71,8 +71,9 @@ reconstructions `x_C*` and `x_ll* = x`) — defines a uniform signal-space
 
 - **Teacher targets:** `x_0*, x_1*, …, x_{R-1}* = x` in raw signal space.
 - **Signal-space residuals:**
-  - Base rung `r_0 = x_0*` (unscaled in signal space so `lift_0` and `renderer`
-    both start at exact identity with matching scale).
+  - Base rung `r_0 = x_0*` (unscaled in signal space so matched-orthogonal
+    `lift_0` and `renderer` start at an exact round-trip identity
+    `renderer(lift_0(r_0)) = r_0` with matching scale).
   - Refinement rungs `r_k = (x_k* - x_{k-1}*) / delta_rms[k - 1]` for `k ≥ 1`,
     where `delta_rms[k - 1] = sqrt(mean((x_k* - x_{k-1}*)^2))` is a single
     train-split scalar RMS (computed analytically from eigenvalues for PCA, or
@@ -148,15 +149,23 @@ grade against `x_C*`:
 **Balanced sizing (RTX 6000 96 GB, `B = 64`, `bf16`):**
 All Pre-Norm ResMLPs operate uniformly on `d_model = 1024` with hidden width
 `d_ff = 2048` (~4.2M params/block, zero-init residual outputs):
-- `lift_0` (`lift_128`), `restorer_C`, `renderer`, and `energizer` use a direct
-  identity skip across their residual blocks, so each starts at exact identity
-  at step 0.
+- `restorer_C` (same-space `energy → energy`) uses a direct identity skip
+  `x + blocks(x)`, starting at exact identity at step 0.
+- `lift_0` (`lift_128`), `energizer`, and `renderer` (cross-space
+  `signal ↔ energy`) use learned linear entry/exit projections
+  `out_proj(blocks(in_proj(x)))` with orthogonal weights and zero biases —
+  removing the fixed `+I` coordinate skip between pixel index `i` and energy
+  slot `i`. In Phase 2 (`(lift_0, renderer)`) and Phase 3b `from_scratch`
+  (`(energizer, renderer)`), the encoder/decoder pair is initialized via
+  `tie_orthogonal_init` (`in_proj=Q₁, out_proj=Q₂` and `in_proj=Q₂ᵀ, out_proj=Q₁ᵀ`)
+  so the round-trip starts at exact identity `decoder(encoder(x)) = x` with
+  fully delocalized basis slots (~2.1M extra params per projected module).
 - `delta_1, …, delta_{R-1}` (`delta_256`, `delta_512`, `delta_ll`) use the same
-  `1024 → 1024` residual blocks followed by a zero-init output head
-  (`LayerNorm → Linear₀(1024 → 1024)`) with no raw skip into `e_C`, so every
-  `delta_C` starts at exact `0` at step 0 (`Linear₀` receives nonzero gradients
-  immediately on step 0, and from step 1 onward gradients flow through the full
-  block stack).
+  `1024 → 1024` residual blocks with `input_proj(2048 → 1024)` and a zero-init
+  output head (`LayerNorm → Linear₀(1024 → 1024)`) with no raw skip into `e_C`,
+  so every `delta_C` starts at exact `0` at step 0 (`Linear₀` receives nonzero
+  gradients immediately on step 0, and from step 1 onward gradients flow through
+  the full block stack).
 - Tapered lifter stack (~45M total): `lift_128` 4 blks (~16.8M), `delta_256` 3
   blks + `Linear₀` (~13.6M), `delta_512` 2 blks + `Linear₀` (~9.4M), `delta_ll`
   1 blk + `Linear₀` (~5.2M).

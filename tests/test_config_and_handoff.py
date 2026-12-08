@@ -527,3 +527,30 @@ def test_ce_weight_power_l1_vs_l2_and_validation() -> None:
     _, m2 = t_l2.compute_batch_loss(batch)
     assert not torch.isclose(m1["loss/res_ce"], m2["loss/res_ce"])
     assert not torch.isclose(m1["loss/surr_ce"], m2["loss/surr_ce"])
+
+
+def test_phase2_and_phase3b_scratch_start_with_matched_orthogonal_identity() -> None:
+    device = torch.device("cpu")
+    model = _base_model(d_ff=64)
+    raw = torch.randint(0, 256, (48, 1, 8, 8), dtype=torch.uint8, generator=torch.Generator().manual_seed(9))
+    ds = ImageSet(raw, device)
+    x = ds.batch(ds.train[:8])
+
+    # Phase 2: lift_0 and renderer start as matched orthogonal inverses, and all delta lifters start at zero.
+    pca = PCATeacher.fit(ds.iter_train(16), model.rung_widths)
+    p2_cfg = load(Phase2Config, "phase2", {"batch_size": 8, "compile": False, "seed": 42})
+    p2 = phase2.Phase2Task(model, p2_cfg, ds, pca, device=device)
+    residuals, _ = pca.residuals_and_targets(x)
+    prefixes = p2.lifters(residuals)
+    assert not torch.allclose(prefixes[0], residuals[0], atol=1e-2)
+    assert torch.allclose(p2.renderer(prefixes[0]), residuals[0], atol=1e-5)
+    assert torch.allclose(p2.renderer(prefixes[-1]), residuals[0], atol=1e-5)
+
+    # Phase 3b from_scratch: energizer and renderer start as matched orthogonal inverses (lossless MSE ≈ 0).
+    p3b_cfg = load(Phase3bConfig, "phase3b", {"batch_size": 8, "compile": False, "seed": 42})
+    p3b = Phase3bTask(model, p3b_cfg, ds, from_scratch=True, device=device)
+    e = p3b.energizer(x)
+    assert not torch.allclose(e, x, atol=1e-2)
+    assert torch.allclose(p3b.renderer(e), x, atol=1e-5)
+    _, metrics = p3b.compute_batch_loss(x)
+    assert float(metrics["rec/lossless"]) < 1e-10

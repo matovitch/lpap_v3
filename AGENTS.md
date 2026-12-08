@@ -48,6 +48,10 @@ All remote molab operations use the thin wrappers in `scripts/molab/`. On a new 
 
 ## Local verification before pushing
 
+**Host RAM / OOM guardrail:** This dev machine has ~15 GiB host RAM (often only 3–9 GiB free alongside VS Code / inspector). Default `torch.compile` spawns one TorchInductor worker subprocess per CPU core (each loading PyTorch + Triton + LLVM) and will OOM-kill the host.
+- **Never** run bare `pixi run pytest` without `TORCHINDUCTOR_COMPILE_THREADS=1` when `tests/test_cuda_smoke.py` is included.
+- Use `pixi run test-cpu` for fast iteration; use `pixi run test` (which sets `TORCHINDUCTOR_COMPILE_THREADS=1` via `pixi.toml`) or `TORCHINDUCTOR_COMPILE_THREADS=1 pixi run pytest -q tests/test_cuda_smoke.py` for CUDA compile checks.
+
 Always run locally before pushing to molab:
 ```sh
 pixi run format

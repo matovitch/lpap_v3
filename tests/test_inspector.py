@@ -11,6 +11,7 @@ from lpap.data import ImageSet
 from lpap.geometry import PairSpec
 from lpap.inspector import (
     analyze_energies,
+    compute_renderer_atoms,
     evaluate_run,
     find_extreme_images,
     load_run_checkpoint,
@@ -164,7 +165,25 @@ def test_end_to_end_inspect_and_plots(tmp_path: Path) -> None:
 
     stats = analyze_energies(loaded, ds, n_eval=n_eval, batch_size=8)
     assert stats.slot_rms.shape == (64,)
+    assert stats.slot_std.shape == (64,)
     assert slot_overlap(stats, stats, 16) == 16
+
+    # Renderer atoms perturb by ±sigma_scale * slot_std (independent of DC offset in e_mean).
+    dc_energizer = build_energizer(model, dev, projected=False)
+    dc_renderer = build_renderer(model, dev, projected=False)
+    with torch.no_grad():
+        dc_energizer.blocks[0].fc2.bias[0] = 50.0  # huge constant offset on slot 0, zero change to std
+    dc_weights = {**weights, "energizer": dc_energizer.state_dict(), "renderer": dc_renderer.state_dict()}
+    checkpoint.save({"step": 50, "value": 0.02, "weights": dc_weights}, store.local("legacy-dc", "best.pt"))
+    loaded_legacy = load_run_checkpoint(store, "legacy-dc", filename="best.pt", device=dev)
+    assert loaded_legacy.best_metric == 0.02
+    legacy_stats = analyze_energies(loaded_legacy, ds, n_eval=n_eval, batch_size=8)
+    assert legacy_stats.slot_rms[0] > 40.0
+    assert legacy_stats.slot_std[0] < 1.0
+    rank_of_slot0 = int((legacy_stats.order == 0).nonzero()[0][0])
+    atom0 = compute_renderer_atoms(loaded_legacy, legacy_stats, [rank_of_slot0], sigma_scale=2.0)[0]
+    # Identity renderer + ±2*slot_std perturbation produces peak ≈ 2 * slot_std[0] (not 2 * slot_rms[0] ≈ 100).
+    assert abs(float(abs(atom0).max()) - 2.0 * float(legacy_stats.slot_std[0])) < 1e-4
 
     picks = find_extreme_images(loaded, ds, pca=pca, n_eval=n_eval, batch_size=8, top_k=4)
     assert len(picks.biggest_wins_vs_pca) == 4

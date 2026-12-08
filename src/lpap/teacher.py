@@ -97,7 +97,9 @@ class LPAPTeacher(nn.Module):
         self.geometries: dict[str, PairGeometry] = {
             name: PairGeometry(spec_by_name[name], self.value_count) for name in self.tier_names
         }
-        self.energizer = ResMLP(self.value_count, teacher_model.energizer_blocks, teacher_model.resmlp_d_ff)
+        self.energizer = ResMLP(
+            self.value_count, teacher_model.energizer_blocks, teacher_model.resmlp_d_ff, projected=True
+        )
         self.resolvers = nn.ModuleDict(
             {name: Resolver(self.geometries[name], teacher_model.resolver) for name in self.tier_names}
         )
@@ -107,7 +109,9 @@ class LPAPTeacher(nn.Module):
                 for name in self.tier_names
             }
         )
-        self.renderer = ResMLP(self.value_count, teacher_model.renderer_blocks, teacher_model.resmlp_d_ff)
+        self.renderer = ResMLP(
+            self.value_count, teacher_model.renderer_blocks, teacher_model.resmlp_d_ff, projected=True
+        )
         self.register_buffer("delta_rms", delta_rms.float())
 
         self.eval()

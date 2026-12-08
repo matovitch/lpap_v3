@@ -332,7 +332,8 @@ def load_run_checkpoint(
     payload = checkpoint.load(fetched, map_location="cpu")
 
     step = int(payload["step"]) if "step" in payload else None
-    best_metric = float(payload["best"]) if "best" in payload and payload["best"] is not None else None
+    raw_best = payload.get("best", payload.get("value"))
+    best_metric = float(raw_best) if raw_best is not None else None
 
     # Phase 1 PCA-only artifact (pca.pt)
     if "pca" in payload and "weights" not in payload and "stage" not in payload:
@@ -357,7 +358,7 @@ def load_run_checkpoint(
 
     energizer = None
     if "energizer" in w:
-        energizer = build_energizer(model, dev)
+        energizer = build_energizer(model, dev, projected="in_proj.weight" in w["energizer"])
         energizer.load_state_dict(w["energizer"])
         energizer.eval()
 
@@ -366,7 +367,8 @@ def load_run_checkpoint(
     if "teacher" in w:
         teacher_loaded = teacher_from_payload(w["teacher"], device=dev)
     if "lifters" in w:
-        lifters = build_lifters(model, dev)
+        base_key = f"lifters.{model.pairs[0].name}.in_proj.weight"
+        lifters = build_lifters(model, dev, base_projected=base_key in w["lifters"])
         lifters.load_state_dict(w["lifters"])
         lifters.eval()
 
@@ -390,7 +392,7 @@ def load_run_checkpoint(
 
     renderer = None
     if "renderer" in w:
-        renderer = build_renderer(model, dev)
+        renderer = build_renderer(model, dev, projected="in_proj.weight" in w["renderer"])
         renderer.load_state_dict(w["renderer"])
         renderer.eval()
 
@@ -624,6 +626,7 @@ class EnergyStats:
     eff_dim: float
     quantiles: dict[str, float]
     e_mean: np.ndarray  # (N,)
+    slot_std: np.ndarray  # (N,)
     slot_rms: np.ndarray  # (N,)
     order: np.ndarray  # (N,) indices sorting slot_rms descending
     sel_freq: dict[str, np.ndarray]  # tier -> (N,)
@@ -667,6 +670,7 @@ def analyze_energies(
     e_all = torch.cat(e_chunks, dim=0)
     x_all = torch.cat(x_chunks, dim=0)
     e_mean = e_all.mean(dim=0)
+    slot_std = e_all.std(dim=0)
     slot_rms = e_all.square().mean(dim=0).sqrt()
     order = torch.argsort(slot_rms, descending=True)
 
@@ -703,6 +707,7 @@ def analyze_energies(
         eff_dim=eff_dim,
         quantiles=quantiles,
         e_mean=e_mean.numpy(),
+        slot_std=slot_std.numpy(),
         slot_rms=slot_rms.numpy(),
         order=order.numpy(),
         sel_freq=sel_freq,
@@ -814,7 +819,7 @@ def compute_renderer_atoms(
     em = e_mean.unsqueeze(0).repeat(n_atoms, 1)
     for i, rk in enumerate(ranks):
         slot = int(stats.order[rk])
-        delta = float(sigma_scale * stats.slot_rms[slot])
+        delta = float(sigma_scale * stats.slot_std[slot])
         ep[i, slot] += delta
         em[i, slot] -= delta
     with autocast(loaded.device):
@@ -1489,6 +1494,8 @@ def plot_atom_inspector(
     """Interactive inspection of one basis slot: atom, Hilbert position, tier selection, and ±σ image edit."""
     slot = int(stats.order[rank])
     rms = float(stats.slot_rms[slot])
+    std = float(stats.slot_std[slot])
+    mean = float(stats.e_mean[slot])
     atom = compute_renderer_atoms(loaded, stats, [rank], sigma_scale=sigma_scale)[0]
     lim = max(float(np.abs(atom).max()), 1e-4)
 
@@ -1504,8 +1511,8 @@ def plot_atom_inspector(
     e_val = float(e[0, slot].item())
     ep = e.clone()
     em = e.clone()
-    ep[0, slot] += sigma_scale * rms
-    em[0, slot] -= sigma_scale * rms
+    ep[0, slot] += sigma_scale * std
+    em[0, slot] -= sigma_scale * std
     base_img = hilbert_unflatten(loaded.reconstruct_lossless(e).clamp(0, 1))[0].cpu().numpy()
     plus_img = hilbert_unflatten(loaded.reconstruct_lossless(ep).clamp(0, 1))[0].cpu().numpy()
     minus_img = hilbert_unflatten(loaded.reconstruct_lossless(em).clamp(0, 1))[0].cpu().numpy()
@@ -1513,7 +1520,8 @@ def plot_atom_inspector(
     fig = _new_figure((14.5, 3.3), dpi=135)
     sel_summary = "  ".join(f"{k.split('_')[0]}={v[slot] * 100:.1f}%" for k, v in stats.sel_freq.items())
     fig.suptitle(
-        f"Slot rank #{rank} (Hilbert index {slot}, pixel ({hy},{hx}))  |  RMS={rms:.3f}  |  "
+        f"Slot rank #{rank} (Hilbert index {slot}, pixel ({hy},{hx}))  |  "
+        f"mean={mean:+.2f} std={std:.3f} RMS={rms:.3f}  |  "
         f"corr(e,x)={stats.diag_corr[slot]:+.2f}  |  P(kept): {sel_summary}",
         fontsize=10.5,
         fontweight="bold",

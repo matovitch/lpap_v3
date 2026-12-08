@@ -12,6 +12,7 @@ from torch import nn
 
 from lpap.data import ImageSet
 from lpap.losses import accuracies, amplitude_weights, probe_ce, signal_l2, surrogate_ce
+from lpap.resmlp import tie_orthogonal_init
 from lpap.runtime.config import ConfigError, ModelConfig, load, to_dict
 from lpap.runtime.optim import learning_rate, make_optimizer
 from lpap.runtime.run import ProgressFn, RunConfig, RunResult
@@ -109,6 +110,7 @@ class Phase2Task:
         self.resolvers = build_resolvers(model, self.geometries, device)
         self.restorers = build_restorers(model, device)
         self.renderer = build_renderer(model, device)
+        tie_orthogonal_init(self.lifters.base_lifter, self.renderer, seed=config.seed)
 
         # Compiled handles for direct calls; uncompiled surrogates/resolvers go to functional_call.
         self._run_lifters = maybe_compile(self.lifters, enabled=config.compile, device=device)
