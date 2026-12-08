@@ -16,7 +16,7 @@ Foundational invariants, gradient routing, and runtime contract:
 | `x̂, x̂_{C,C'} ∈ ℝ^{B×N}` | reconstructed signal after `restorer_C → renderer` | `Î` |
 | `C ∈ {128, 256, 512, ll}` | LPAP pair / tier subscript used on modules, prefixes, targets | pair `r` |
 | `C_eff ∈ {148, 296, 584, 1024}` | bit-matched PCA prefix width corresponding to pair `C` | — |
-| `z_128, z_256, z_512, z_ll` | disjoint RMS-normalized PCA slices (`148 / 148 / 288 / 440` dims) | — |
+| `r_128, r_256, r_512, r_ll` | teacher signal-space base + RMS-normalized image residuals (`N = 1024` dims each) | — |
 
 ## Motivation
 
@@ -63,32 +63,38 @@ Rounded to multiples of 4/8 for clean tensor-core alignment: **`148 / 296 / 584`
 > (`~1091 bits → C_eff ≈ 580.2`). Likewise, sending a second DIB vector (`2× dib ≈
 > 4.4` bits/bucket) exceeds the exact-mask bound for all `C ≥ 128`.
 
-Each rung `C` defines:
-- A **disjoint orthogonal coordinate slice**, each normalized by its single
-  train-split scalar RMS (`rms_C = sqrt(mean(slice^2))` over train) before
-  entering its lifter, preserving variance ordering inside each slice while
-  putting all 4 lifters on unit-RMS inputs:
-  - `z_128 = z[:148] / rms_128` (148 dims)
-  - `z_256 = z[148:296] / rms_256` (148 dims)
-  - `z_512 = z[296:584] / rms_512` (288 dims)
-  - `z_ll  = z[584:1024] / rms_ll` (440 dims)
-- A frozen raw signal-space **teacher target** built from **raw unnormalized**
-  `z`: `x_C* = μ + U[:, :C_eff] z[:C_eff]` (and raw `x` for lossless).
+Each rung `C` of a frozen **progressive teacher** — either Phase 1 exact PCA
+(`PCATeacher`, with `x_C* = μ + U[:, :C_eff] z[:C_eff]`, `x_ll* = x`) or a
+looped-back frozen Phase 3b codec (`LPAPTeacher`, using its lossy tier
+reconstructions `x_C*` and `x_ll* = x`) — defines a uniform signal-space
+`(residuals, targets)` contract (`R` tensors of shape `(B, N)`):
+
+- **Teacher targets:** `x_0*, x_1*, …, x_{R-1}* = x` in raw signal space.
+- **Signal-space residuals:**
+  - Base rung `r_0 = x_0*` (unscaled in signal space so `lift_0` and `renderer`
+    both start at exact identity with matching scale).
+  - Refinement rungs `r_k = (x_k* - x_{k-1}*) / delta_rms[k - 1]` for `k ≥ 1`,
+    where `delta_rms[k - 1] = sqrt(mean((x_k* - x_{k-1}*)^2))` is a single
+    train-split scalar RMS (computed analytically from eigenvalues for PCA, or
+    over train batches for a looped-back Phase 3b teacher), putting every delta
+    lifter on unit-RMS inputs while preserving exact telescoping
+    `r_0 + Σ_{k≥1} r_k · delta_rms[k - 1] = x`.
 
 ### Phase 2: additive lifter stack + layout-agnostic LPAP (clean slate)
 
 Build a single `N`-dim energy `e_ll` (`N = 1024`) as an **additive stack** of
-tapered, layout-agnostic **lifters** over the normalized disjoint PCA slices
-(`lift_128` largest → `delta_ll` simplest):
+tapered, layout-agnostic **lifters** over the teacher's signal-space base and
+normalized image residuals (`lift_128` largest → `delta_ll` simplest):
 
-    e_128 = lift_128(z_128)
-    e_256 = e_128 + delta_256(z_256)
-    e_512 = e_256 + delta_512(z_512)
-    e_ll  = e_512 + delta_ll(z_ll)
+    e_128 = lift_128(r_128)
+    e_256 = e_128 + delta_256(r_256)
+    e_512 = e_256 + delta_512(r_512)
+    e_ll  = e_512 + delta_ll(r_ll)
 
-Disjoint slices prevent *coefficient-level* bypass (`delta_ll` never sees
-`z[:584]`), while the upper-triangular prefix + full-stack supervision below
-prevents higher deltas from clobbering coarser tiers in *energy space*.
+Each lifter consumes only its rung's residual (`r_k ∈ ℝ^N`, orthogonal across
+rungs for PCA and incremental across tiers for a looped-back Phase 3b teacher),
+while the upper-triangular prefix + full-stack supervision below prevents higher
+deltas from clobbering coarser tiers in *energy space*.
 
 All LPAP backend modules are trained from a **clean slate** (no v2 warm-start),
 starting **purely joint from step 0** (keep a short surrogate/resolver warm-up
@@ -137,21 +143,20 @@ grade against `x_C*`:
      from unconstrained energy scale drift).
 
 **Balanced sizing (RTX 6000 96 GB, `B = 64`, `bf16`):**
-All Pre-Norm ResMLPs use `d_model = 1024`, hidden width `d_ff = 2048` (~4.2M
-params/block, zero-init residual outputs):
-- `1024 → 1024` modules (`restorer_C`, `renderer`, `energizer`) use a direct
-  identity skip across their residual blocks.
-- `lift_128` (`148 → 1024`) uses a learned `Linear(148 → 1024)` input
-  projection followed by 4 residual blocks (~17M).
-- `delta_256`, `delta_512`, and `delta_ll` (`d_in → 1024`) use a learned input
-  projection, residual blocks, and a zero-init output head
+All Pre-Norm ResMLPs operate uniformly on `d_model = 1024` with hidden width
+`d_ff = 2048` (~4.2M params/block, zero-init residual outputs):
+- `lift_0` (`lift_128`), `restorer_C`, `renderer`, and `energizer` use a direct
+  identity skip across their residual blocks, so each starts at exact identity
+  at step 0.
+- `delta_1, …, delta_{R-1}` (`delta_256`, `delta_512`, `delta_ll`) use the same
+  `1024 → 1024` residual blocks followed by a zero-init output head
   (`LayerNorm → Linear₀(1024 → 1024)`) with no raw skip into `e_C`, so every
   `delta_C` starts at exact `0` at step 0 (`Linear₀` receives nonzero gradients
   immediately on step 0, and from step 1 onward gradients flow through the full
   block stack).
-- Tapered lifter stack (~47M total): `lift_128` 4 blks (~17M), `delta_256` 3
-  blks + `Linear₀` (~14M), `delta_512` 2 blks + `Linear₀` (~10M), `delta_ll`
-  1 blk + `Linear₀` (~6M).
+- Tapered lifter stack (~45M total): `lift_128` 4 blks (~16.8M), `delta_256` 3
+  blks + `Linear₀` (~13.6M), `delta_512` 2 blks + `Linear₀` (~9.4M), `delta_ll`
+  1 blk + `Linear₀` (~5.2M).
 - Tapered per-pair `restorer_C` (`3 / 2 / 1` blks = `12.6M / 8.4M / 4.2M`,
   ~25.2M total — heavier for `c128` with 87.5% dropped coords, lighter for
   `c512`), alongside the LPAP-ring Transformers (`surrogate`: 12L/256d ~9.5M
@@ -165,21 +170,24 @@ Why this replaces the earlier `judge` + `spread` design:
 - **No `judge` / Hessian:** supervising `x̂_C` directly against `x_C*`
   eliminates the frozen encoder's null-space blind spot and avoids estimating a
   global Gauss-Newton metric `G_C`.
-- **No `spread` loss, no `delta_ll` shortcut:** disjoint orthogonal slices +
-  deterministic prefix/full-stack supervision force every rung to carry its
-  tier's information without higher deltas clobbering coarser LPAP codes.
+- **No `spread` loss, no `delta_ll` shortcut:** incremental signal-space
+  residuals + deterministic prefix/full-stack supervision force every rung to
+  carry its tier's information without higher deltas clobbering coarser LPAP
+  codes.
 
-Phase 2 still cannot beat PCA at reconstruction (it's an autoencoder of a PCA
-ladder), and that's fine: **the goal is a good energy space, not reconstruction
-quality.**
+Phase 2 still cannot beat its teacher at reconstruction (it's an autoencoder of
+the teacher's progressive ladder), and that's fine: **the goal is a good energy
+space, not reconstruction quality.** Once Phase 3b beats its teacher, that
+frozen Phase 3b codec can itself be looped back as the Phase 2 teacher
+(`LPAPTeacher`) for a subsequent cycle.
 
 ### Phase 3: single energizer + raw end-to-end post-training
 
-1. **3a — Distill `energizer`:** freeze PCA and the Phase 2 lifter stack, and
+1. **3a — Distill `energizer`:** freeze the teacher and the Phase 2 lifter stack, and
    train a single 6-block layout-agnostic `energizer(x) → e` on
    `MSE(energizer(x), e_ll)`.
-2. **3b — Raw end-to-end fine-tune (~115M params, 4 passes/step):** discard PCA
-   and lifters; initialize `surrogate_C`, `resolver_C`, `restorer_C`, and
+2. **3b — Raw end-to-end fine-tune (~115M params, 4 passes/step):** discard the
+   teacher and lifters; initialize `surrogate_C`, `resolver_C`, `restorer_C`, and
    `renderer` from their Phase 2 weights; fine-tune the full system on raw
    signal L2 with equal `1/4` tier weights (`C ∈ {128, 256, 512, ll}`) plus
    `λ_ce · (CE_a2(surrogate_C) + CE_a2(resolver_C))` under the same

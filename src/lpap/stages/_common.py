@@ -25,6 +25,7 @@ from lpap.runtime.config import ConfigError, ModelConfig, StorageConfig, from_di
 from lpap.runtime.hub import ArtifactStore
 from lpap.runtime.run import BEST
 from lpap.surrogate import Surrogate
+from lpap.teacher import LPAPTeacher, Teacher
 
 PCA_FILE = "pca.pt"
 
@@ -71,24 +72,23 @@ def build_resolvers(model: ModelConfig, geometries: dict[str, PairGeometry], dev
 def build_restorers(model: ModelConfig, device: torch.device) -> nn.ModuleDict:
     return nn.ModuleDict(
         {
-            spec.name: ResMLP(model.value_count, model.value_count, blocks, model.resmlp_d_ff).to(device)
+            spec.name: ResMLP(model.value_count, blocks, model.resmlp_d_ff).to(device)
             for spec, blocks in zip(lossy_pairs(model), model.restorer_blocks, strict=True)
         }
     )
 
 
 def build_renderer(model: ModelConfig, device: torch.device) -> ResMLP:
-    return ResMLP(model.value_count, model.value_count, model.renderer_blocks, model.resmlp_d_ff).to(device)
+    return ResMLP(model.value_count, model.renderer_blocks, model.resmlp_d_ff).to(device)
 
 
 def build_energizer(model: ModelConfig, device: torch.device) -> ResMLP:
-    return ResMLP(model.value_count, model.value_count, model.energizer_blocks, model.resmlp_d_ff).to(device)
+    return ResMLP(model.value_count, model.energizer_blocks, model.resmlp_d_ff).to(device)
 
 
-def build_lifters(model: ModelConfig, slice_widths: Sequence[int], device: torch.device) -> LifterStack:
+def build_lifters(model: ModelConfig, device: torch.device) -> LifterStack:
     return LifterStack(
         [spec.name for spec in model.pairs],
-        slice_widths,
         model.lifter_blocks,
         model.value_count,
         model.resmlp_d_ff,
@@ -160,18 +160,66 @@ def verify_model_match(payload: dict[str, Any], model: ModelConfig, *, label: st
         raise ConfigError(f"{label} model config mismatch on {diffs}: checkpoint={prev}, current={cur}")
 
 
-def load_pca_teacher(
+def fetch_teacher_checkpoint(
     store: ArtifactStore,
     source: str | Path,
-    device: torch.device,
     *,
-    model: ModelConfig | None = None,
-) -> PCATeacher:
-    payload = fetch_checkpoint(store, source, default_file=PCA_FILE)
-    if model is not None:
-        verify_model_match(payload, model, label=f"PCA checkpoint {source!r}")
-    pca_data = payload["pca"] if "pca" in payload else payload
-    return PCATeacher.from_payload(pca_data, device=device)
+    filename: str | None = None,
+) -> dict[str, Any]:
+    """Load a Phase 1 PCA or Phase 3b teacher checkpoint from a path or run name."""
+    path = Path(source)
+    if path.is_file():
+        return checkpoint.load(path)
+    if filename is not None:
+        return fetch_checkpoint(store, source, default_file=filename)
+    for candidate in (BEST, PCA_FILE):
+        fetched = store.fetch(str(source), candidate)
+        if fetched is not None:
+            return checkpoint.load(fetched)
+    raise FileNotFoundError(f"teacher checkpoint {source!r} ({BEST} or {PCA_FILE}) not found locally or remotely")
+
+
+def build_teacher_from_checkpoint(
+    payload: dict[str, Any],
+    *,
+    model: ModelConfig,
+    device: torch.device,
+    label: str,
+    tier_names: Sequence[str] | None = None,
+    load_batches: Any = None,
+) -> Teacher:
+    """Instantiate a frozen ``PCATeacher`` or ``LPAPTeacher`` from a fetched checkpoint payload."""
+    if "pca" in payload or payload.get("stage") == "phase1":
+        if tier_names is not None:
+            raise ConfigError("teacher_tiers is only valid for a Phase 3b LPAP teacher, not PCA")
+        verify_model_match(payload, model, label=f"PCA checkpoint {label}")
+        pca_data = payload["pca"] if "pca" in payload else payload
+        return PCATeacher.from_payload(pca_data, device=device)
+
+    weights = extract_ema(payload) or extract_weights(payload)
+    if weights.get("stage") == "phase3b":
+        raw_teacher_model = weights.get("model")
+        if raw_teacher_model is None:
+            raise ConfigError(f"Phase 3b teacher checkpoint {label} is missing embedded 'model' config")
+        teacher_model = from_dict(ModelConfig, raw_teacher_model)
+        if teacher_model.value_count != model.value_count:
+            raise ConfigError(
+                f"Phase 3b teacher value_count={teacher_model.value_count} does not match student {model.value_count}"
+            )
+        if load_batches is None:
+            raise ValueError("Phase 3b LPAPTeacher requires training batches to compute delta_rms")
+        return LPAPTeacher.from_phase3b(
+            weights,
+            batches=load_batches(),
+            tier_names=tier_names,
+            rung_count=len(model.pairs),
+            device=device,
+        )
+
+    raise ValueError(
+        f"unsupported teacher checkpoint {label}: expected Phase 1 PCA ('pca.pt') or Phase 3b checkpoint, "
+        f"got stage={weights.get('stage')!r}"
+    )
 
 
 @contextlib.contextmanager

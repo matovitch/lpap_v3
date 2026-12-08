@@ -270,7 +270,7 @@ def test_checkpoint_model_config_mismatch_raises(tmp_path: Path):
         phase2.train(
             tmp_path,
             run="p2-bad",
-            pca_source=p1.path,
+            teacher_source=p1.path,
             model_overrides=to_dict(model_b),
             overrides={"batch_size": 8, "compile": False},
             upload=False,

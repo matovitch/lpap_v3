@@ -1,8 +1,8 @@
-"""Phase 2: additive lifter stack + layout-agnostic LPAP joint training under the frozen PCA teacher."""
+"""Phase 2: additive lifter stack + layout-agnostic LPAP joint training under a frozen image-residual teacher."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -12,7 +12,6 @@ from torch import nn
 
 from lpap.data import ImageSet
 from lpap.losses import accuracies, amplitude_weights, probe_ce, signal_l2, surrogate_ce
-from lpap.pca import PCATeacher
 from lpap.runtime.config import ConfigError, ModelConfig, load, to_dict
 from lpap.runtime.optim import learning_rate, make_optimizer
 from lpap.runtime.run import ProgressFn, RunConfig, RunResult
@@ -25,12 +24,13 @@ from lpap.stages._common import (
     build_resolvers,
     build_restorers,
     build_surrogates,
+    build_teacher_from_checkpoint,
     default_device,
     eval_context,
     evaluate_tier_exact,
+    fetch_teacher_checkpoint,
     kept_energy_share,
     load_dataset,
-    load_pca_teacher,
     lossless_pair,
     lossy_pairs,
     lossy_tier_train_forward,
@@ -43,6 +43,7 @@ from lpap.stages._common import (
     verify_model_match,
     write_signal_gallery,
 )
+from lpap.teacher import Teacher
 
 
 @dataclass(frozen=True)
@@ -76,18 +77,26 @@ class Phase2Task:
         model: ModelConfig,
         config: Phase2Config,
         dataset: ImageSet,
-        pca: PCATeacher,
+        teacher: Teacher,
         *,
         device: torch.device,
     ) -> None:
+        if teacher.value_count != model.value_count:
+            raise ConfigError(
+                f"teacher value_count={teacher.value_count} does not match model value_count={model.value_count}"
+            )
+        if teacher.rung_count != len(model.pairs):
+            raise ConfigError(
+                f"teacher rung_count={teacher.rung_count} does not match model pairs count={len(model.pairs)}"
+            )
         self.model = model
         self.config = config
         self.dataset = dataset
         self.device = device
         self._ce_weight_power = 2.0 if config.ce_weight_power is None else config.ce_weight_power
 
-        self.pca = pca.to(device).eval()
-        for param in self.pca.parameters():
+        self.teacher: Teacher = teacher.to(device).eval()
+        for param in self.teacher.parameters():
             param.requires_grad_(False)
 
         self.pair_names = tuple(spec.name for spec in model.pairs)
@@ -95,7 +104,7 @@ class Phase2Task:
         self.lossless_spec = lossless_pair(model)
         self.geometries = build_geometries(model, device)
 
-        self.lifters = build_lifters(model, self.pca.slice_widths, device)
+        self.lifters = build_lifters(model, device)
         self.surrogates = build_surrogates(model, self.geometries, device)
         self.resolvers = build_resolvers(model, self.geometries, device)
         self.restorers = build_restorers(model, device)
@@ -135,10 +144,10 @@ class Phase2Task:
         """Run the 10-pass stacked Phase 2 forward and return ``(total_loss, metrics)``."""
         batch_size = signals.shape[0]
         rung_count = len(self.pair_names)
-        slices, targets = self.pca.slices_and_targets(signals)
+        residuals, targets = self.teacher.residuals_and_targets(signals)
 
         # Lifters run in fp32 outside autocast so energies and exact LPAP codes are invariant to bf16 rounding.
-        prefixes = self._run_lifters(slices)
+        prefixes = self._run_lifters(residuals)
         rec_losses: list[torch.Tensor] = []
         surr_ce_total = signals.new_zeros((), dtype=torch.float32)
         res_ce_total = signals.new_zeros((), dtype=torch.float32)
@@ -250,8 +259,8 @@ class Phase2Task:
 
         with eval_context(self.trainable_modules):
             for signals in val_batches:
-                slices, targets = self.pca.slices_and_targets(signals)
-                prefixes = self.lifters(slices)
+                residuals, targets = self.teacher.residuals_and_targets(signals)
+                prefixes = self.lifters(residuals)
                 e_ll = prefixes[-1]
                 batch_metrics: dict[str, torch.Tensor] = {}
 
@@ -309,8 +318,8 @@ class Phase2Task:
     def gallery(self, path: Path) -> None:
         signals = self.dataset.batch(self.dataset.validation[: self.config.gallery_samples])
         with eval_context(self.trainable_modules):
-            slices, _ = self.pca.slices_and_targets(signals)
-            e_ll = self.lifters(slices)[-1]
+            residuals, _ = self.teacher.residuals_and_targets(signals)
+            e_ll = self.lifters(residuals)[-1]
             with autocast(self.device):
                 columns = [signals]
                 for spec in self.lossy_specs:
@@ -332,7 +341,7 @@ class Phase2Task:
         return {
             "stage": "phase2",
             "model": to_dict(self.model),
-            "pca": self.pca.to_payload(),
+            "teacher": self.teacher.to_payload(),
             "lifters": {k: v.detach().cpu().clone() for k, v in self.lifters.state_dict().items()},
             "surrogates": {k: v.detach().cpu().clone() for k, v in self.surrogates.state_dict().items()},
             "resolvers": {k: v.detach().cpu().clone() for k, v in self.resolvers.state_dict().items()},
@@ -365,7 +374,9 @@ def train(
     root: str | Path,
     *,
     run: str,
-    pca_source: str | Path,
+    teacher_source: str | Path,
+    teacher_file: str | None = None,
+    teacher_tiers: Sequence[str] | None = None,
     overrides: dict[str, Any] | None = None,
     model_overrides: dict[str, Any] | None = None,
     storage_overrides: dict[str, Any] | None = None,
@@ -379,13 +390,37 @@ def train(
     model, storage = resolve_configs(model_overrides, storage_overrides)
     config = load(Phase2Config, "phase2", overrides)
     store = make_store(root, storage, upload=upload)
-    pca = load_pca_teacher(store, pca_source, device, model=model)
-    dataset = load_dataset(root, storage, device, images_path=images_path)
-    task = Phase2Task(model, config, dataset, pca, device=device)
+    teacher_payload = fetch_teacher_checkpoint(store, teacher_source, filename=teacher_file)
+    dataset: ImageSet | None = None
+
+    def _ensure_dataset() -> ImageSet:
+        nonlocal dataset
+        if dataset is None:
+            dataset = load_dataset(root, storage, device, images_path=images_path)
+        return dataset
+
+    teacher = build_teacher_from_checkpoint(
+        teacher_payload,
+        model=model,
+        device=device,
+        label=repr(teacher_source),
+        tier_names=teacher_tiers,
+        load_batches=lambda: _ensure_dataset().iter_train(2048),
+    )
+    ds = _ensure_dataset()
+    task = Phase2Task(model, config, ds, teacher, device=device)
+    run_meta: dict[str, Any] = {
+        "stage": "phase2",
+        "model": to_dict(model),
+        "phase2": to_dict(config),
+        "teacher_source": str(teacher_source),
+    }
+    if teacher_tiers is not None:
+        run_meta["teacher_tiers"] = list(teacher_tiers)
     return run_loop(
         task,
         run=run,
-        config={"stage": "phase2", "model": to_dict(model), "phase2": to_dict(config), "pca_source": str(pca_source)},
+        config=run_meta,
         run_config=config.run,
         store=store,
         progress=progress,

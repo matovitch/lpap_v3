@@ -44,21 +44,21 @@ def _small_cuda_model() -> ModelConfig:
 def test_resmlp_fp32_energy_matches_exact_lpap_codes():
     device = torch.device("cuda")
     torch.manual_seed(0)
-    energizer = ResMLP(64, 64, 2, 128).to(device).eval()
-    lifters = LifterStack(("c16", "c32", "ll"), (16, 16, 32), (2, 1, 1), 64, 128).to(device).eval()
+    energizer = ResMLP(64, 2, 128).to(device).eval()
+    lifters = LifterStack(("c16", "c32", "ll"), (2, 1, 1), 64, 128).to(device).eval()
     geometry = PairGeometry(PairSpec("c16_k4", 16, 4, 11), 64).to(device)
 
     x = torch.randn(16, 64, device=device)
-    slices = (
-        torch.randn(16, 16, device=device),
-        torch.randn(16, 16, device=device),
-        torch.randn(16, 32, device=device),
+    residuals = (
+        torch.randn(16, 64, device=device),
+        torch.randn(16, 64, device=device),
+        torch.randn(16, 64, device=device),
     )
 
     with torch.no_grad():
         # Energy producers run in fp32 outside autocast (FOUNDATION §1).
         e_out = energizer(x)
-        prefixes = lifters(slices)
+        prefixes = lifters(residuals)
         assert e_out.dtype == torch.float32
         assert all(p.dtype == torch.float32 for p in prefixes)
 

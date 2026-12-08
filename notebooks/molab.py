@@ -251,7 +251,7 @@ def run_phase2(device, images_path, mo, phase2_button, progress_view, root, stor
     p2_result = phase2.train(
         root,
         run="phase2-s1",
-        pca_source="phase1-pca",
+        teacher_source="phase1-pca",
         upload=store.remote,
         images_path=images_path,
         progress=progress_view("phase2-s1"),

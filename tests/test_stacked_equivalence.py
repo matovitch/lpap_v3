@@ -21,8 +21,8 @@ from lpap.surrogate import SurrogateConfig
 
 def _naive_10pass_loss(task: Phase2Task, signals: torch.Tensor) -> torch.Tensor:
     """Reference implementation: 10 completely separate passes (4 + 3 + 2 + 1), zero batch stacking."""
-    slices, targets = task.pca.slices_and_targets(signals)
-    prefixes = task.lifters(slices)
+    residuals, targets = task.teacher.residuals_and_targets(signals)
+    prefixes = task.lifters(residuals)
     rung_count = len(task.pair_names)
     rec_losses: list[torch.Tensor] = []
     surr_ce_total = signals.new_zeros((), dtype=torch.float32)

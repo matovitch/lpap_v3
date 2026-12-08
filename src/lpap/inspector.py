@@ -42,6 +42,7 @@ from lpap.stages._common import (
     lossless_pair,
     lossy_pairs,
 )
+from lpap.teacher import Teacher, teacher_from_payload
 
 DEFAULT_LOCAL_ROOT = Path("/tmp/lpap_local")
 TIER_COLORS: tuple[str, ...] = ("#e41a1c", "#377eb8", "#4daf4a", "#984ea3", "#ff7f00")
@@ -214,7 +215,7 @@ def stitch_logs(logs: Sequence[RunLog]) -> StitchedLog:
 def infer_parent_chain(log: RunLog) -> list[str]:
     """Extract an ancestor run name (e.g. ``phase3b_source``) from a run's saved config."""
     cfg = log.latest_config
-    for key in ("phase3b_source", "phase3a_source", "phase2_source"):
+    for key in ("phase3b_source", "phase3a_source", "phase2_source", "teacher_source"):
         val = cfg.get(key)
         if isinstance(val, str) and val and val != log.run and not val.startswith("phase1"):
             return [val]
@@ -238,11 +239,15 @@ class LoadedRun:
     geometries: dict[str, PairGeometry]
     energizer: nn.Module | None = None
     lifters: nn.Module | None = None
-    pca: PCATeacher | None = None
+    teacher: Teacher | None = None
     surrogates: nn.ModuleDict | None = None
     resolvers: nn.ModuleDict | None = None
     restorers: nn.ModuleDict | None = None
     renderer: nn.Module | None = None
+
+    @property
+    def pca(self) -> PCATeacher | None:
+        return self.teacher if isinstance(self.teacher, PCATeacher) else None
 
     @property
     def lossy_specs(self) -> tuple[PairSpec, ...]:
@@ -263,18 +268,16 @@ class LoadedRun:
 
     @property
     def can_energize(self) -> bool:
-        return self.energizer is not None or (self.lifters is not None and self.pca is not None)
+        return self.energizer is not None or (self.lifters is not None and self.teacher is not None)
 
     @torch.no_grad()
     def energize(self, signal: torch.Tensor) -> torch.Tensor:
         """Produce float32 energies ``(B, N)`` for either Phase 2 (lifters) or Phase 3 (energizer)."""
         if self.energizer is not None:
-            with autocast(self.device):
-                return self.energizer(signal).float()
-        if self.lifters is not None and self.pca is not None:
-            slices, _ = self.pca.slices_and_targets(signal)
-            with autocast(self.device):
-                return self.lifters(slices)[-1].float()
+            return self.energizer(signal).float()
+        if self.lifters is not None and self.teacher is not None:
+            residuals, _ = self.teacher.residuals_and_targets(signal)
+            return self.lifters(residuals)[-1].float()
         raise RuntimeError(f"run {self.run!r} (stage={self.stage}) cannot compute energies")
 
     @torch.no_grad()
@@ -334,7 +337,7 @@ def load_run_checkpoint(
     # Phase 1 PCA-only artifact (pca.pt)
     if "pca" in payload and "weights" not in payload and "stage" not in payload:
         model = from_dict(ModelConfig, payload["model"]) if "model" in payload else load_model()
-        pca = PCATeacher.from_payload(payload["pca"], device=dev)
+        teacher: Teacher = PCATeacher.from_payload(payload["pca"], device=dev)
         return LoadedRun(
             run=run,
             filename=filename,
@@ -344,7 +347,7 @@ def load_run_checkpoint(
             model=model,
             device=dev,
             geometries=build_geometries(model, dev),
-            pca=pca,
+            teacher=teacher,
         )
 
     w = extract_weights(payload)
@@ -358,13 +361,12 @@ def load_run_checkpoint(
         energizer.load_state_dict(w["energizer"])
         energizer.eval()
 
-    pca = None
+    teacher_loaded: Teacher | None = None
     lifters = None
-    if "pca" in w:
-        pca = PCATeacher.from_payload(w["pca"], device=dev)
+    if "teacher" in w:
+        teacher_loaded = teacher_from_payload(w["teacher"], device=dev)
     if "lifters" in w:
-        slice_widths = pca.slice_widths if pca is not None else _slice_widths_from_rungs(model.rung_widths)
-        lifters = build_lifters(model, slice_widths, dev)
+        lifters = build_lifters(model, dev)
         lifters.load_state_dict(w["lifters"])
         lifters.eval()
 
@@ -403,21 +405,12 @@ def load_run_checkpoint(
         geometries=geoms,
         energizer=energizer,
         lifters=lifters,
-        pca=pca,
+        teacher=teacher_loaded,
         surrogates=surrogates,
         resolvers=resolvers,
         restorers=restorers,
         renderer=renderer,
     )
-
-
-def _slice_widths_from_rungs(rungs: tuple[int, ...]) -> tuple[int, ...]:
-    out: list[int] = []
-    prev = 0
-    for end in rungs:
-        out.append(end - prev)
-        prev = end
-    return tuple(out)
 
 
 def load_pca_for_inspection(

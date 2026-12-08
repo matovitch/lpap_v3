@@ -72,7 +72,7 @@ def test_full_v3_pipeline_phase1_through_phase3b(tmp_path: Path) -> None:
     p2 = phase2.train(
         root,
         run="p2",
-        pca_source="p1",
+        teacher_source="p1",
         overrides={
             "batch_size": 8,
             "learning_rate": 3e-3,

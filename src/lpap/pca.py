@@ -1,4 +1,4 @@
-"""Phase 1: frozen exact PCA teacher with bit-matched rungs and per-slice train RMS."""
+"""Phase 1: frozen exact PCA teacher with signal-space image residuals and per-delta train RMS."""
 
 from __future__ import annotations
 
@@ -19,17 +19,18 @@ class PCATeacher(nn.Module):
     - ``mean``: ``(N,)`` training mean ``μ``
     - ``components``: ``(N, N)`` orthonormal columns ``U`` ordered by descending variance
     - ``eigenvalues``: ``(N,)`` descending training variances ``λ``
-    - ``slice_rms``: ``(R,)`` per-slice scalar RMS ``sqrt(mean(λ[start:end]))``
+    - ``delta_rms``: ``(R - 1,)`` scalar signal-space RMS of each incremental image residual
+      ``t_k - t_{k-1}``, equal analytically to ``sqrt(sum(λ[w_{k-1}:w_k]) / N)``
 
-    ``rung_widths`` are cumulative bit-matched widths ``C_eff`` ending at ``N``
-    (e.g. ``(148, 296, 584, 1024)``), yielding disjoint slice bounds
-    ``(0, 148), (148, 296), (296, 584), (584, 1024)``.
+    ``rung_widths`` are cumulative PCA ranks ending at ``N`` (e.g. ``(148, 296, 584, 1024)``).
+    ``residuals_and_targets`` emits signal-space residuals ``(t_0, (t_1 - t_0)/σ_1, ..., (x - t_{R-2})/σ_{R-1})``
+    and raw targets ``(t_0, ..., t_{R-2}, x)``, all of shape ``(B, N)``.
     """
 
     mean: torch.Tensor
     components: torch.Tensor
     eigenvalues: torch.Tensor
-    slice_rms: torch.Tensor
+    delta_rms: torch.Tensor
 
     def __init__(
         self,
@@ -37,7 +38,7 @@ class PCATeacher(nn.Module):
         components: Float[torch.Tensor, "n n"],
         eigenvalues: Float[torch.Tensor, " n"],
         rung_widths: tuple[int, ...],
-        slice_rms: Float[torch.Tensor, " r"] | None = None,
+        delta_rms: Float[torch.Tensor, " d"] | None = None,
     ) -> None:
         super().__init__()
         value_count = mean.shape[0]
@@ -52,22 +53,24 @@ class PCATeacher(nn.Module):
 
         self.value_count = value_count
         self.rung_widths = tuple(int(w) for w in rung_widths)
-        bounds: list[tuple[int, int]] = []
-        start = 0
-        for end in self.rung_widths:
-            bounds.append((start, end))
-            start = end
-        self.slice_bounds = tuple(bounds)
-        self.slice_widths = tuple(end - start for start, end in self.slice_bounds)
+        self.rung_count = len(self.rung_widths)
 
-        if slice_rms is None:
-            rms_vals = [eigenvalues[s:e].float().clamp_min(RMS_EPS).mean().sqrt() for s, e in self.slice_bounds]
-            slice_rms = torch.stack(rms_vals)
+        if delta_rms is None:
+            if self.rung_count == 1:
+                delta_rms = torch.empty(0, dtype=torch.float32, device=eigenvalues.device)
+            else:
+                rms_vals = [
+                    (eigenvalues[start:end].float().sum() / value_count).clamp_min(RMS_EPS).sqrt()
+                    for start, end in zip(self.rung_widths[:-1], self.rung_widths[1:], strict=True)
+                ]
+                delta_rms = torch.stack(rms_vals)
+        elif delta_rms.shape != (self.rung_count - 1,):
+            raise ValueError(f"expected delta_rms shape {(self.rung_count - 1,)}, got {tuple(delta_rms.shape)}")
 
         self.register_buffer("mean", mean.float())
         self.register_buffer("components", components.float())
         self.register_buffer("eigenvalues", eigenvalues.float())
-        self.register_buffer("slice_rms", slice_rms.float())
+        self.register_buffer("delta_rms", delta_rms.float())
 
     @classmethod
     @torch.no_grad()
@@ -112,28 +115,39 @@ class PCATeacher(nn.Module):
         return (signal.float() - self.mean) @ self.components
 
     @torch.no_grad()
-    def slices_and_targets(
+    def residuals_and_targets(
         self, signal: Float[torch.Tensor, "batch n"]
     ) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
-        """Return RMS-normalized disjoint slices ``(z_C,)`` and raw signal-space targets ``(x_C*,)``."""
+        """Return signal-space image residuals ``(r_0, ..., r_{R-1})`` and targets ``(t_0, ..., t_{R-2}, x)``."""
         x = signal.float()
+        if self.rung_count == 1:
+            return (x,), (x,)
+
         z = self.project(x)
-        slices = tuple(
-            z[:, start:end] / self.slice_rms[idx].clamp_min(RMS_EPS)
-            for idx, (start, end) in enumerate(self.slice_bounds)
-        )
-        targets: list[torch.Tensor] = []
-        for width in self.rung_widths[:-1]:
-            targets.append(self.mean + z[:, :width] @ self.components[:, :width].T)
+        w0 = self.rung_widths[0]
+        t0 = self.mean + z[:, :w0] @ self.components[:, :w0].T
+        targets: list[torch.Tensor] = [t0]
+        residuals: list[torch.Tensor] = [t0]
+
+        prev_w = w0
+        for idx, width in enumerate(self.rung_widths[1:-1]):
+            delta = z[:, prev_w:width] @ self.components[:, prev_w:width].T
+            targets.append(targets[-1] + delta)
+            residuals.append(delta / self.delta_rms[idx].clamp_min(RMS_EPS))
+            prev_w = width
+
+        final_delta = x - targets[-1]
         targets.append(x)
-        return slices, tuple(targets)
+        residuals.append(final_delta / self.delta_rms[-1].clamp_min(RMS_EPS))
+        return tuple(residuals), tuple(targets)
 
     def to_payload(self) -> dict[str, Any]:
         return {
+            "kind": "pca",
             "mean": self.mean.cpu(),
             "components": self.components.cpu(),
             "eigenvalues": self.eigenvalues.cpu(),
-            "slice_rms": self.slice_rms.cpu(),
+            "delta_rms": self.delta_rms.cpu(),
             "rung_widths": self.rung_widths,
         }
 
@@ -144,5 +158,5 @@ class PCATeacher(nn.Module):
             components=payload["components"],
             eigenvalues=payload["eigenvalues"],
             rung_widths=tuple(payload["rung_widths"]),
-            slice_rms=payload["slice_rms"],
+            delta_rms=payload.get("delta_rms"),
         ).to(device)

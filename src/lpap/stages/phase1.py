@@ -63,7 +63,7 @@ def fit_on_dataset(
     totals = [0.0 for _ in pair_names]
     count = 0
     for batch in dataset.iter_validation(batch_size):
-        _, targets = pca.slices_and_targets(batch)
+        _, targets = pca.residuals_and_targets(batch)
         bsz = batch.shape[0]
         count += bsz
         for idx, target in enumerate(targets):
@@ -72,7 +72,8 @@ def fit_on_dataset(
     metrics: dict[str, float] = {}
     for idx, name in enumerate(pair_names):
         metrics[f"pca_mse/{name}"] = totals[idx] / max(count, 1)
-        metrics[f"slice_rms/{name}"] = float(pca.slice_rms[idx].item())
+    for idx, name in enumerate(pair_names[1:]):
+        metrics[f"delta_rms/{name}"] = float(pca.delta_rms[idx].item())
 
     store = make_store(root, storage, upload=upload)
     out_path = store.local(run, PCA_FILE)

@@ -23,12 +23,16 @@ def test_pca_teacher_orthonormality_rms_and_targets() -> None:
     assert torch.allclose(teacher.components.T @ teacher.components, eye, atol=1e-5)
     assert (teacher.eigenvalues[:-1] >= teacher.eigenvalues[1:] - 1e-6).all()
 
-    # Normalized slices have unit scalar RMS on training data, matching analytic slice_rms.
-    slices, targets = teacher.slices_and_targets(data)
-    assert tuple(s.shape for s in slices) == ((512, 8), (512, 8), (512, 8), (512, 8))
-    for s in slices:
-        rms = s.square().mean().sqrt()
+    # Base residual equals t_0 unscaled; delta residuals have unit scalar RMS on training data and telescope to x.
+    residuals, targets = teacher.residuals_and_targets(data)
+    assert tuple(r.shape for r in residuals) == ((512, 32), (512, 32), (512, 32), (512, 32))
+    assert torch.equal(residuals[0], targets[0])
+    rebuilt = residuals[0].clone()
+    for idx, r in enumerate(residuals[1:]):
+        rms = r.square().mean().sqrt()
         assert torch.isclose(rms, torch.tensor(1.0), atol=1e-4), f"expected unit RMS, got {rms.item()}"
+        rebuilt = rebuilt + r * teacher.delta_rms[idx]
+    assert torch.allclose(rebuilt, data, atol=1e-5)
 
     # Targets strictly decrease in reconstruction MSE and final target is exact input x.
     mses = [(t - data).square().mean().item() for t in targets]
@@ -37,8 +41,8 @@ def test_pca_teacher_orthonormality_rms_and_targets() -> None:
 
     # Round-trip payload serialization.
     restored = PCATeacher.from_payload(teacher.to_payload())
-    slices2, targets2 = restored.slices_and_targets(data[:16])
-    for a, b in zip(slices, slices2, strict=True):
+    residuals2, targets2 = restored.residuals_and_targets(data[:16])
+    for a, b in zip(residuals, residuals2, strict=True):
         assert torch.allclose(a[:16], b, atol=1e-6)
     for a, b in zip(targets, targets2, strict=True):
         assert torch.allclose(a[:16], b, atol=1e-6)

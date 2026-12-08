@@ -12,7 +12,6 @@ from torch import nn
 
 from lpap.data import ImageSet
 from lpap.losses import signal_l2
-from lpap.pca import PCATeacher
 from lpap.runtime.config import ModelConfig, load, to_dict
 from lpap.runtime.optim import learning_rate, make_optimizer
 from lpap.runtime.run import BEST, ProgressFn, RunConfig, RunResult
@@ -39,6 +38,7 @@ from lpap.stages._common import (
     set_lr,
     verify_model_match,
 )
+from lpap.teacher import teacher_from_payload
 
 
 @dataclass(frozen=True)
@@ -75,11 +75,11 @@ class Phase3aTask:
         self.dataset = dataset
         self.device = device
 
-        self.pca = PCATeacher.from_payload(phase2_weights["pca"], device=device).eval()
-        self.lifters = build_lifters(model, self.pca.slice_widths, device)
+        self.teacher = teacher_from_payload(phase2_weights["teacher"], device=device).eval()
+        self.lifters = build_lifters(model, device)
         self.lifters.load_state_dict(phase2_weights["lifters"])
         self.lifters.eval()
-        for param in (*self.pca.parameters(), *self.lifters.parameters()):
+        for param in (*self.teacher.parameters(), *self.lifters.parameters()):
             param.requires_grad_(False)
 
         # Frozen Phase 2 backend kept solely for downstream exact-LPAP validation diagnostics.
@@ -113,8 +113,8 @@ class Phase3aTask:
 
     @torch.no_grad()
     def teacher_energy(self, signals: torch.Tensor) -> torch.Tensor:
-        slices, _ = self.pca.slices_and_targets(signals)
-        return self.lifters(slices)[-1]
+        residuals, _ = self.teacher.residuals_and_targets(signals)
+        return self.lifters(residuals)[-1]
 
     def compute_batch_loss(self, signals: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         target_e = self.teacher_energy(signals)
