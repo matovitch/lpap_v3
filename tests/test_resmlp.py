@@ -81,6 +81,17 @@ def test_tie_pca_orthogonal_init_emits_permuted_pca_and_inverts_exactly() -> Non
     perm3 = tie_pca_orthogonal_init(enc2, dec2, mean=mean, components=u, seed=43)
     assert not torch.equal(perm3, perm)
 
+    # rotate_hidden=False keeps internal hidden space directly in ordered PCA while emitting the same permuted PCA.
+    enc_dir = ResMLP(d, block_count=2, d_ff=64, projected=True)
+    dec_dir = ResMLP(d, block_count=2, d_ff=64, projected=True)
+    perm_dir = tie_pca_orthogonal_init(enc_dir, dec_dir, mean=mean, components=u, seed=42, rotate_hidden=False)
+    assert torch.equal(perm_dir, perm)
+    assert enc_dir.in_proj is not None and dec_dir.in_proj is not None
+    assert torch.allclose(enc_dir.in_proj(x), z, atol=1e-5)
+    assert torch.allclose(enc_dir(x), z[:, perm], atol=1e-5)
+    assert torch.allclose(dec_dir.in_proj(enc_dir(x)), z, atol=1e-5)
+    assert torch.allclose(dec_dir(enc_dir(x)), x, atol=1e-5)
+
 
 def test_zero_output_head_is_exact_zero_at_init_and_learns() -> None:
     torch.manual_seed(0)

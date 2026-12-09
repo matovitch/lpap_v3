@@ -48,7 +48,7 @@ from lpap.stages._common import (
     write_signal_gallery,
 )
 
-VALID_SCRATCH_INITS = ("orthogonal", "pca")
+VALID_SCRATCH_INITS = ("orthogonal", "pca", "pca_direct")
 
 
 @dataclass(frozen=True)
@@ -141,7 +141,7 @@ class Phase3bTask:
             self._load_module_weights(phase3b_weights)
         elif from_scratch:
             init_mode = config.scratch_init or "orthogonal"
-            if init_mode == "pca":
+            if init_mode in ("pca", "pca_direct"):
                 pca = PCATeacher.fit(dataset.iter_train(2048), model.rung_widths)
                 tie_pca_orthogonal_init(
                     self.energizer,
@@ -149,6 +149,7 @@ class Phase3bTask:
                     mean=pca.mean,
                     components=pca.components,
                     seed=config.seed,
+                    rotate_hidden=(init_mode == "pca"),
                 )
             else:
                 tie_orthogonal_init(self.energizer, self.renderer, seed=config.seed)

@@ -146,18 +146,19 @@ def test_phase3b_from_scratch_guard(tmp_path: Path):
     task = Phase3bTask(model, cfg3b, dataset, from_scratch=True, device=torch.device("cpu"))
     assert task.step_count == 0
 
-    # scratch_init="pca" initializes energizer/renderer to permuted centered PCA with exact step-0 round-trip.
-    cfg_pca = load(Phase3bConfig, "phase3b", {"compile": False, "scratch_init": "pca", "seed": 7})
-    pca_task = Phase3bTask(model, cfg_pca, dataset, from_scratch=True, device=torch.device("cpu"))
+    # scratch_init="pca" / "pca_direct" initialize energizer/renderer to permuted centered PCA with exact step-0 round-trip.
     x = dataset.batch(dataset.validation[:4])
     pca = PCATeacher.fit(dataset.iter_train(2048), model.rung_widths)
-    with torch.no_grad():
-        e = pca_task.energizer(x)
-        x_hat = pca_task.renderer(e)
-    assert torch.allclose(x_hat, x, atol=1e-5)
-    assert torch.allclose(e.sort(dim=-1).values, pca.project(x).sort(dim=-1).values, atol=1e-4)
-    metrics = pca_task.train_step()
-    assert torch.isfinite(torch.as_tensor(metrics["loss/total"]))
+    for init_mode in ("pca", "pca_direct"):
+        cfg_pca = load(Phase3bConfig, "phase3b", {"compile": False, "scratch_init": init_mode, "seed": 7})
+        pca_task = Phase3bTask(model, cfg_pca, dataset, from_scratch=True, device=torch.device("cpu"))
+        with torch.no_grad():
+            e = pca_task.energizer(x)
+            x_hat = pca_task.renderer(e)
+        assert torch.allclose(x_hat, x, atol=1e-5)
+        assert torch.allclose(e.sort(dim=-1).values, pca.project(x).sort(dim=-1).values, atol=1e-4)
+        metrics = pca_task.train_step()
+        assert torch.isfinite(torch.as_tensor(metrics["loss/total"]))
 
     with pytest.raises(ConfigError, match="scratch_init"):
         load(Phase3bConfig, "phase3b", {"scratch_init": "invalid"})

@@ -138,18 +138,20 @@ def tie_pca_orthogonal_init(
     mean: Float[torch.Tensor, " d"],
     components: Float[torch.Tensor, "d d"],
     seed: int | None = None,
+    rotate_hidden: bool = True,
 ) -> torch.Tensor:
     """Initialize a projected ``(encoder, decoder)`` pair to a randomly permuted centered PCA basis.
 
-    Draws a random column permutation ``perm`` of ``components`` (``V = U[:, perm]``) and an
-    independent orthogonal hidden rotation ``R``, setting:
+    Draws a random column permutation ``perm`` of ``components`` (``V = U[:, perm]``):
 
-    - ``encoder.in_proj``: ``weight = R``, ``bias = -R @ mean`` (isotropic centered hidden space)
-    - ``encoder.out_proj``: ``weight = V^T @ R^T``, ``bias = 0`` (emits ``(x - mean) @ V``)
-    - ``decoder.in_proj``: ``weight = R @ V``, ``bias = 0`` (transpose of ``encoder.out_proj``)
-    - ``decoder.out_proj``: ``weight = R^T``, ``bias = mean`` (exact inverse; ``decoder(0) == mean``)
+    - ``rotate_hidden=True`` (default): draws an independent orthogonal hidden rotation ``R`` and sets
+      ``encoder.in_proj = (R, -R @ mean)``, ``encoder.out_proj = (V^T @ R^T, 0)``,
+      ``decoder.in_proj = (R @ V, 0)``, ``decoder.out_proj = (R^T, mean)`` (isotropic hidden space).
+    - ``rotate_hidden=False``: keeps the internal blocks directly in ordered PCA coordinates via
+      ``encoder.in_proj = (U^T, -U^T @ mean)``, ``encoder.out_proj = (P, 0)``,
+      ``decoder.in_proj = (P^T, 0)``, ``decoder.out_proj = (U, mean)``.
 
-    With zero-init block ``fc2``, ``encoder(x) == ((x - mean) @ components)[:, perm]`` and
+    In both modes, with zero-init block ``fc2``, ``encoder(x) == ((x - mean) @ components)[:, perm]`` and
     ``decoder(encoder(x)) == x`` at step 0 (up to fp32 rounding). Returns ``perm`` (on CPU).
     """
     if not encoder.projected or not decoder.projected:
@@ -171,19 +173,25 @@ def tie_pca_orthogonal_init(
 
     gen = torch.Generator(device="cpu").manual_seed(seed) if seed is not None else None
     perm = torch.randperm(d, generator=gen)
-    v = u[:, perm]
-    r = torch.empty((d, d), dtype=torch.float32)
-    nn.init.orthogonal_(r, generator=gen)
+    if rotate_hidden:
+        v = u[:, perm]
+        enc_in = torch.empty((d, d), dtype=torch.float32)
+        nn.init.orthogonal_(enc_in, generator=gen)
+        enc_out = v.T @ enc_in.T
+    else:
+        enc_in = u.T
+        enc_out = torch.zeros((d, d), dtype=torch.float32)
+        enc_out[torch.arange(d), perm] = 1.0
+    enc_in_bias = -(enc_in @ mu)
 
-    enc_out = v.T @ r.T
-    enc_in_bias = -(r @ mu)
-
-    encoder.in_proj.weight.copy_(r.to(device=encoder.in_proj.weight.device, dtype=encoder.in_proj.weight.dtype))
+    encoder.in_proj.weight.copy_(enc_in.to(device=encoder.in_proj.weight.device, dtype=encoder.in_proj.weight.dtype))
     encoder.out_proj.weight.copy_(
         enc_out.to(device=encoder.out_proj.weight.device, dtype=encoder.out_proj.weight.dtype)
     )
     decoder.in_proj.weight.copy_(enc_out.T.to(device=decoder.in_proj.weight.device, dtype=decoder.in_proj.weight.dtype))
-    decoder.out_proj.weight.copy_(r.T.to(device=decoder.out_proj.weight.device, dtype=decoder.out_proj.weight.dtype))
+    decoder.out_proj.weight.copy_(
+        enc_in.T.to(device=decoder.out_proj.weight.device, dtype=decoder.out_proj.weight.dtype)
+    )
     if encoder.in_proj.bias is not None:
         encoder.in_proj.bias.copy_(enc_in_bias.to(device=encoder.in_proj.bias.device, dtype=encoder.in_proj.bias.dtype))
     if encoder.out_proj.bias is not None:
