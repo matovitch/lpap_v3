@@ -322,7 +322,7 @@ def run_phase3b(device, images_path, mo, phase3b_button, progress_view, root, st
             "warmup_steps": 1000,
             "schedule": "constant",
             "run.steps": 74000,
-            "run.budget_minutes": 300.0,
+            "run.budget_minutes": 660.0,
         },
         upload=store.remote,
         images_path=images_path,
