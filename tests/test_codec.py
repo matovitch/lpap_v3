@@ -7,7 +7,7 @@ import torch
 
 from lpap.codec import decoded_energy, frontend, resolver_through, surrogate_through
 from lpap.geometry import PairGeometry, PairSpec
-from lpap.losses import dib_entropy_bits
+from lpap.losses import dib_entropy_bits, probe_ce
 from lpap.lpap import ExactCode, exact_code
 from lpap.resolver import Resolver, ResolverConfig
 from lpap.surrogate import Surrogate, SurrogateConfig
@@ -156,14 +156,46 @@ def test_resolver_enriched_inputs_features_gradients_and_zero_safe() -> None:
     assert rich_pair[1, 0, 7].item() == pytest.approx(0.5, abs=1e-5)
     assert rich_pair[1, 2, 7].item() == pytest.approx(1.0, abs=1e-5)
 
-    # resolver_through routes gradients to energy without leaking into any enriched resolver parameter.
+    # Zero-init guarantees step-0 enriched Resolver matches the baseline identically.
+    base_resolver = Resolver(geom, ResolverConfig(hidden_dim=16, layer_count=1, head_count=2, enriched_inputs=False))
+    base_resolver.load_state_dict(
+        {k: v for k, v in resolver.state_dict().items() if not k.startswith(("bucket.", "rich_features."))},
+        strict=True,
+    )
+    assert torch.allclose(
+        resolver(inputs_hard.amplitudes, inputs_hard.dib_weights),
+        base_resolver(inputs_hard.amplitudes, inputs_hard.dib_weights),
+        atol=1e-6,
+    )
+
+    # _compute_rich_features is detached from (amplitudes, dib_weights) so nonlinear/STE
+    # derivatives cannot explode energizer gradients during resolver_through, while res_ce
+    # still trains both bucket embeddings and rich_features from zero-init.
     logits = surrogate_through(surrogate, tokens)
     inputs = frontend(tokens, code, geom, logits)
+    amp_req = inputs.amplitudes.float()
+    a_sq_req = amp_req.square()
+    rms_req = a_sq_req.mean(dim=-1, keepdim=True).add(1e-6).sqrt()
+    rich_req = resolver._compute_rich_features(amp_req, a_sq_req, rms_req, amp_req / rms_req, inputs.dib_weights)
+    assert not rich_req.requires_grad
+
+    # Enable non-zero enriched weights and confirm resolver_through still routes clean grads
+    # to energy without leaking into any resolver parameter.
+    with torch.no_grad():
+        resolver.bucket.weight.normal_(std=0.05)
+        resolver.rich_features[-1].weight.normal_(std=0.05)
     probe_logits = resolver_through(resolver, inputs)
     dec_e = decoded_energy(inputs, probe_logits, geom)
     dec_e.square().mean().backward()
     assert energy.grad is not None and torch.isfinite(energy.grad).all() and energy.grad.abs().sum() > 0
     assert all(p.grad is None for p in resolver.parameters())
+
+    # res_ce updates both zero-init bucket embeddings and rich_features output layer at step 0.
+    fresh = Resolver(geom, ResolverConfig(hidden_dim=16, layer_count=1, head_count=2, enriched_inputs=True))
+    fresh_logits = fresh(inputs_hard.amplitudes, inputs_hard.dib_weights)
+    probe_ce(fresh_logits, code).backward()
+    assert fresh.bucket.weight.grad is not None and fresh.bucket.weight.grad.abs().sum() > 0
+    assert fresh.rich_features[-1].weight.grad is not None and fresh.rich_features[-1].weight.grad.abs().sum() > 0
 
     # Zero amplitudes stay finite with finite gradients.
     zeros = torch.zeros(2, geom.bucket_count, requires_grad=True)

@@ -54,6 +54,10 @@ class Resolver(nn.Module):
                 nn.GELU(),
                 nn.Linear(hidden, hidden),
             )
+            # Zero-init residual additions so step 0 preserves baseline source_lane alignment.
+            nn.init.zeros_(self.bucket.weight)
+            nn.init.zeros_(self.rich_features[-1].weight)
+            nn.init.zeros_(self.rich_features[-1].bias)
         self.blocks = nn.ModuleList(TransformerBlock(hidden, config.head_count) for _ in range(config.layer_count))
         self.output_norm = nn.LayerNorm(hidden)
         self.output = nn.Linear(hidden, geometry.probe_count)
@@ -67,8 +71,17 @@ class Resolver(nn.Module):
         normed_f: Float[torch.Tensor, "batch c"],
         dib_weights: Float[torch.Tensor, "batch c k"],
     ) -> Float[torch.Tensor, "batch c 10"]:
-        """Smooth fp32 features derived solely from ``(amplitudes, dib_weights)``."""
-        w_f = dib_weights.float()
+        """Detached fp32 features derived solely from ``(amplitudes, dib_weights)``.
+
+        Detached from ``(amplitudes, dib_weights)`` so ``resolver_through`` keeps
+        clean linear input gradients into the Energizer while ``res_ce`` still trains
+        ``self.rich_features`` on the exact forward features.
+        """
+        amp_f = amp_f.detach()
+        a_sq = a_sq.detach()
+        rms = rms.detach()
+        normed_f = normed_f.detach()
+        w_f = dib_weights.detach().float()
         batch, bucket_count = amp_f.shape
         src_idx = self.source_lanes.reshape(1, -1).expand(batch, -1)
 

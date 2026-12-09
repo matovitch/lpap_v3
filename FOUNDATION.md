@@ -56,9 +56,11 @@ while keeping the **forward** pass strictly exact:
 - **Resolver (`Resolver`):** maps transmitted code `(a, w)` to probe logits
   `ℓ_p ∈ ℝ^{B×C×P}` using a Transformer over per-bucket tokens derived strictly
   from `(a, w)` (source-lane + DIB embeddings, and when `enriched_inputs = true`,
-  explicit bucket embeddings plus smooth log-amplitude, eviction-floor &
-  geometric-mean margins, same-lane occupancy `occ_b` / `1 / occ_b`, and both
-  magnitude and signed same-lane contrast features).
+  zero-initialized explicit bucket embeddings plus a zero-initialized residual
+  MLP over detached log-amplitude, eviction-floor & geometric-mean margins,
+  same-lane occupancy `occ_b` / `1 / occ_b`, and magnitude/signed same-lane
+  contrast features — detached so `resolver_through` keeps clean linear input
+  gradients into `e` while `res_ce` trains the enriched projections normally).
 - When computing the reconstruction path `L_rec`, both `surrogate` and
   `resolver` are evaluated via `torch.func.functional_call` with **detached
   parameters** (`surrogate_through`, `resolver_through`): gradients flow *through*

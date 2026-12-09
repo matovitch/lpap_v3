@@ -315,7 +315,7 @@ def run_phase3b(device, images_path, mo, phase3b_button, progress_view, root, st
 
     p3b_result = phase3b.train(
         root,
-        run="phase3b-enriched-scratch-3e5",
+        run="phase3b-enriched-v2-scratch-3e5",
         from_scratch=True,
         overrides={
             "learning_rate": 3e-5,
@@ -326,7 +326,7 @@ def run_phase3b(device, images_path, mo, phase3b_button, progress_view, root, st
         },
         upload=store.remote,
         images_path=images_path,
-        progress=progress_view("phase3b-enriched-scratch-3e5"),
+        progress=progress_view("phase3b-enriched-v2-scratch-3e5"),
         device=device,
     )
     p3b_result
