@@ -1718,3 +1718,1139 @@ def plot_single_image_deep_dive(
 
     fig.subplots_adjust(left=0.055, right=0.98, top=0.90, bottom=0.08)
     return fig
+
+
+# ---------------------------------------------------------------------------
+# Resolver error anatomy, lane geometry co-adaptation, and Sudoku headroom
+# ---------------------------------------------------------------------------
+
+
+RESOLVER_ERROR_CATEGORIES: tuple[tuple[str, str, str], ...] = (
+    ("occ1", "occ=1 singleton", "#d73027"),
+    ("occ2_third_probe", "occ=2 3rd probe", "#fc8d59"),
+    ("occ2_pigeonhole", "occ=2 pigeonhole", "#fee090"),
+    ("occ2_swap_opp", "occ=2 opp-sign swap", "#762a83"),
+    ("occ2_swap_same", "occ=2 same-sign swap", "#4575b4"),
+    ("occ3plus", "occ≥3 collision", "#999999"),
+)
+
+
+@dataclass(frozen=True)
+class ErrorCategoryStats:
+    key: str
+    label: str
+    lane_events: int
+    naive_a2_share: float
+    true_e2_share: float
+    true_e2_mean: float
+    e2_to_a2_ratio: float
+
+
+@dataclass(frozen=True)
+class TopErrorLane:
+    lane: int
+    true_e2_share: float
+    naive_a2_share: float
+    error_events: int
+    top_slots: tuple[int, ...]
+    top_ranks: tuple[int, ...]
+    top_pair_corr: float | None
+
+
+@dataclass(frozen=True)
+class TierResolverAudit:
+    name: str
+    bucket_count: int
+    probe_count: int
+    total_buckets: int
+    error_buckets: int
+    hard_energy_mse: float
+    soft_energy_mse: float
+    naive_a2_mse: float
+    categories: tuple[ErrorCategoryStats, ...]
+    tier_median_abs: float
+    occ1_total: int
+    occ1_errors: int
+    occ1_err_median_abs: float
+    occ1_err_p90_abs: float
+    occ1_err_max_abs: float
+    occ1_true_median_rank: float
+    occ1_pred_median_rank: float
+    occ1_pred_top_quarter_share: float
+    top_lanes: tuple[TopErrorLane, ...]
+    top10_lane_e2_share: float
+    worst_val_indices: tuple[int, ...]
+
+    def category(self, key: str) -> ErrorCategoryStats:
+        for item in self.categories:
+            if item.key == key:
+                return item
+        raise KeyError(key)
+
+
+@dataclass(frozen=True)
+class ResolverAudit:
+    run: str
+    n_eval: int
+    tiers: tuple[TierResolverAudit, ...]
+
+    def tier(self, name: str) -> TierResolverAudit:
+        for item in self.tiers:
+            if item.name == name:
+                return item
+        raise KeyError(name)
+
+
+@dataclass(frozen=True)
+class TierLaneGeometryAudit:
+    name: str
+    bucket_count: int
+    probe_count: int
+    top_m_collisions: tuple[tuple[int, int, float], ...]  # (M, actual_pairs, expected_random_pairs)
+    collision_score_ratio: float
+    collision_score_pct: float
+    same_lane_top_corr: float
+    same_lane_top_abs_corr: float
+    same_lane_top_pair_count: int
+    same_lane_all_corr: float
+    cross_tier_shared_top_pairs: int
+
+
+@dataclass(frozen=True)
+class LaneGeometryAudit:
+    run: str
+    n_eval: int
+    top_k: int
+    global_top_corr: float
+    global_top_abs_corr: float
+    n_null_perms: int
+    tiers: tuple[TierLaneGeometryAudit, ...]
+
+    def tier(self, name: str) -> TierLaneGeometryAudit:
+        for item in self.tiers:
+            if item.name == name:
+                return item
+        raise KeyError(name)
+
+
+@dataclass(frozen=True)
+class TierSudokuAudit:
+    name: str
+    resolver_occ1_acc: float
+    linear_occ1_acc: float
+    linear_rescue_occ1: float | None
+    occ1_fail_checked: int
+    linear_rescue_occ2_same: float | None
+    occ2_same_checked: int
+    linear_rescue_occ2_opp: float | None
+    occ2_opp_checked: int
+
+
+@dataclass(frozen=True)
+class SudokuAudit:
+    run: str
+    n_eval: int
+    n_train: int
+    r2_bands: tuple[tuple[str, float], ...]
+    mean_r2: float
+    tiers: tuple[TierSudokuAudit, ...]
+
+    def tier(self, name: str) -> TierSudokuAudit:
+        for item in self.tiers:
+            if item.name == name:
+                return item
+        raise KeyError(name)
+
+
+@dataclass(frozen=True)
+class ResolverDiagnostics:
+    errors: ResolverAudit
+    geometry: LaneGeometryAudit
+    sudoku: SudokuAudit
+
+
+@torch.no_grad()
+def _collect_energies(
+    loaded: LoadedRun,
+    ds: ImageSet,
+    indices: torch.Tensor,
+    *,
+    batch_size: int = 256,
+) -> torch.Tensor:
+    """Compute float32 energies on CPU for ``indices``."""
+    chunks = [loaded.energize(ds.batch(chunk)).float().cpu() for chunk in indices.split(batch_size)]
+    return torch.cat(chunks, dim=0)
+
+
+def _standardized_corr(e_mat: torch.Tensor, cols: torch.Tensor | None = None) -> torch.Tensor:
+    """Compute pairwise Pearson correlation matrix for selected (or all) columns of ``e_mat``."""
+    sub = e_mat[:, cols] if cols is not None else e_mat
+    centered = sub - sub.mean(dim=0, keepdim=True)
+    std = centered.std(dim=0, keepdim=True).clamp_min(1e-8)
+    normed = centered / std
+    denom = max(sub.shape[0] - 1, 1)
+    return (normed.T @ normed) / float(denom)
+
+
+def _lane_collision_score(rms_sq_f64: torch.Tensor, table: torch.Tensor) -> float:
+    """Compute ``sum_{lanes} sum_{p<q} rms^2[lane, p] * rms^2[lane, q]``."""
+    vals = rms_sq_f64[table]
+    lane_sum = vals.sum(dim=1)
+    lane_sq_sum = vals.square().sum(dim=1)
+    return float((0.5 * (lane_sum.square() - lane_sq_sum)).sum().item())
+
+
+def _get_lane_predictor(
+    lane_id: int,
+    *,
+    lt_cpu: torch.Tensor,
+    prec: torch.Tensor,
+    mu_tr: torch.Tensor,
+    cache: dict[int, tuple[torch.Tensor, torch.Tensor]],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if lane_id not in cache:
+        sites = lt_cpu[lane_id]
+        p_aa = prec[sites][:, sites]
+        p_ab = prec[sites].clone()
+        p_ab[:, sites] = 0.0
+        w_l = -torch.linalg.solve(p_aa, p_ab)
+        cache[lane_id] = (w_l, mu_tr[0, sites])
+    return cache[lane_id]
+
+
+def _eval_sudoku_occ1(
+    b_idx: torch.Tensor,
+    s_idx: torch.Tensor,
+    *,
+    lanes: torch.Tensor,
+    amps: torch.Tensor,
+    true_p: torch.Tensor,
+    x_va: torch.Tensor,
+    lt_cpu: torch.Tensor,
+    prec: torch.Tensor,
+    mu_tr: torch.Tensor,
+    cache: dict[int, tuple[torch.Tensor, torch.Tensor]],
+) -> float:
+    if b_idx.numel() == 0:
+        return 0.0
+    l_vals = lanes[b_idx, s_idx]
+    correct = 0
+    for lane_id in torch.unique(l_vals).tolist():
+        sel = l_vals == lane_id
+        bi = b_idx[sel]
+        si = s_idx[sel]
+        w_l, mu_l = _get_lane_predictor(lane_id, lt_cpu=lt_cpu, prec=prec, mu_tr=mu_tr, cache=cache)
+        pred_lane = x_va[bi] @ w_l.T + mu_l.unsqueeze(0)
+        obs = amps[bi, si].unsqueeze(1)
+        best_p = (pred_lane - obs).square().argmin(dim=-1)
+        correct += int((best_p == true_p[bi, si]).sum().item())
+    return correct / float(b_idx.numel())
+
+
+def _eval_sudoku_swaps(
+    mask: torch.Tensor,
+    *,
+    b0: torch.Tensor,
+    l0: torch.Tensor,
+    t0: torch.Tensor,
+    t1: torch.Tensor,
+    a0: torch.Tensor,
+    a1: torch.Tensor,
+    x_va: torch.Tensor,
+    lt_cpu: torch.Tensor,
+    prec: torch.Tensor,
+    mu_tr: torch.Tensor,
+    cache: dict[int, tuple[torch.Tensor, torch.Tensor]],
+    max_samples: int,
+    gen: torch.Generator,
+) -> tuple[float | None, int]:
+    idx = torch.nonzero(mask, as_tuple=False).flatten()
+    if idx.numel() == 0:
+        return None, 0
+    if idx.numel() > max_samples:
+        idx = idx[torch.randperm(idx.numel(), generator=gen)[:max_samples]]
+    sb, sl = b0[idx], l0[idx]
+    st0, st1 = t0[idx], t1[idx]
+    sa0, sa1 = a0[idx], a1[idx]
+    rescued = 0
+    for lane_id in torch.unique(sl).tolist():
+        sel = sl == lane_id
+        w_l, mu_l = _get_lane_predictor(lane_id, lt_cpu=lt_cpu, prec=prec, mu_tr=mu_tr, cache=cache)
+        pred_lane = x_va[sb[sel]] @ w_l.T + mu_l.unsqueeze(0)
+        row_ar = torch.arange(pred_lane.shape[0])
+        e0 = pred_lane[row_ar, st0[sel]]
+        e1 = pred_lane[row_ar, st1[sel]]
+        # Unswapped cost < swapped cost iff (a0 - a1) * (e0 - e1) > 0
+        rescued += int((((sa0[sel] - sa1[sel]) * (e0 - e1)) > 0.0).sum().item())
+    return rescued / float(idx.numel()), int(idx.numel())
+
+
+@torch.no_grad()
+def audit_resolver_errors(
+    loaded: LoadedRun,
+    ds: ImageSet,
+    *,
+    n_eval: int = 2048,
+    batch_size: int = 256,
+    energies: torch.Tensor | None = None,
+) -> ResolverAudit:
+    """Decompose true energy MSE ``||dec_e - oracle_e||^2`` and naive ``a^2`` by lane collision category."""
+    if not loaded.has_codec or loaded.resolvers is None:
+        raise RuntimeError(f"run {loaded.run!r} requires full codec weights for resolver audit")
+
+    e_val = (
+        energies.float().cpu()
+        if energies is not None
+        else _collect_energies(loaded, ds, ds.validation[:n_eval], batch_size=batch_size)
+    )
+    n_samples, d_dim = e_val.shape
+    rms = e_val.square().mean(dim=0).sqrt()
+    order = torch.argsort(rms, descending=True)
+    rank = torch.empty_like(order)
+    rank[order] = torch.arange(d_dim)
+
+    corr_full = _standardized_corr(e_val)
+    top_quarter = max(1, d_dim // 4)
+    tiers_out: list[TierResolverAudit] = []
+
+    for spec in loaded.lossy_specs:
+        geom = loaded.geometries[spec.name]
+        c_cnt, p_cnt = geom.bucket_count, geom.probe_count
+        resolver = loaded.resolvers[spec.name]
+        lt_dev = geom.lane_table
+        lt_cpu = lt_dev.cpu()
+
+        cat_events = {key: 0 for key, _, _ in RESOLVER_ERROR_CATEGORIES}
+        cat_e2 = {key: 0.0 for key, _, _ in RESOLVER_ERROR_CATEGORIES}
+        cat_a2 = {key: 0.0 for key, _, _ in RESOLVER_ERROR_CATEGORIES}
+
+        lane_e2_total = torch.zeros(c_cnt, dtype=torch.float64)
+        lane_a2_total = torch.zeros(c_cnt, dtype=torch.float64)
+        lane_err_events = torch.zeros(c_cnt, dtype=torch.long)
+
+        per_img_hard_e2 = torch.zeros(n_samples, dtype=torch.float64)
+        hard_e2_sum = 0.0
+        soft_e2_sum = 0.0
+        naive_a2_sum = 0.0
+        err_buckets_total = 0
+
+        tier_abs_chunks: list[torch.Tensor] = []
+        occ1_total = 0
+        occ1_abs_chunks: list[torch.Tensor] = []
+        occ1_true_ranks: list[torch.Tensor] = []
+        occ1_pred_ranks: list[torch.Tensor] = []
+
+        buckets_idx = torch.arange(c_cnt, device=loaded.device).unsqueeze(0)
+
+        for start in range(0, n_samples, batch_size):
+            end = min(start + batch_size, n_samples)
+            eb = e_val[start:end].to(loaded.device)
+            bsz = eb.shape[0]
+            code = exact_code(eb, geom)
+            inputs = frontend(geom.fold(eb), code, geom, logits=None)
+            with autocast(loaded.device):
+                p_logits = resolver(inputs.amplitudes, inputs.dib_weights)
+                dec_soft = decoded_energy(inputs, p_logits, geom)
+
+            pred_p = p_logits.float().argmax(dim=-1)
+            lanes = (buckets_idx - code.dibs) % c_cnt
+            pred_sources = lt_dev[lanes, pred_p]
+
+            oracle_e = eb.new_zeros(bsz, d_dim).scatter_add(1, code.sources, code.amplitudes)
+            dec_hard = eb.new_zeros(bsz, d_dim).scatter_add(1, pred_sources, code.amplitudes)
+
+            diff_hard_sq = (dec_hard - oracle_e).square()
+            diff_soft_sq = (dec_soft.float() - oracle_e).square()
+            hard_e2_sum += float(diff_hard_sq.sum().item())
+            soft_e2_sum += float(diff_soft_sq.sum().item())
+            per_img_hard_e2[start:end] = diff_hard_sq.sum(dim=-1).to(torch.float64).cpu()
+
+            # Per-(image, lane) exact hard energy error & naive a^2 error (disjoint lane partition).
+            lane_e2 = diff_hard_sq[:, lt_dev].sum(dim=-1)  # (bsz, C)
+            wrong = pred_p != code.probes
+            err_buckets_total += int(wrong.sum().item())
+            amps_sq = code.amplitudes.square()
+            naive_a2_sum += float((amps_sq * wrong.float()).sum().item())
+
+            lane_a2 = eb.new_zeros(bsz, c_cnt).scatter_add_(1, lanes, amps_sq * wrong.float())
+            lane_wrong_cnt = torch.zeros(bsz, c_cnt, device=loaded.device, dtype=torch.long)
+            lane_wrong_cnt.scatter_add_(1, lanes, wrong.long())
+            occ_lane = torch.zeros(bsz, c_cnt, device=loaded.device, dtype=torch.long)
+            occ_lane.scatter_add_(1, lanes, torch.ones_like(lanes))
+
+            lane_has_err = lane_wrong_cnt > 0
+            lane_e2_total += lane_e2.to(torch.float64).sum(dim=0).cpu()
+            lane_a2_total += lane_a2.to(torch.float64).sum(dim=0).cpu()
+            lane_err_events += lane_has_err.long().sum(dim=0).cpu()
+
+            # Category 1: occ == 1
+            m_occ1_err = (occ_lane == 1) & lane_has_err
+            cat_events["occ1"] += int(m_occ1_err.sum().item())
+            cat_e2["occ1"] += float(lane_e2[m_occ1_err].sum().item())
+            cat_a2["occ1"] += float(lane_a2[m_occ1_err].sum().item())
+
+            # occ == 1 amplitude & rank diagnostics
+            occ_b = occ_lane.gather(1, lanes)
+            occ1_total += int((occ_b == 1).sum().item())
+            tier_abs_chunks.append(code.amplitudes.abs().cpu())
+            occ1_wrong_b = (occ_b == 1) & wrong
+            if occ1_wrong_b.any():
+                occ1_abs_chunks.append(code.amplitudes.abs()[occ1_wrong_b].cpu())
+                occ1_true_ranks.append(rank[code.sources[occ1_wrong_b].cpu()])
+                occ1_pred_ranks.append(rank[pred_sources[occ1_wrong_b].cpu()])
+
+            # Category 6: occ >= 3
+            m_occ3_err = (occ_lane >= 3) & lane_has_err
+            cat_events["occ3plus"] += int(m_occ3_err.sum().item())
+            cat_e2["occ3plus"] += float(lane_e2[m_occ3_err].sum().item())
+            cat_a2["occ3plus"] += float(lane_a2[m_occ3_err].sum().item())
+
+            # Categories 2..5: occ == 2 (vectorized pairing via sorted (batch_idx * C + lane))
+            occ2_err_b = (occ_b == 2) & lane_has_err.gather(1, lanes)
+            if occ2_err_b.any():
+                bi, si = torch.nonzero(occ2_err_b, as_tuple=True)
+                li = lanes[bi, si]
+                keys = bi * c_cnt + li
+                perm = torch.argsort(keys)
+                bi, si, li = bi[perm], si[perm], li[perm]
+                b0, s0, l0 = bi[0::2], si[0::2], li[0::2]
+                s1 = si[1::2]
+
+                t0, t1 = code.probes[b0, s0], code.probes[b0, s1]
+                p0, p1 = pred_p[b0, s0], pred_p[b0, s1]
+                a0, a1 = code.amplitudes[b0, s0], code.amplitudes[b0, s1]
+                e2_pair = lane_e2[b0, l0]
+                a2_pair = lane_a2[b0, l0]
+
+                is_swap = (p0 == t1) & (p1 == t0)
+                is_same_sign = (a0 * a1) >= 0.0
+                m_swap_same = is_swap & is_same_sign
+                m_swap_opp = is_swap & (~is_same_sign)
+                m_pigeon = (~is_swap) & (p0 == p1)
+                m_third = (~is_swap) & (~m_pigeon)
+
+                for key, mask in (
+                    ("occ2_swap_same", m_swap_same),
+                    ("occ2_swap_opp", m_swap_opp),
+                    ("occ2_pigeonhole", m_pigeon),
+                    ("occ2_third_probe", m_third),
+                ):
+                    if mask.any():
+                        cat_events[key] += int(mask.sum().item())
+                        cat_e2[key] += float(e2_pair[mask].sum().item())
+                        cat_a2[key] += float(a2_pair[mask].sum().item())
+
+        denom_nd = float(n_samples * d_dim)
+        cats: list[ErrorCategoryStats] = []
+        for key, label, _ in RESOLVER_ERROR_CATEGORIES:
+            e2 = cat_e2[key]
+            a2 = cat_a2[key]
+            cats.append(
+                ErrorCategoryStats(
+                    key=key,
+                    label=label,
+                    lane_events=cat_events[key],
+                    naive_a2_share=a2 / naive_a2_sum if naive_a2_sum > 0.0 else 0.0,
+                    true_e2_share=e2 / hard_e2_sum if hard_e2_sum > 0.0 else 0.0,
+                    true_e2_mean=e2 / denom_nd,
+                    e2_to_a2_ratio=e2 / a2 if a2 > 0.0 else 0.0,
+                )
+            )
+
+        tier_abs_all = torch.cat(tier_abs_chunks)
+        tier_median_abs = float(tier_abs_all.median().item())
+        if occ1_abs_chunks:
+            occ1_abs = torch.cat(occ1_abs_chunks)
+            occ1_tr = torch.cat(occ1_true_ranks)
+            occ1_pr = torch.cat(occ1_pred_ranks)
+            occ1_med_abs = float(occ1_abs.median().item())
+            occ1_p90_abs = float(torch.quantile(occ1_abs, 0.9).item())
+            occ1_max_abs = float(occ1_abs.max().item())
+            occ1_true_med_rk = float(occ1_tr.float().median().item())
+            occ1_pred_med_rk = float(occ1_pr.float().median().item())
+            occ1_pred_topq = float((occ1_pr < top_quarter).float().mean().item())
+        else:
+            occ1_med_abs = occ1_p90_abs = occ1_max_abs = 0.0
+            occ1_true_med_rk = occ1_pred_med_rk = occ1_pred_topq = 0.0
+
+        # Top error lanes by true hard energy MSE
+        top_k_lanes = min(10, c_cnt)
+        lane_order = torch.argsort(lane_e2_total, descending=True)
+        top_lanes: list[TopErrorLane] = []
+        for l_idx in lane_order[:top_k_lanes].tolist():
+            slots_in_lane = lt_cpu[l_idx]
+            slot_rms_vals = rms[slots_in_lane]
+            top_local = torch.argsort(slot_rms_vals, descending=True)[: min(2, p_cnt)]
+            top_slots = tuple(int(slots_in_lane[j].item()) for j in top_local)
+            top_ranks = tuple(int(rank[s].item()) for s in top_slots)
+            pair_corr = float(corr_full[top_slots[0], top_slots[1]].item()) if len(top_slots) >= 2 else None
+            top_lanes.append(
+                TopErrorLane(
+                    lane=l_idx,
+                    true_e2_share=float(lane_e2_total[l_idx].item()) / hard_e2_sum if hard_e2_sum > 0.0 else 0.0,
+                    naive_a2_share=float(lane_a2_total[l_idx].item()) / naive_a2_sum if naive_a2_sum > 0.0 else 0.0,
+                    error_events=int(lane_err_events[l_idx].item()),
+                    top_slots=top_slots,
+                    top_ranks=top_ranks,
+                    top_pair_corr=pair_corr,
+                )
+            )
+        top10_share = (
+            float(lane_e2_total[lane_order[:top_k_lanes]].sum().item()) / hard_e2_sum if hard_e2_sum > 0.0 else 0.0
+        )
+        worst_idx = tuple(int(i) for i in torch.argsort(per_img_hard_e2, descending=True)[: min(8, n_samples)].tolist())
+
+        tiers_out.append(
+            TierResolverAudit(
+                name=spec.name,
+                bucket_count=c_cnt,
+                probe_count=p_cnt,
+                total_buckets=n_samples * c_cnt,
+                error_buckets=err_buckets_total,
+                hard_energy_mse=hard_e2_sum / denom_nd,
+                soft_energy_mse=soft_e2_sum / denom_nd,
+                naive_a2_mse=naive_a2_sum / denom_nd,
+                categories=tuple(cats),
+                tier_median_abs=tier_median_abs,
+                occ1_total=occ1_total,
+                occ1_errors=cat_events["occ1"],
+                occ1_err_median_abs=occ1_med_abs,
+                occ1_err_p90_abs=occ1_p90_abs,
+                occ1_err_max_abs=occ1_max_abs,
+                occ1_true_median_rank=occ1_true_med_rk,
+                occ1_pred_median_rank=occ1_pred_med_rk,
+                occ1_pred_top_quarter_share=occ1_pred_topq,
+                top_lanes=tuple(top_lanes),
+                top10_lane_e2_share=top10_share,
+                worst_val_indices=worst_idx,
+            )
+        )
+
+    return ResolverAudit(run=loaded.run, n_eval=n_samples, tiers=tuple(tiers_out))
+
+
+@torch.no_grad()
+def audit_lane_geometry(
+    loaded: LoadedRun,
+    ds: ImageSet,
+    *,
+    n_eval: int = 2048,
+    batch_size: int = 256,
+    n_null_perms: int = 200,
+    seed: int = 0,
+    energies: torch.Tensor | None = None,
+) -> LaneGeometryAudit:
+    """Audit Energizer/permutation co-adaptation: top-RMS collision avoidance, same-lane correlation, cross-tier overlap."""
+    if not loaded.can_energize:
+        raise RuntimeError(f"run {loaded.run!r} cannot produce energies for lane geometry audit")
+
+    e_val = (
+        energies.float().cpu()
+        if energies is not None
+        else _collect_energies(loaded, ds, ds.validation[:n_eval], batch_size=batch_size)
+    )
+    n_samples, d_dim = e_val.shape
+    rms_sq = e_val.square().mean(dim=0)  # (D,)
+    order = torch.argsort(rms_sq, descending=True)
+
+    top_k = min(128, d_dim)
+    top_slots = order[:top_k]
+    corr_full = _standardized_corr(e_val)
+    corr_top = corr_full[top_slots][:, top_slots]
+    triu_i, triu_j = torch.triu_indices(top_k, top_k, offset=1)
+    global_top_corr = float(corr_top[triu_i, triu_j].mean().item()) if triu_i.numel() else 0.0
+    global_top_abs_corr = float(corr_top[triu_i, triu_j].abs().mean().item()) if triu_i.numel() else 0.0
+
+    # Precompute same-lane top-K pair sets per tier for cross-tier overlap checks.
+    lossy = loaded.lossy_specs
+    tier_lane_of: dict[str, torch.Tensor] = {}
+    tier_top_pairs: dict[str, set[tuple[int, int]]] = {}
+    for spec in lossy:
+        lt = loaded.geometries[spec.name].lane_table.cpu()  # (C, P)
+        lane_of = torch.empty(d_dim, dtype=torch.long)
+        lane_of[lt.flatten()] = torch.arange(spec.bucket_count).repeat_interleave(lt.shape[1])
+        tier_lane_of[spec.name] = lane_of
+
+        top_lanes = lane_of[top_slots]
+        same_top = top_lanes[triu_i] == top_lanes[triu_j]
+        pairs = set()
+        for a, b in zip(triu_i[same_top].tolist(), triu_j[same_top].tolist(), strict=True):
+            sa, sb = int(top_slots[a].item()), int(top_slots[b].item())
+            pairs.add((sa, sb) if sa < sb else (sb, sa))
+        tier_top_pairs[spec.name] = pairs
+
+    m_candidates = tuple(dict.fromkeys(min(m, d_dim) for m in (32, 64, 128) if m <= d_dim or m == 32))
+    gen = torch.Generator().manual_seed(seed)
+    rms_sq_f64 = rms_sq.to(torch.float64)
+
+    tiers_out: list[TierLaneGeometryAudit] = []
+    for spec in lossy:
+        geom = loaded.geometries[spec.name]
+        c_cnt, p_cnt = geom.bucket_count, geom.probe_count
+        lt = geom.lane_table.cpu()
+        lane_of = tier_lane_of[spec.name]
+
+        # Top-M colliding pairs vs analytical random expectation: C(M,2) * (P-1) / (D-1)
+        m_stats: list[tuple[int, int, float]] = []
+        for m in m_candidates:
+            m_lanes = lane_of[order[:m]]
+            counts = torch.bincount(m_lanes, minlength=c_cnt)
+            actual_pairs = int((counts * (counts - 1) // 2).sum().item())
+            expected = (m * (m - 1) / 2.0) * (p_cnt - 1) / max(d_dim - 1, 1)
+            m_stats.append((m, actual_pairs, float(expected)))
+
+        # Energy-weighted collision score: sum_{lanes} 0.5 * ((sum rms_i^2)^2 - sum rms_i^4)
+        actual_score = _lane_collision_score(rms_sq_f64, lt)
+        null_scores = np.empty(max(1, n_null_perms), dtype=np.float64)
+        for k_idx in range(null_scores.size):
+            perm = torch.randperm(d_dim, generator=gen).reshape(c_cnt, p_cnt)
+            null_scores[k_idx] = _lane_collision_score(rms_sq_f64, perm)
+        null_mean = float(null_scores.mean())
+        score_ratio = actual_score / null_mean if null_mean > 0.0 else 1.0
+        score_pct = float((null_scores <= actual_score).mean() * 100.0)
+
+        # Same-lane correlation among top-K pairs
+        top_lanes = lane_of[top_slots]
+        same_top = top_lanes[triu_i] == top_lanes[triu_j]
+        if same_top.any():
+            vals_top = corr_top[triu_i[same_top], triu_j[same_top]]
+            same_top_corr = float(vals_top.mean().item())
+            same_top_abs = float(vals_top.abs().mean().item())
+            same_top_cnt = int(same_top.sum().item())
+        else:
+            same_top_corr = same_top_abs = 0.0
+            same_top_cnt = 0
+
+        # Same-lane correlation across all C * C(P, 2) pairs
+        if p_cnt >= 2:
+            pi, pj = torch.triu_indices(p_cnt, p_cnt, offset=1)
+            all_same_vals = corr_full[lt[:, pi], lt[:, pj]]
+            same_all_corr = float(all_same_vals.mean().item())
+        else:
+            same_all_corr = 0.0
+
+        # Cross-tier shared top-K pairs
+        other_pairs: set[tuple[int, int]] = set()
+        for other_spec in lossy:
+            if other_spec.name != spec.name:
+                other_pairs |= tier_top_pairs[other_spec.name]
+        shared = len(tier_top_pairs[spec.name] & other_pairs)
+
+        tiers_out.append(
+            TierLaneGeometryAudit(
+                name=spec.name,
+                bucket_count=c_cnt,
+                probe_count=p_cnt,
+                top_m_collisions=tuple(m_stats),
+                collision_score_ratio=score_ratio,
+                collision_score_pct=score_pct,
+                same_lane_top_corr=same_top_corr,
+                same_lane_top_abs_corr=same_top_abs,
+                same_lane_top_pair_count=same_top_cnt,
+                same_lane_all_corr=same_all_corr,
+                cross_tier_shared_top_pairs=shared,
+            )
+        )
+
+    return LaneGeometryAudit(
+        run=loaded.run,
+        n_eval=n_samples,
+        top_k=top_k,
+        global_top_corr=global_top_corr,
+        global_top_abs_corr=global_top_abs_corr,
+        n_null_perms=n_null_perms,
+        tiers=tuple(tiers_out),
+    )
+
+
+@torch.no_grad()
+def audit_sudoku_headroom(
+    loaded: LoadedRun,
+    ds: ImageSet,
+    *,
+    n_eval: int = 2048,
+    n_train: int = 4096,
+    batch_size: int = 256,
+    ridge: float = 1e-3,
+    max_samples: int = 1000,
+    seed: int = 0,
+    energies: torch.Tensor | None = None,
+) -> SudokuAudit:
+    """Fit a regularized linear precision matrix on train energies and test lane-masked Sudoku recovery."""
+    if not loaded.has_codec or loaded.resolvers is None:
+        raise RuntimeError(f"run {loaded.run!r} requires full codec weights for Sudoku headroom audit")
+
+    e_val = (
+        energies.float().cpu()
+        if energies is not None
+        else _collect_energies(loaded, ds, ds.validation[:n_eval], batch_size=batch_size)
+    )
+    n_tr_eff = min(n_train, int(ds.train.numel()))
+    e_tr = _collect_energies(loaded, ds, ds.train[:n_tr_eff], batch_size=batch_size)
+
+    n_samples, d_dim = e_val.shape
+    mu_tr = e_tr.mean(dim=0, keepdim=True)
+    x_tr = (e_tr - mu_tr).to(torch.float64)
+    x_va = (e_val - mu_tr).to(torch.float32)
+
+    cov = (x_tr.T @ x_tr) / float(max(n_tr_eff - 1, 1))
+    prec = torch.linalg.inv(cov + ridge * torch.eye(d_dim, dtype=torch.float64)).to(torch.float32)
+
+    # Leave-one-out linear R^2 per coordinate on val energies.
+    px = x_va @ prec.T
+    e_hat = x_va - px / prec.diag().clamp_min(1e-8).unsqueeze(0) + mu_tr
+    var_va = e_val.var(dim=0).clamp_min(1e-12)
+    r2_per_slot = 1.0 - (e_val - e_hat).square().mean(dim=0) / var_va
+
+    rms = e_val.square().mean(dim=0).sqrt()
+    order = torch.argsort(rms, descending=True)
+    b1, b2, b3 = max(1, d_dim // 8), max(2, d_dim // 4), max(3, d_dim // 2)
+    band_edges = [(0, b1), (b1, b2), (b2, b3), (b3, d_dim)]
+    r2_bands = tuple((f"{lo}–{hi}", float(r2_per_slot[order[lo:hi]].mean().item())) for lo, hi in band_edges if lo < hi)
+    mean_r2 = float(r2_per_slot.mean().item())
+
+    gen = torch.Generator().manual_seed(seed)
+    tiers_out: list[TierSudokuAudit] = []
+
+    for spec in loaded.lossy_specs:
+        geom = loaded.geometries[spec.name]
+        c_cnt = geom.bucket_count
+        resolver = loaded.resolvers[spec.name]
+        lt_cpu = geom.lane_table.cpu()
+        buckets_idx = torch.arange(c_cnt, device=loaded.device).unsqueeze(0)
+
+        all_amps: list[torch.Tensor] = []
+        all_true_p: list[torch.Tensor] = []
+        all_pred_p: list[torch.Tensor] = []
+        all_lanes: list[torch.Tensor] = []
+        all_occ: list[torch.Tensor] = []
+
+        for start in range(0, n_samples, batch_size):
+            end = min(start + batch_size, n_samples)
+            eb = e_val[start:end].to(loaded.device)
+            code = exact_code(eb, geom)
+            inputs = frontend(geom.fold(eb), code, geom, logits=None)
+            with autocast(loaded.device):
+                logits = resolver(inputs.amplitudes, inputs.dib_weights)
+            pred_p = logits.float().argmax(dim=-1)
+            lanes = (buckets_idx - code.dibs) % c_cnt
+            occ_lane = torch.zeros(eb.shape[0], c_cnt, device=loaded.device, dtype=torch.long)
+            occ_lane.scatter_add_(1, lanes, torch.ones_like(lanes))
+            occ_b = occ_lane.gather(1, lanes)
+
+            all_amps.append(code.amplitudes.cpu())
+            all_true_p.append(code.probes.cpu())
+            all_pred_p.append(pred_p.cpu())
+            all_lanes.append(lanes.cpu())
+            all_occ.append(occ_b.cpu())
+
+        amps = torch.cat(all_amps, dim=0)
+        true_p = torch.cat(all_true_p, dim=0)
+        pred_p = torch.cat(all_pred_p, dim=0)
+        lanes = torch.cat(all_lanes, dim=0)
+        occ = torch.cat(all_occ, dim=0)
+
+        # Cache exact zero-leakage lane-masked linear weights W_l: (P, D) per queried lane.
+        w_cache: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+
+        # occ = 1 overall accuracy & rescue on Resolver failures
+        occ1_mask = occ == 1
+        res_occ1_acc = float((pred_p[occ1_mask] == true_p[occ1_mask]).float().mean().item()) if occ1_mask.any() else 1.0
+        all_b, all_s = torch.nonzero(occ1_mask, as_tuple=True)
+        if all_b.numel() > max_samples:
+            pick = torch.randperm(all_b.numel(), generator=gen)[:max_samples]
+            all_b, all_s = all_b[pick], all_s[pick]
+        lin_occ1_acc = _eval_sudoku_occ1(
+            all_b,
+            all_s,
+            lanes=lanes,
+            amps=amps,
+            true_p=true_p,
+            x_va=x_va,
+            lt_cpu=lt_cpu,
+            prec=prec,
+            mu_tr=mu_tr,
+            cache=w_cache,
+        )
+
+        fail_b, fail_s = torch.nonzero(occ1_mask & (pred_p != true_p), as_tuple=True)
+        if fail_b.numel() > max_samples:
+            pick = torch.randperm(fail_b.numel(), generator=gen)[:max_samples]
+            fail_b, fail_s = fail_b[pick], fail_s[pick]
+        occ1_fail_n = int(fail_b.numel())
+        lin_rescue_occ1 = (
+            _eval_sudoku_occ1(
+                fail_b,
+                fail_s,
+                lanes=lanes,
+                amps=amps,
+                true_p=true_p,
+                x_va=x_va,
+                lt_cpu=lt_cpu,
+                prec=prec,
+                mu_tr=mu_tr,
+                cache=w_cache,
+            )
+            if occ1_fail_n > 0
+            else None
+        )
+
+        # occ = 2 swap rescue (same-sign and opposite-sign separately)
+        # Keep only lanes where BOTH occ==2 buckets were wrong (necessary for a swap)
+        lane_w = torch.zeros(n_samples, c_cnt, dtype=torch.long)
+        lane_w.scatter_add_(1, lanes, (pred_p != true_p).long())
+        occ2_both_err = (occ == 2) & (lane_w.gather(1, lanes) == 2)
+        swap_same_rescue: float | None = None
+        swap_opp_rescue: float | None = None
+        swap_same_n = 0
+        swap_opp_n = 0
+
+        if occ2_both_err.any():
+            bi, si = torch.nonzero(occ2_both_err, as_tuple=True)
+            li = lanes[bi, si]
+            perm = torch.argsort(bi * c_cnt + li)
+            bi, si, li = bi[perm], si[perm], li[perm]
+            b0, s0, l0 = bi[0::2], si[0::2], li[0::2]
+            s1 = si[1::2]
+            t0, t1 = true_p[b0, s0], true_p[b0, s1]
+            p0, p1 = pred_p[b0, s0], pred_p[b0, s1]
+            a0, a1 = amps[b0, s0], amps[b0, s1]
+            is_swap = (p0 == t1) & (p1 == t0)
+
+            same_sign = (a0 * a1) >= 0.0
+            swap_same_rescue, swap_same_n = _eval_sudoku_swaps(
+                is_swap & same_sign,
+                b0=b0,
+                l0=l0,
+                t0=t0,
+                t1=t1,
+                a0=a0,
+                a1=a1,
+                x_va=x_va,
+                lt_cpu=lt_cpu,
+                prec=prec,
+                mu_tr=mu_tr,
+                cache=w_cache,
+                max_samples=max_samples,
+                gen=gen,
+            )
+            swap_opp_rescue, swap_opp_n = _eval_sudoku_swaps(
+                is_swap & (~same_sign),
+                b0=b0,
+                l0=l0,
+                t0=t0,
+                t1=t1,
+                a0=a0,
+                a1=a1,
+                x_va=x_va,
+                lt_cpu=lt_cpu,
+                prec=prec,
+                mu_tr=mu_tr,
+                cache=w_cache,
+                max_samples=max_samples,
+                gen=gen,
+            )
+
+        tiers_out.append(
+            TierSudokuAudit(
+                name=spec.name,
+                resolver_occ1_acc=res_occ1_acc,
+                linear_occ1_acc=lin_occ1_acc,
+                linear_rescue_occ1=lin_rescue_occ1,
+                occ1_fail_checked=occ1_fail_n,
+                linear_rescue_occ2_same=swap_same_rescue,
+                occ2_same_checked=swap_same_n,
+                linear_rescue_occ2_opp=swap_opp_rescue,
+                occ2_opp_checked=swap_opp_n,
+            )
+        )
+
+    return SudokuAudit(
+        run=loaded.run,
+        n_eval=n_samples,
+        n_train=n_tr_eff,
+        r2_bands=r2_bands,
+        mean_r2=mean_r2,
+        tiers=tuple(tiers_out),
+    )
+
+
+@torch.no_grad()
+def run_resolver_diagnostics(
+    loaded: LoadedRun,
+    ds: ImageSet,
+    *,
+    n_eval: int = 2048,
+    n_train: int = 4096,
+    batch_size: int = 256,
+    n_null_perms: int = 200,
+) -> ResolverDiagnostics:
+    """Run error decomposition, lane geometry, and Sudoku headroom audits sharing one val energy pass."""
+    e_val = _collect_energies(loaded, ds, ds.validation[:n_eval], batch_size=batch_size)
+    errors = audit_resolver_errors(loaded, ds, n_eval=n_eval, batch_size=batch_size, energies=e_val)
+    geometry = audit_lane_geometry(
+        loaded, ds, n_eval=n_eval, batch_size=batch_size, n_null_perms=n_null_perms, energies=e_val
+    )
+    sudoku = audit_sudoku_headroom(loaded, ds, n_eval=n_eval, n_train=n_train, batch_size=batch_size, energies=e_val)
+    return ResolverDiagnostics(errors=errors, geometry=geometry, sudoku=sudoku)
+
+
+def plot_resolver_error_breakdown(
+    audit: ResolverAudit,
+    *,
+    compare: ResolverAudit | None = None,
+) -> Figure:
+    """3-panel Resolver error anatomy: naive a^2 vs true ||Δe||^2 share, absolute energy MSE, occ=1 prior bias."""
+    fig = _new_figure((16.2, 4.7), dpi=135)
+    title_cmp = f" vs {compare.run}" if compare is not None else ""
+    fig.suptitle(
+        f"{audit.run}{title_cmp} — Resolver Error Anatomy (val[:{audit.n_eval:,}])",
+        fontsize=12.5,
+        fontweight="bold",
+        y=0.98,
+    )
+    axes = fig.subplots(1, 3, gridspec_kw={"width_ratios": [1.35, 1.0, 1.05]})
+    tiers = audit.tiers
+    n_t = len(tiers)
+    tier_labels = [t.name.split("_")[0] for t in tiers]
+
+    # Panel 1: Stacked horizontal bars comparing Naive a^2 share vs True ||Δe||^2 share per tier
+    ax = axes[0]
+    y_positions: list[float] = []
+    y_labels: list[str] = []
+    bars_data: list[tuple[float, ...]] = []
+    for idx, t in enumerate(tiers):
+        base_y = (n_t - 1 - idx) * 2.5
+        y_positions.extend([base_y + 0.45, base_y - 0.45])
+        y_labels.extend([f"{t.name.split('_')[0]} naive a²", f"{t.name.split('_')[0]} true ‖Δe‖²"])
+        bars_data.append(tuple(c.naive_a2_share * 100.0 for c in t.categories))
+        bars_data.append(tuple(c.true_e2_share * 100.0 for c in t.categories))
+
+    lefts = np.zeros(len(y_positions), dtype=np.float64)
+    for cat_i, (_, cat_lbl, color) in enumerate(RESOLVER_ERROR_CATEGORIES):
+        widths = np.array([row[cat_i] for row in bars_data], dtype=np.float64)
+        ax.barh(y_positions, widths, left=lefts, height=0.72, color=color, edgecolor="white", lw=0.6, label=cat_lbl)
+        for row_i, w in enumerate(widths):
+            if w >= 9.0:
+                txt_col = "white" if color in ("#d73027", "#762a83", "#4575b4") else "#222222"
+                ax.text(
+                    lefts[row_i] + w / 2.0,
+                    y_positions[row_i],
+                    f"{w:.0f}%",
+                    ha="center",
+                    va="center",
+                    fontsize=7.2,
+                    fontweight="bold",
+                    color=txt_col,
+                )
+        lefts += widths
+
+    ax.set_yticks(y_positions)
+    ax.set_yticklabels(y_labels, fontsize=8.2)
+    ax.set_xlim(0, 100)
+    ax.set_xlabel("Share of Resolver error (%)")
+    ax.set_title("Naive a² vs True Energy ‖Δe‖² Share")
+    ax.grid(alpha=0.2, axis="x")
+    ax.legend(fontsize=7.0, loc="upper center", bbox_to_anchor=(0.5, -0.17), ncol=3, frameon=False)
+
+    # Panel 2: Absolute True Hard vs Soft Energy MSE (×1e-3) + optional comparison run
+    ax = axes[1]
+    x = np.arange(n_t)
+    w = 0.26 if compare is not None else 0.34
+    hard_vals = [t.hard_energy_mse * 1e3 for t in tiers]
+    soft_vals = [t.soft_energy_mse * 1e3 for t in tiers]
+    if compare is not None:
+        cmp_hard = []
+        for t in tiers:
+            try:
+                cmp_hard.append(compare.tier(t.name).hard_energy_mse * 1e3)
+            except KeyError:
+                cmp_hard.append(0.0)
+        b_cmp = ax.bar(
+            x - w, cmp_hard, width=w, color="#cccccc", edgecolor="#666666", lw=0.7, label=f"{compare.run} hard"
+        )
+        b_hard = ax.bar(x, hard_vals, width=w, color="#08519c", label=f"{audit.run} hard")
+        b_soft = ax.bar(x + w, soft_vals, width=w, color="#6baed6", label=f"{audit.run} soft")
+        for bars in (b_cmp, b_hard, b_soft):
+            for bar in bars:
+                h = bar.get_height()
+                if h > 0:
+                    ax.text(bar.get_x() + bar.get_width() / 2.0, h, f"{h:.2f}", ha="center", va="bottom", fontsize=7.0)
+    else:
+        b_hard = ax.bar(x - w / 2.0, hard_vals, width=w, color="#08519c", label="Hard argmax ‖Δe‖²")
+        b_soft = ax.bar(x + w / 2.0, soft_vals, width=w, color="#6baed6", label="Soft scatter ‖Δe‖²")
+        for bars in (b_hard, b_soft):
+            for bar in bars:
+                h = bar.get_height()
+                if h > 0:
+                    ax.text(bar.get_x() + bar.get_width() / 2.0, h, f"{h:.2f}", ha="center", va="bottom", fontsize=7.5)
+    ax.set_xticks(x)
+    ax.set_xticklabels(tier_labels)
+    ax.set_ylabel("Energy MSE ×1e-3")
+    max_mse_bar = max([*hard_vals, *soft_vals, *(cmp_hard if compare is not None else []), 1e-3])
+    ax.set_ylim(0, max_mse_bar * 1.22)
+    ax.set_title("True Resolver Energy MSE vs Oracle")
+    ax.grid(alpha=0.25, axis="y")
+    ax.legend(fontsize=7.5, loc="upper right")
+
+    # Panel 3: occ=1 prior-bias shift (true vs predicted median RMS rank + relative |a|)
+    ax = axes[2]
+    true_rk = [t.occ1_true_median_rank for t in tiers]
+    pred_rk = [t.occ1_pred_median_rank for t in tiers]
+    bw = 0.34
+    ax.bar(x - bw / 2.0, true_rk, width=bw, color="#4daf4a", label="True slot median rank")
+    ax.bar(x + bw / 2.0, pred_rk, width=bw, color="#e41a1c", alpha=0.85, label="Pred slot median rank")
+    for i, t in enumerate(tiers):
+        amp_ratio = t.occ1_err_median_abs / max(t.tier_median_abs, 1e-8)
+        top_y = max(true_rk[i], pred_rk[i])
+        ax.text(
+            i,
+            top_y + max(top_y * 0.04, 8.0),
+            f"|a|={amp_ratio:.2f}×med\n({t.occ1_errors:,} errs)",
+            ha="center",
+            va="bottom",
+            fontsize=7.2,
+            color="#333333",
+        )
+    ax.set_xticks(x)
+    ax.set_xticklabels(tier_labels)
+    ax.set_ylabel("Global RMS rank (lower = higher energy)")
+    ax.set_title("occ=1 Errors: Prior-Bias Rank Shift")
+    ax.set_ylim(0, max([*true_rk, *pred_rk, 10.0]) * 1.28)
+    ax.grid(alpha=0.25, axis="y")
+    ax.legend(fontsize=7.3, loc="upper left")
+
+    fig.tight_layout(rect=(0.0, 0.06, 1.0, 0.93))
+    return fig
+
+
+def plot_lane_geometry_and_sudoku(
+    geom_audit: LaneGeometryAudit,
+    sudoku_audit: SudokuAudit | None = None,
+    *,
+    compare_geom: LaneGeometryAudit | None = None,
+    compare_sudoku: SudokuAudit | None = None,
+) -> Figure:
+    """3-panel lane co-adaptation & Sudoku headroom: collision avoidance, same-lane correlation, linear rescue."""
+    fig = _new_figure((16.2, 4.7), dpi=135)
+    title_cmp = f" vs {compare_geom.run}" if compare_geom is not None else ""
+    fig.suptitle(
+        f"{geom_audit.run}{title_cmp} — Lane Co-Adaptation & Linear Sudoku Headroom (val[:{geom_audit.n_eval:,}])",
+        fontsize=12.5,
+        fontweight="bold",
+        y=0.98,
+    )
+    axes = fig.subplots(1, 3)
+    tiers = geom_audit.tiers
+    n_t = len(tiers)
+    x = np.arange(n_t)
+    tier_labels = [t.name.split("_")[0] for t in tiers]
+
+    # Panel 1: Energy-weighted collision score ratio vs random permutation null (1.0x = random)
+    ax = axes[0]
+    ratios = [t.collision_score_ratio for t in tiers]
+    if compare_geom is not None:
+        w = 0.34
+        cmp_r = []
+        for t in tiers:
+            try:
+                cmp_r.append(compare_geom.tier(t.name).collision_score_ratio)
+            except KeyError:
+                cmp_r.append(1.0)
+        ax.bar(x - w / 2.0, cmp_r, width=w, color="#cccccc", edgecolor="#666666", lw=0.7, label=compare_geom.run)
+        bars = ax.bar(x + w / 2.0, ratios, width=w, color="#08519c", label=geom_audit.run)
+    else:
+        bars = ax.bar(x, ratios, width=0.48, color="#08519c", label=geom_audit.run)
+    ax.axhline(1.0, color="#444444", ls="--", lw=1.2, label="Random permutation (1.0×)")
+    for bar, t in zip(bars, tiers, strict=True):
+        h = bar.get_height()
+        ax.text(
+            bar.get_x() + bar.get_width() / 2.0,
+            h + 0.03,
+            f"{h:.2f}×\n(p{t.collision_score_pct:.0f})",
+            ha="center",
+            va="bottom",
+            fontsize=7.5,
+        )
+    ax.set_xticks(x)
+    ax.set_xticklabels(tier_labels)
+    ax.set_ylabel("Collision score / random null")
+    ax.set_ylim(0, max(max(ratios, default=1.0), 1.15) * 1.25)
+    ax.set_title("Top-RMS Lane Collision Avoidance")
+    ax.grid(alpha=0.25, axis="y")
+    ax.legend(fontsize=7.4, loc="upper right")
+
+    # Panel 2: Same-lane vs global correlation (anti-swap adaptation)
+    ax = axes[1]
+    top_corrs = [t.same_lane_top_corr for t in tiers]
+    all_corrs = [t.same_lane_all_corr for t in tiers]
+    w = 0.34
+    b1 = ax.bar(x - w / 2.0, top_corrs, width=w, color="#377eb8", label=f"Same-lane top-{geom_audit.top_k}")
+    b2 = ax.bar(x + w / 2.0, all_corrs, width=w, color="#9ecae1", label="Same-lane all pairs")
+    ax.axhline(
+        geom_audit.global_top_corr,
+        color="#e41a1c",
+        ls="--",
+        lw=1.3,
+        label=f"Global top-{geom_audit.top_k} ({geom_audit.global_top_corr:+.3f})",
+    )
+    for bars in (b1, b2):
+        for bar in bars:
+            h = bar.get_height()
+            va = "bottom" if h >= 0 else "top"
+            offset = 0.006 if h >= 0 else -0.006
+            ax.text(bar.get_x() + bar.get_width() / 2.0, h + offset, f"{h:+.2f}", ha="center", va=va, fontsize=7.3)
+    ax.set_xticks(x)
+    ax.set_xticklabels(tier_labels)
+    ax.set_ylabel("Mean pairwise Pearson corr")
+    y_hi = max([*top_corrs, *all_corrs, 0.05])
+    y_lo = min([*top_corrs, *all_corrs, geom_audit.global_top_corr, 0.0])
+    ax.set_ylim(y_lo - 0.04, y_hi * 1.28 + 0.02)
+    ax.set_title("Emergent Same-Lane Correlation")
+    ax.grid(alpha=0.25, axis="y")
+    ax.legend(fontsize=7.3, loc="upper right")
+
+    # Panel 3: Lane-masked linear Sudoku rescue rate on Resolver errors
+    ax = axes[2]
+    if sudoku_audit is None:
+        ax.text(0.5, 0.5, "Sudoku audit unavailable", ha="center", va="center", transform=ax.transAxes)
+        ax.set_axis_off()
+    else:
+        occ1_rescue = [(t.linear_rescue_occ1 or 0.0) * 100.0 for t in sudoku_audit.tiers]
+        swap_same = [(t.linear_rescue_occ2_same or 0.0) * 100.0 for t in sudoku_audit.tiers]
+        swap_opp = [(t.linear_rescue_occ2_opp or 0.0) * 100.0 for t in sudoku_audit.tiers]
+        w3 = 0.25
+        b_o1 = ax.bar(x - w3, occ1_rescue, width=w3, color="#d73027", label="occ=1 errors rescued")
+        b_ss = ax.bar(x, swap_same, width=w3, color="#4575b4", label="occ=2 same-sign swaps")
+        b_so = ax.bar(x + w3, swap_opp, width=w3, color="#762a83", label="occ=2 opp-sign swaps")
+        if compare_sudoku is not None:
+            cmp_o1 = []
+            for t in sudoku_audit.tiers:
+                try:
+                    cmp_o1.append((compare_sudoku.tier(t.name).linear_rescue_occ1 or 0.0) * 100.0)
+                except KeyError:
+                    cmp_o1.append(0.0)
+            ax.plot(x - w3, cmp_o1, "ko", ms=4.5, label=f"{compare_sudoku.run} occ=1")
+        for bars in (b_o1, b_ss, b_so):
+            for bar in bars:
+                h = bar.get_height()
+                if h > 0.5:
+                    ax.text(
+                        bar.get_x() + bar.get_width() / 2.0,
+                        h + 1.2,
+                        f"{h:.0f}%",
+                        ha="center",
+                        va="bottom",
+                        fontsize=7.0,
+                    )
+        ax.set_xticks(x)
+        ax.set_xticklabels([t.name.split("_")[0] for t in sudoku_audit.tiers])
+        ax.set_ylabel("Linear Sudoku rescue (%)")
+        ax.set_ylim(0, max([*occ1_rescue, *swap_same, *swap_opp, 25.0]) * 1.38)
+        r2_str = " · ".join(f"{lbl}:{val:.2f}" for lbl, val in sudoku_audit.r2_bands)
+        ax.set_title(f"Linear Sudoku Rescue on Fails\n(LOO R²: {r2_str})", fontsize=9.2)
+        ax.grid(alpha=0.25, axis="y")
+        ax.legend(fontsize=7.0, loc="upper right")
+
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.92))
+    return fig

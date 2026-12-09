@@ -11,6 +11,7 @@ from lpap.data import ImageSet
 from lpap.geometry import PairSpec
 from lpap.inspector import (
     analyze_energies,
+    audit_lane_geometry,
     compute_renderer_atoms,
     evaluate_run,
     find_extreme_images,
@@ -21,10 +22,13 @@ from lpap.inspector import (
     plot_atom_inspector,
     plot_energy_gallery,
     plot_energy_spectrum_and_atoms,
+    plot_lane_geometry_and_sudoku,
     plot_rate_distortion,
     plot_reconstruction_gallery,
+    plot_resolver_error_breakdown,
     plot_single_image_deep_dive,
     plot_training_curves,
+    run_resolver_diagnostics,
     slot_overlap,
     stitch_logs,
 )
@@ -194,6 +198,44 @@ def test_end_to_end_inspect_and_plots(tmp_path: Path) -> None:
     _assert_renders_png(plot_energy_spectrum_and_atoms(loaded, stats, compare_stats=stats))
     _assert_renders_png(plot_atom_inspector(loaded, stats, ds, rank=0, val_position=0))
     _assert_renders_png(plot_single_image_deep_dive(loaded, stats, ds, val_position=0, pca=pca, ceff_k=20))
+
+    # Resolver error decomposition, lane geometry co-adaptation, and linear Sudoku headroom
+    diag = run_resolver_diagnostics(loaded, ds, n_eval=n_eval, n_train=64, batch_size=8, n_null_perms=20)
+    assert len(diag.errors.tiers) == 2
+    for t_err in diag.errors.tiers:
+        if t_err.hard_energy_mse > 0:
+            assert abs(sum(c.true_e2_share for c in t_err.categories) - 1.0) < 1e-5
+            assert abs(sum(c.true_e2_mean for c in t_err.categories) - t_err.hard_energy_mse) < 1e-6
+        if t_err.naive_a2_mse > 0:
+            assert abs(sum(c.naive_a2_share for c in t_err.categories) - 1.0) < 1e-5
+        if t_err.probe_count == 2:
+            assert t_err.category("occ2_third_probe").lane_events == 0
+        assert len(t_err.top_lanes) <= 10
+        assert len(t_err.worst_val_indices) <= 8
+
+    for t_geom in diag.geometry.tiers:
+        assert 0.0 <= t_geom.collision_score_pct <= 100.0
+        assert t_geom.collision_score_ratio > 0.0
+    assert len(diag.sudoku.r2_bands) == 4
+    for t_sud in diag.sudoku.tiers:
+        assert 0.0 <= t_sud.resolver_occ1_acc <= 1.0
+        assert 0.0 <= t_sud.linear_occ1_acc <= 1.0
+        if t_sud.linear_rescue_occ1 is not None:
+            assert 0.0 <= t_sud.linear_rescue_occ1 <= 1.0
+
+    # Energy-only lane geometry works without codec
+    geom_only = audit_lane_geometry(loaded, ds, n_eval=n_eval, batch_size=8, n_null_perms=10)
+    assert len(geom_only.tiers) == 2
+
+    _assert_renders_png(plot_resolver_error_breakdown(diag.errors))
+    _assert_renders_png(plot_resolver_error_breakdown(diag.errors, compare=diag.errors))
+    _assert_renders_png(plot_lane_geometry_and_sudoku(diag.geometry, diag.sudoku))
+    _assert_renders_png(
+        plot_lane_geometry_and_sudoku(
+            diag.geometry, diag.sudoku, compare_geom=diag.geometry, compare_sudoku=diag.sudoku
+        )
+    )
+    _assert_renders_png(plot_lane_geometry_and_sudoku(geom_only, None))
 
 
 def test_artifact_store_fetch_uses_etag_on_refresh(tmp_path: Path) -> None:

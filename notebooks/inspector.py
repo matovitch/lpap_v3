@@ -218,16 +218,19 @@ def load_and_analyze(
             load_error = str(exc)
 
         # Optional comparison checkpoint
+        compare_loaded = None
         compare_eval = None
         compare_energy = None
         if _cmp_run is not None:
             try:
-                _cmp_loaded = load_run_checkpoint(store, _cmp_run, filename="best.pt", device=device, refresh=_refresh)
-                if _cmp_loaded.has_codec:
-                    compare_eval = evaluate_run(_cmp_loaded, dataset, n_eval=_n_eval, pca=pca_teacher)
-                    compare_energy = analyze_energies(_cmp_loaded, dataset, n_eval=_n_eval)
-                elif _cmp_loaded.can_energize:
-                    compare_energy = analyze_energies(_cmp_loaded, dataset, n_eval=_n_eval)
+                compare_loaded = load_run_checkpoint(
+                    store, _cmp_run, filename="best.pt", device=device, refresh=_refresh
+                )
+                if compare_loaded.has_codec:
+                    compare_eval = evaluate_run(compare_loaded, dataset, n_eval=_n_eval, pca=pca_teacher)
+                    compare_energy = analyze_energies(compare_loaded, dataset, n_eval=_n_eval)
+                elif compare_loaded.can_energize:
+                    compare_energy = analyze_energies(compare_loaded, dataset, n_eval=_n_eval)
             except FileNotFoundError:
                 pass
 
@@ -237,6 +240,7 @@ def load_and_analyze(
         "compare_run": _cmp_run,
         "n_eval": _n_eval,
         "loaded": loaded_run,
+        "compare_loaded": compare_loaded,
         "pca": pca_teacher,
         "primary_log": primary_log,
         "compare_log": compare_log,
@@ -347,6 +351,7 @@ def interactive_controls(analysis, mo):
     gallery_offset = mo.ui.slider(0, max(0, _n_eval - 8), step=8, value=0, label="Custom val offset")
     atom_rank_slider = mo.ui.slider(0, 1023, step=1, value=128, label="Atom rank (0 = highest RMS)")
     atom_sigma_slider = mo.ui.slider(0.5, 5.0, step=0.5, value=2.5, label="Perturbation (±σ)")
+    resolver_tier_picker = mo.ui.dropdown(options=_tiers, value=_tiers[0], label="Inspect top error lanes for tier")
     deep_dive_tier = mo.ui.dropdown(options=_tiers, value=_tiers[0], label="Deep-dive tier")
     deep_dive_index = mo.ui.slider(0, max(0, _n_eval - 1), step=1, value=0, label="val[i] index")
     return (
@@ -356,6 +361,7 @@ def interactive_controls(analysis, mo):
         deep_dive_tier,
         gallery_offset,
         gallery_preset,
+        resolver_tier_picker,
     )
 
 
@@ -366,6 +372,7 @@ def tab_bar(analysis, mo):
     TAB_CURVES = "Curves & CEs"
     TAB_RECON = "Reconstructions"
     TAB_ENERGIES = "Energies & Atoms"
+    TAB_RESOLVER = "Resolver & Lanes"
     TAB_DEEP_DIVE = "Deep Dive"
 
     active_tab = mo.ui.tabs(
@@ -374,6 +381,7 @@ def tab_bar(analysis, mo):
             TAB_CURVES: mo.md(""),
             TAB_RECON: mo.md(""),
             TAB_ENERGIES: mo.md(""),
+            TAB_RESOLVER: mo.md(""),
             TAB_DEEP_DIVE: mo.md(""),
         },
         value=TAB_OVERVIEW,
@@ -385,6 +393,7 @@ def tab_bar(analysis, mo):
         TAB_ENERGIES,
         TAB_OVERVIEW,
         TAB_RECON,
+        TAB_RESOLVER,
         active_tab,
     )
 
@@ -396,18 +405,21 @@ def dashboard(
     TAB_ENERGIES,
     TAB_OVERVIEW,
     TAB_RECON,
+    TAB_RESOLVER,
     active_tab,
     curves_view,
     deep_dive_view,
     energy_view,
     overview_view,
     recon_view,
+    resolver_view,
 ):
     {
         TAB_OVERVIEW: overview_view,
         TAB_CURVES: curves_view,
         TAB_RECON: recon_view,
         TAB_ENERGIES: energy_view,
+        TAB_RESOLVER: resolver_view,
         TAB_DEEP_DIVE: deep_dive_view,
     }[active_tab.value]
     return
@@ -655,6 +667,225 @@ def tab_energies(
             _items.append(_gal_img)
             energy_view = mo.vstack(_items, gap=1.0)
     return (energy_view,)
+
+
+@app.cell(hide_code=True)
+def tab_resolver_compute(TAB_RESOLVER, active_tab, analysis, mo, render_fig):
+    from lpap.inspector import (
+        audit_lane_geometry,
+        plot_lane_geometry_and_sudoku,
+        plot_resolver_error_breakdown,
+        run_resolver_diagnostics,
+    )
+
+    if active_tab.value != TAB_RESOLVER:
+        resolver_bundle = None
+    else:
+        _loaded = analysis["loaded"]
+        _cmp_loaded = analysis["compare_loaded"]
+        _n_eval = analysis["n_eval"]
+        if _loaded is None or not _loaded.can_energize:
+            resolver_bundle = None
+        else:
+            with mo.status.spinner(
+                title=f"Running Resolver error, lane geometry & Sudoku audits on val[:{_n_eval:,}]..."
+            ):
+                _errors = None
+                _sudoku = None
+                _cmp_errors = None
+                _cmp_geom = None
+                _cmp_sudoku = None
+                if _loaded.has_codec:
+                    _diag = run_resolver_diagnostics(_loaded, dataset, n_eval=_n_eval)
+                    _errors, _geom, _sudoku = _diag.errors, _diag.geometry, _diag.sudoku
+                else:
+                    _geom = audit_lane_geometry(_loaded, dataset, n_eval=_n_eval)
+
+                if _cmp_loaded is not None and _cmp_loaded.can_energize:
+                    if _cmp_loaded.has_codec:
+                        _cdiag = run_resolver_diagnostics(_cmp_loaded, dataset, n_eval=_n_eval)
+                        _cmp_errors, _cmp_geom, _cmp_sudoku = _cdiag.errors, _cdiag.geometry, _cdiag.sudoku
+                    else:
+                        _cmp_geom = audit_lane_geometry(_cmp_loaded, dataset, n_eval=_n_eval)
+
+                _err_img = (
+                    render_fig(plot_resolver_error_breakdown(_errors, compare=_cmp_errors))
+                    if _errors is not None
+                    else None
+                )
+                _geom_img = render_fig(
+                    plot_lane_geometry_and_sudoku(
+                        _geom,
+                        _sudoku,
+                        compare_geom=_cmp_geom,
+                        compare_sudoku=_cmp_sudoku,
+                    )
+                )
+                resolver_bundle = {
+                    "errors": _errors,
+                    "geometry": _geom,
+                    "sudoku": _sudoku,
+                    "compare_errors": _cmp_errors,
+                    "compare_geometry": _cmp_geom,
+                    "compare_sudoku": _cmp_sudoku,
+                    "err_img": _err_img,
+                    "geom_img": _geom_img,
+                }
+    return (resolver_bundle,)
+
+
+@app.cell(hide_code=True)
+def tab_resolver(TAB_RESOLVER, active_tab, mo, resolver_bundle, resolver_tier_picker):
+    if active_tab.value != TAB_RESOLVER:
+        resolver_view = None
+    elif resolver_bundle is None:
+        resolver_view = mo.md("_Energizer or full codec checkpoint required for Resolver & lane diagnostics._")
+    else:
+        _errors = resolver_bundle["errors"]
+        _geom = resolver_bundle["geometry"]
+        _sudoku = resolver_bundle["sudoku"]
+        _items = []
+
+        # Headline KPI cards
+        _cards = []
+        if _errors is not None and _errors.tiers:
+            _occ1_shares = [f"{t.category('occ1').true_e2_share * 100:.0f}%" for t in _errors.tiers]
+            _cards.append(
+                mo.stat(
+                    value=" / ".join(_occ1_shares),
+                    label="occ=1 Share of True ‖Δe‖²",
+                    caption="across tiers (true energy MSE, not naive a²)",
+                    bordered=True,
+                )
+            )
+            _pigeons = [t.category("occ2_pigeonhole").lane_events for t in _errors.tiers]
+            _cards.append(
+                mo.stat(
+                    value=f"{sum(_pigeons):,}",
+                    label="Pigeonhole Violations",
+                    caption=" / ".join(
+                        f"{t.name.split('_')[0]}:{p:,}" for t, p in zip(_errors.tiers, _pigeons, strict=True)
+                    ),
+                    bordered=True,
+                )
+            )
+        if _sudoku is not None and _sudoku.tiers:
+            _rescues = [
+                f"{t.linear_rescue_occ1 * 100:.0f}%" if t.linear_rescue_occ1 is not None else "—" for t in _sudoku.tiers
+            ]
+            _cards.append(
+                mo.stat(
+                    value=" / ".join(_rescues),
+                    label="Linear Sudoku Rescue (occ=1)",
+                    caption=f"mean LOO R²={_sudoku.mean_r2:.2f} (train[:{_sudoku.n_train:,}])",
+                    bordered=True,
+                )
+            )
+        if _geom.tiers:
+            _best_g = min(_geom.tiers, key=lambda t: t.collision_score_ratio)
+            _max_c = max(_geom.tiers, key=lambda t: t.same_lane_top_corr)
+            _cards.append(
+                mo.stat(
+                    value=f"{_best_g.collision_score_ratio:.2f}× ({_best_g.name.split('_')[0]})",
+                    label="Best Collision Avoidance",
+                    caption=(
+                        f"p{_best_g.collision_score_pct:.0f} vs rand · "
+                        f"same-lane corr {_max_c.same_lane_top_corr:+.2f} vs {_geom.global_top_corr:+.3f}"
+                    ),
+                    bordered=True,
+                )
+            )
+        if _cards:
+            _items.append(mo.hstack(_cards, widths="equal", gap=0.8))
+
+        # Section 1: Resolver true energy MSE breakdown
+        if _errors is not None and resolver_bundle["err_img"] is not None:
+            _items.append(mo.md("#### 1. True Energy MSE Error Decomposition (`‖dec_e − oracle_e‖²`)"))
+            _items.append(resolver_bundle["err_img"])
+            _err_rows = [
+                "| Tier | Hard / Soft `‖Δe‖²` (×1e-3) | occ=1 | occ=2 3rd-probe | occ=2 pigeonhole | occ=2 opp-swap | occ=2 same-swap | occ≥3 | occ=1 rank (true → pred) |",
+                "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+            ]
+            for _t in _errors.tiers:
+                _c = _t.category
+                _err_rows.append(
+                    f"| `{_t.name}` | **{_t.hard_energy_mse * 1e3:.3f}** / {_t.soft_energy_mse * 1e3:.3f} | "
+                    f"**{_c('occ1').true_e2_share * 100:.1f}%** ({_c('occ1').lane_events:,}) | "
+                    f"{_c('occ2_third_probe').true_e2_share * 100:.1f}% ({_c('occ2_third_probe').lane_events:,}) | "
+                    f"{_c('occ2_pigeonhole').true_e2_share * 100:.1f}% ({_c('occ2_pigeonhole').lane_events:,}) | "
+                    f"{_c('occ2_swap_opp').true_e2_share * 100:.1f}% ({_c('occ2_swap_opp').lane_events:,}) | "
+                    f"{_c('occ2_swap_same').true_e2_share * 100:.1f}% ({_c('occ2_swap_same').lane_events:,}) | "
+                    f"{_c('occ3plus').true_e2_share * 100:.1f}% ({_c('occ3plus').lane_events:,}) | "
+                    f"{_t.occ1_true_median_rank:.0f} → **{_t.occ1_pred_median_rank:.0f}** ({_t.occ1_pred_top_quarter_share * 100:.0f}% top-Q1) |"
+                )
+            _items.append(mo.md("\n".join(_err_rows)))
+
+        # Section 2: Lane Geometry & Sudoku Headroom
+        _items.append(mo.md("#### 2. Permutation Co-Adaptation & Linear Sudoku Headroom"))
+        _items.append(resolver_bundle["geom_img"])
+        _g_rows = [
+            "| Tier | Top-M colliding pairs (actual / rand) | Collision score (pct) | Same-lane corr (top-K / all) | Cross-tier shared | Res vs Lin occ=1 | Lin rescue occ=1 | Lin rescue occ=2 (same / opp) |",
+            "|---|---|---:|---:|---:|---:|---:|---:|",
+        ]
+        for _gt in _geom.tiers:
+            _m_str = ", ".join(f"@{m}:{act}/{exp:.1f}" for m, act, exp in _gt.top_m_collisions)
+            _st = _sudoku.tier(_gt.name) if _sudoku is not None else None
+            if _st is not None:
+                _acc_str = f"{_st.resolver_occ1_acc * 100:.1f}% vs {_st.linear_occ1_acc * 100:.1f}%"
+                _r1 = f"**{_st.linear_rescue_occ1 * 100:.1f}%**" if _st.linear_rescue_occ1 is not None else "—"
+                _rs = f"{_st.linear_rescue_occ2_same * 100:.0f}%" if _st.linear_rescue_occ2_same is not None else "—"
+                _ro = f"{_st.linear_rescue_occ2_opp * 100:.0f}%" if _st.linear_rescue_occ2_opp is not None else "—"
+                _r2 = f"{_rs} / {_ro}"
+            else:
+                _acc_str = _r1 = _r2 = "—"
+            _g_rows.append(
+                f"| `{_gt.name}` | {_m_str} | **{_gt.collision_score_ratio:.2f}×** (p{_gt.collision_score_pct:.0f}) | "
+                f"**{_gt.same_lane_top_corr:+.2f}** / {_gt.same_lane_all_corr:+.2f} | "
+                f"{_gt.cross_tier_shared_top_pairs} | {_acc_str} | {_r1} | {_r2} |"
+            )
+        _items.append(
+            mo.md(
+                f"_Global top-{_geom.top_k} baseline corr = `{_geom.global_top_corr:+.3f}` "
+                f"(`|corr| = {_geom.global_top_abs_corr:.3f}`)._\n\n" + "\n".join(_g_rows)
+            )
+        )
+
+        # Section 3: Interactive per-tier top error lanes & worst validation indices
+        if _errors is not None and _errors.tiers:
+            try:
+                _sel = _errors.tier(resolver_tier_picker.value)
+            except KeyError:
+                _sel = _errors.tiers[0]
+            _lane_rows = [
+                "| Rank | Lane | True `‖Δe‖²` share | Naive `a²` share | Error events | Top-2 RMS slots (ranks) | Top-pair corr |",
+                "|---:|---:|---:|---:|---:|---|---:|",
+            ]
+            for _rk, _ln in enumerate(_sel.top_lanes, start=1):
+                _slot_str = ", ".join(f"{s} (#{r})" for s, r in zip(_ln.top_slots, _ln.top_ranks, strict=True))
+                _corr_str = f"{_ln.top_pair_corr:+.2f}" if _ln.top_pair_corr is not None else "—"
+                _lane_rows.append(
+                    f"| {_rk} | `{_ln.lane}` | **{_ln.true_e2_share * 100:.2f}%** | {_ln.naive_a2_share * 100:.2f}% | "
+                    f"{_ln.error_events:,} | {_slot_str} | {_corr_str} |"
+                )
+            _items.append(mo.md("#### 3. Top Error Lanes & Worst Images (by True `‖Δe‖²`)"))
+            _items.append(
+                mo.hstack(
+                    [
+                        resolver_tier_picker,
+                        mo.md(
+                            f"**Top-10 lanes share:** `{_sel.top10_lane_e2_share * 100:.1f}%` · "
+                            f"**Worst `val[i]` (try in Deep Dive):** `{list(_sel.worst_val_indices)}`"
+                        ),
+                    ],
+                    gap=1.2,
+                    align="end",
+                    wrap=True,
+                )
+            )
+            _items.append(mo.md("\n".join(_lane_rows)))
+
+        resolver_view = mo.vstack(_items, gap=1.0)
+    return (resolver_view,)
 
 
 @app.cell(hide_code=True)
