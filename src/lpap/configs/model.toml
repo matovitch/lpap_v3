@@ -17,6 +17,7 @@ head_count = 8
 hidden_dim = 256
 layer_count = 8
 head_count = 8
+enriched_inputs = true
 
 [[pairs]]
 name = "c128_k16"

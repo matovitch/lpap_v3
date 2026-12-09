@@ -54,8 +54,11 @@ while keeping the **forward** pass strictly exact:
   logits `ℓ_s ∈ ℝ^{B×C×(k_max·P)}` using an LPAP-ring Transformer (relative
   displacement attention bias, per-sample RMS-normalized token input).
 - **Resolver (`Resolver`):** maps transmitted code `(a, w)` to probe logits
-  `ℓ_p ∈ ℝ^{B×C×P}` using an LPAP-ring Transformer on per-sample RMS-normalized
-  amplitudes with no absolute bucket positional embedding.
+  `ℓ_p ∈ ℝ^{B×C×P}` using a Transformer over per-bucket tokens derived strictly
+  from `(a, w)` (source-lane + DIB embeddings, and when `enriched_inputs = true`,
+  explicit bucket embeddings plus smooth log-amplitude, eviction-floor &
+  geometric-mean margins, same-lane occupancy `occ_b` / `1 / occ_b`, and both
+  magnitude and signed same-lane contrast features).
 - When computing the reconstruction path `L_rec`, both `surrogate` and
   `resolver` are evaluated via `torch.func.functional_call` with **detached
   parameters** (`surrogate_through`, `resolver_through`): gradients flow *through*

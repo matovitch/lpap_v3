@@ -96,3 +96,90 @@ def test_resolver_rms_scale_invariance_and_zero_safe() -> None:
     assert torch.isfinite(zero_out).all()
     zero_out.square().mean().backward()
     assert zeros.grad is not None and torch.isfinite(zeros.grad).all()
+
+
+def test_resolver_enriched_inputs_features_gradients_and_zero_safe() -> None:
+    torch.manual_seed(4)
+    geom = _tiny_pair()
+    energy = torch.randn(4, 32, requires_grad=True)
+    tokens = geom.fold(energy)
+    code = exact_code(energy, geom, use_triton=False)
+
+    surrogate = Surrogate(geom, SurrogateConfig(hidden_dim=16, layer_count=1, head_count=2))
+    resolver = Resolver(geom, ResolverConfig(hidden_dim=16, layer_count=1, head_count=2, enriched_inputs=True))
+
+    # Verify exact forward occupancy, geometric-mean margin, and signed/unsigned lane contrast.
+    inputs_hard = frontend(tokens.detach(), code, geom, logits=None)
+    amp_f = inputs_hard.amplitudes.float()
+    a_sq = amp_f.square()
+    rms = a_sq.mean(dim=-1, keepdim=True).add(1e-6).sqrt()
+    normed = amp_f / rms
+    rich = resolver._compute_rich_features(amp_f, a_sq, rms, normed, inputs_hard.dib_weights)
+    assert rich.shape == (4, geom.bucket_count, 10)
+    buckets = torch.arange(geom.bucket_count)
+    log_a = 0.5 * torch.log(a_sq + 1e-6)
+    for b_idx in range(4):
+        lanes = (buckets - code.dibs[b_idx]) % geom.bucket_count
+        log_gmean = float(log_a[b_idx].mean().item())
+        for slot in range(geom.bucket_count):
+            same = lanes == lanes[slot]
+            expected_occ = float(same.sum().item())
+            expected_log_occ = torch.log1p(torch.tensor(expected_occ)).item()
+            expected_inv_occ = 1.0 / expected_occ
+            expected_lane_mean_sq = float(a_sq[b_idx, same].mean().item())
+            expected_lane_rel = (
+                0.5 * torch.log(torch.tensor((a_sq[b_idx, slot].item() + 1e-6) / (expected_lane_mean_sq + 1e-6))).item()
+            )
+            expected_lane_mean_n = float(normed[b_idx, same].mean().item())
+            expected_signed_diff = torch.asinh(
+                torch.tensor((normed[b_idx, slot].item() - expected_lane_mean_n) / 0.1)
+            ).item()
+            assert rich[b_idx, slot, 5].item() == pytest.approx(log_a[b_idx, slot].item() - log_gmean, abs=1e-5)
+            assert rich[b_idx, slot, 6].item() == pytest.approx(expected_log_occ, abs=1e-5)
+            assert rich[b_idx, slot, 7].item() == pytest.approx(expected_inv_occ, abs=1e-5)
+            assert rich[b_idx, slot, 8].item() == pytest.approx(expected_lane_rel, abs=1e-5)
+            assert rich[b_idx, slot, 9].item() == pytest.approx(expected_signed_diff, abs=1e-5)
+
+    # Opposite-sign collision in the same lane produces strong opposite-sign contrast, whereas
+    # equal same-sign amplitudes produce zero contrast.
+    dibs_pair = torch.zeros(2, geom.bucket_count, dtype=torch.long)
+    dibs_pair[:, 1] = 1  # buckets 0 and 1 both come from lane 0
+    w_pair = torch.nn.functional.one_hot(dibs_pair, geom.k_max).float()
+    a_pair = torch.ones(2, geom.bucket_count)
+    a_pair[1, 1] = -1.0  # row 0: (+1, +1) same-sign; row 1: (+1, -1) opposite-sign
+    rms_pair = a_pair.square().mean(dim=-1, keepdim=True).add(1e-6).sqrt()
+    rich_pair = resolver._compute_rich_features(a_pair, a_pair.square(), rms_pair, a_pair / rms_pair, w_pair)
+    assert rich_pair[0, 0, 9].item() == pytest.approx(0.0, abs=1e-5)
+    assert rich_pair[0, 1, 9].item() == pytest.approx(0.0, abs=1e-5)
+    assert rich_pair[1, 0, 9].item() > 2.5
+    assert rich_pair[1, 1, 9].item() == pytest.approx(-rich_pair[1, 0, 9].item(), abs=1e-5)
+    assert rich_pair[1, 0, 7].item() == pytest.approx(0.5, abs=1e-5)
+    assert rich_pair[1, 2, 7].item() == pytest.approx(1.0, abs=1e-5)
+
+    # resolver_through routes gradients to energy without leaking into any enriched resolver parameter.
+    logits = surrogate_through(surrogate, tokens)
+    inputs = frontend(tokens, code, geom, logits)
+    probe_logits = resolver_through(resolver, inputs)
+    dec_e = decoded_energy(inputs, probe_logits, geom)
+    dec_e.square().mean().backward()
+    assert energy.grad is not None and torch.isfinite(energy.grad).all() and energy.grad.abs().sum() > 0
+    assert all(p.grad is None for p in resolver.parameters())
+
+    # Zero amplitudes stay finite with finite gradients.
+    zeros = torch.zeros(2, geom.bucket_count, requires_grad=True)
+    zero_out = resolver(zeros, inputs_hard.dib_weights[:2])
+    assert torch.isfinite(zero_out).all()
+    zero_out.square().mean().backward()
+    assert zeros.grad is not None and torch.isfinite(zeros.grad).all()
+
+
+def test_resolver_enriched_backward_compat_config() -> None:
+    from lpap.runtime.config import from_dict, load_model
+
+    assert load_model().resolver.enriched_inputs is True
+    legacy = from_dict(ResolverConfig, {"hidden_dim": 16, "layer_count": 1, "head_count": 2})
+    assert legacy.enriched_inputs is None
+    geom = _tiny_pair()
+    legacy_resolver = Resolver(geom, legacy)
+    assert not hasattr(legacy_resolver, "bucket")
+    assert not hasattr(legacy_resolver, "rich_features")

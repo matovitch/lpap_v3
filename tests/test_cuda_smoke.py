@@ -42,7 +42,7 @@ def _small_cuda_model() -> ModelConfig:
         energizer_blocks=2,
         resmlp_d_ff=128,
         surrogate=SurrogateConfig(hidden_dim=32, layer_count=1, head_count=2),
-        resolver=ResolverConfig(hidden_dim=32, layer_count=1, head_count=2),
+        resolver=ResolverConfig(hidden_dim=32, layer_count=1, head_count=2, enriched_inputs=True),
     )
 
 
