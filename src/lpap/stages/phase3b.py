@@ -13,7 +13,8 @@ from torch import nn
 
 from lpap.data import ImageSet
 from lpap.losses import accuracies, amplitude_weights, probe_ce, signal_l2, surrogate_ce
-from lpap.resmlp import tie_orthogonal_init
+from lpap.pca import PCATeacher
+from lpap.resmlp import tie_orthogonal_init, tie_pca_orthogonal_init
 from lpap.runtime.config import ConfigError, ModelConfig, load, to_dict
 from lpap.runtime.optim import VALID_SCHEDULES, learning_rate, make_optimizer
 from lpap.runtime.run import BEST, LAST, ProgressFn, RunConfig, RunResult
@@ -47,6 +48,8 @@ from lpap.stages._common import (
     write_signal_gallery,
 )
 
+VALID_SCRATCH_INITS = ("orthogonal", "pca")
+
 
 @dataclass(frozen=True)
 class Phase3bConfig:
@@ -65,6 +68,7 @@ class Phase3bConfig:
     schedule: str | None = None
     ema_decay: float | None = None
     ce_weight_power: float | None = None
+    scratch_init: str | None = None
 
     def __post_init__(self) -> None:
         if self.schedule is not None and self.schedule not in VALID_SCHEDULES:
@@ -73,6 +77,8 @@ class Phase3bConfig:
             raise ConfigError(f"phase3b.ema_decay: expected value in (0, 1), got {self.ema_decay!r}")
         if self.ce_weight_power is not None and self.ce_weight_power < 0.0:
             raise ConfigError(f"phase3b.ce_weight_power: expected non-negative float, got {self.ce_weight_power!r}")
+        if self.scratch_init is not None and self.scratch_init not in VALID_SCRATCH_INITS:
+            raise ConfigError(f"phase3b.scratch_init: expected one of {VALID_SCRATCH_INITS}, got {self.scratch_init!r}")
 
 
 class Phase3bTask:
@@ -134,7 +140,18 @@ class Phase3bTask:
         if phase3b_weights is not None:
             self._load_module_weights(phase3b_weights)
         elif from_scratch:
-            tie_orthogonal_init(self.energizer, self.renderer, seed=config.seed)
+            init_mode = config.scratch_init or "orthogonal"
+            if init_mode == "pca":
+                pca = PCATeacher.fit(dataset.iter_train(2048), model.rung_widths)
+                tie_pca_orthogonal_init(
+                    self.energizer,
+                    self.renderer,
+                    mean=pca.mean,
+                    components=pca.components,
+                    seed=config.seed,
+                )
+            else:
+                tie_orthogonal_init(self.energizer, self.renderer, seed=config.seed)
         else:
             if phase3a_weights is not None:
                 self.energizer.load_state_dict(phase3a_weights["energizer"])

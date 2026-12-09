@@ -130,6 +130,71 @@ def tie_orthogonal_init(encoder: ResMLP, decoder: ResMLP, *, seed: int | None = 
             proj.bias.zero_()
 
 
+@torch.no_grad()
+def tie_pca_orthogonal_init(
+    encoder: ResMLP,
+    decoder: ResMLP,
+    *,
+    mean: Float[torch.Tensor, " d"],
+    components: Float[torch.Tensor, "d d"],
+    seed: int | None = None,
+) -> torch.Tensor:
+    """Initialize a projected ``(encoder, decoder)`` pair to a randomly permuted centered PCA basis.
+
+    Draws a random column permutation ``perm`` of ``components`` (``V = U[:, perm]``) and an
+    independent orthogonal hidden rotation ``R``, setting:
+
+    - ``encoder.in_proj``: ``weight = R``, ``bias = -R @ mean`` (isotropic centered hidden space)
+    - ``encoder.out_proj``: ``weight = V^T @ R^T``, ``bias = 0`` (emits ``(x - mean) @ V``)
+    - ``decoder.in_proj``: ``weight = R @ V``, ``bias = 0`` (transpose of ``encoder.out_proj``)
+    - ``decoder.out_proj``: ``weight = R^T``, ``bias = mean`` (exact inverse; ``decoder(0) == mean``)
+
+    With zero-init block ``fc2``, ``encoder(x) == ((x - mean) @ components)[:, perm]`` and
+    ``decoder(encoder(x)) == x`` at step 0 (up to fp32 rounding). Returns ``perm`` (on CPU).
+    """
+    if not encoder.projected or not decoder.projected:
+        raise ValueError("tie_pca_orthogonal_init requires projected=True on both encoder and decoder")
+    if encoder.in_proj is None or encoder.out_proj is None or decoder.in_proj is None or decoder.out_proj is None:
+        raise ValueError("projected ResMLP missing in_proj/out_proj")
+    if not (encoder.d_in == encoder.d_model == decoder.d_in == decoder.d_model):
+        raise ValueError(
+            "tie_pca_orthogonal_init requires square matching dimensions, got "
+            f"encoder=({encoder.d_in}->{encoder.d_model}), decoder=({decoder.d_in}->{decoder.d_model})"
+        )
+    d = encoder.d_model
+    mu = mean.detach().to(device="cpu", dtype=torch.float32)
+    u = components.detach().to(device="cpu", dtype=torch.float32)
+    if mu.shape != (d,):
+        raise ValueError(f"expected mean shape {(d,)}, got {tuple(mu.shape)}")
+    if u.shape != (d, d):
+        raise ValueError(f"expected components shape {(d, d)}, got {tuple(u.shape)}")
+
+    gen = torch.Generator(device="cpu").manual_seed(seed) if seed is not None else None
+    perm = torch.randperm(d, generator=gen)
+    v = u[:, perm]
+    r = torch.empty((d, d), dtype=torch.float32)
+    nn.init.orthogonal_(r, generator=gen)
+
+    enc_out = v.T @ r.T
+    enc_in_bias = -(r @ mu)
+
+    encoder.in_proj.weight.copy_(r.to(device=encoder.in_proj.weight.device, dtype=encoder.in_proj.weight.dtype))
+    encoder.out_proj.weight.copy_(
+        enc_out.to(device=encoder.out_proj.weight.device, dtype=encoder.out_proj.weight.dtype)
+    )
+    decoder.in_proj.weight.copy_(enc_out.T.to(device=decoder.in_proj.weight.device, dtype=decoder.in_proj.weight.dtype))
+    decoder.out_proj.weight.copy_(r.T.to(device=decoder.out_proj.weight.device, dtype=decoder.out_proj.weight.dtype))
+    if encoder.in_proj.bias is not None:
+        encoder.in_proj.bias.copy_(enc_in_bias.to(device=encoder.in_proj.bias.device, dtype=encoder.in_proj.bias.dtype))
+    if encoder.out_proj.bias is not None:
+        encoder.out_proj.bias.zero_()
+    if decoder.in_proj.bias is not None:
+        decoder.in_proj.bias.zero_()
+    if decoder.out_proj.bias is not None:
+        decoder.out_proj.bias.copy_(mu.to(device=decoder.out_proj.bias.device, dtype=decoder.out_proj.bias.dtype))
+    return perm
+
+
 class LifterStack(nn.Module):
     """Causally conditioned additive lifter stack over ``d_model``-dim image residuals.
 
