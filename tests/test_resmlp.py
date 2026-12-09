@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from lpap.resmlp import LifterStack, ResMLP, tie_orthogonal_init, tie_pca_orthogonal_init
+from lpap.resmlp import LifterStack, ResMLP, tie_orthogonal_init
 
 
 def test_identity_resmlp_is_exact_identity_at_init() -> None:
@@ -38,59 +38,6 @@ def test_projected_resmlp_is_norm_preserving_and_ties_to_identity() -> None:
     tie_orthogonal_init(enc2, dec2, seed=123)
     assert torch.equal(enc2(x), e)
     assert torch.allclose(dec2(enc2(x)), x, atol=1e-5)
-
-
-def test_tie_pca_orthogonal_init_emits_permuted_pca_and_inverts_exactly() -> None:
-    d = 32
-    gen = torch.Generator().manual_seed(0)
-    u = torch.empty((d, d), dtype=torch.float32)
-    torch.nn.init.orthogonal_(u, generator=gen)
-    mean = torch.randn(d, generator=gen)
-
-    enc = ResMLP(d, block_count=2, d_ff=64, projected=True)
-    dec = ResMLP(d, block_count=2, d_ff=64, projected=True)
-    perm = tie_pca_orthogonal_init(enc, dec, mean=mean, components=u, seed=42)
-
-    assert torch.equal(perm.sort().values, torch.arange(d))
-    assert not torch.equal(perm, torch.arange(d))
-
-    x = torch.randn(8, d, generator=gen) + mean
-    z = (x - mean) @ u
-    e = enc(x)
-    # Emits exact randomly permuted centered PCA coordinates and inverts to x.
-    assert torch.allclose(e, z[:, perm], atol=1e-5)
-    assert torch.allclose(dec(e), x, atol=1e-5)
-    # Zero energy decodes to dataset mean; truncated energy decodes to centered PCA truncation.
-    assert torch.allclose(dec(torch.zeros_like(e)), mean.expand_as(x), atol=1e-5)
-    e_trunc = e.clone()
-    e_trunc[:, 8:] = 0.0
-    expected_trunc = mean + e_trunc @ u[:, perm].T
-    assert torch.allclose(dec(e_trunc), expected_trunc, atol=1e-5)
-    # Internal hidden representation is isotropically rotated, not raw PCA.
-    assert enc.in_proj is not None
-    hidden = enc.in_proj(x)
-    assert torch.allclose(hidden.norm(dim=-1), (x - mean).norm(dim=-1), atol=1e-5)
-    assert not torch.allclose(hidden, z, atol=1e-2)
-
-    # Deterministic given same seed; distinct permutation for a different seed.
-    enc2 = ResMLP(d, block_count=1, d_ff=64, projected=True)
-    dec2 = ResMLP(d, block_count=1, d_ff=64, projected=True)
-    perm2 = tie_pca_orthogonal_init(enc2, dec2, mean=mean, components=u, seed=42)
-    assert torch.equal(perm2, perm)
-    assert torch.equal(enc2(x), e)
-    perm3 = tie_pca_orthogonal_init(enc2, dec2, mean=mean, components=u, seed=43)
-    assert not torch.equal(perm3, perm)
-
-    # rotate_hidden=False keeps internal hidden space directly in ordered PCA while emitting the same permuted PCA.
-    enc_dir = ResMLP(d, block_count=2, d_ff=64, projected=True)
-    dec_dir = ResMLP(d, block_count=2, d_ff=64, projected=True)
-    perm_dir = tie_pca_orthogonal_init(enc_dir, dec_dir, mean=mean, components=u, seed=42, rotate_hidden=False)
-    assert torch.equal(perm_dir, perm)
-    assert enc_dir.in_proj is not None and dec_dir.in_proj is not None
-    assert torch.allclose(enc_dir.in_proj(x), z, atol=1e-5)
-    assert torch.allclose(enc_dir(x), z[:, perm], atol=1e-5)
-    assert torch.allclose(dec_dir.in_proj(enc_dir(x)), z, atol=1e-5)
-    assert torch.allclose(dec_dir(enc_dir(x)), x, atol=1e-5)
 
 
 def test_zero_output_head_is_exact_zero_at_init_and_learns() -> None:
