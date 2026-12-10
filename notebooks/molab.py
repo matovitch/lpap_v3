@@ -315,19 +315,19 @@ def run_phase3b(device, images_path, mo, phase3b_button, progress_view, root, st
 
     p3b_result = phase3b.train(
         root,
-        run="phase3b-enriched-ce01-scratch-3e5",
+        run="phase3b-softlpap-r1b-ce01-3e5",
         from_scratch=True,
         overrides={
             "learning_rate": 3e-5,
             "warmup_steps": 1000,
             "schedule": "constant",
             "enc_res_ce_weight": 0.01,
-            "run.steps": 74000,
+            "run.steps": 100000,
             "run.budget_minutes": 360.0,
         },
         upload=store.remote,
         images_path=images_path,
-        progress=progress_view("phase3b-enriched-ce01-scratch-3e5"),
+        progress=progress_view("phase3b-softlpap-r1b-ce01-3e5"),
         device=device,
     )
     p3b_result
