@@ -40,10 +40,6 @@ def amplitude_weights(code: ExactCode, *, power: float = 2.0) -> torch.Tensor:
     return code.amplitudes.abs().pow(power)
 
 
-def surrogate_ce(logits: torch.Tensor, code: ExactCode, *, power: float = 2.0) -> torch.Tensor:
-    return weighted_ce(logits, code.local_classes, amplitude_weights(code, power=power))
-
-
 def probe_ce(probe_logits: torch.Tensor, code: ExactCode, *, power: float = 2.0) -> torch.Tensor:
     return weighted_ce(probe_logits, code.probes, amplitude_weights(code, power=power))
 

@@ -30,7 +30,7 @@ noted explicitly.
 | **energizer** | Phase 3 direct Pre-Norm ResMLP (6 blks): raw signal `x` → energy `e` (`1024 → 1024`, identity skip, layout-agnostic). Replaces v2 `flow` / encoder | v3 |
 | **renderer** | shared direct Pre-Norm ResMLP (4 blks): restored energy → signal `x̂` (`1024 → 1024`, identity skip, layout-agnostic) | v3 |
 | **LPAP** | exact compression operator per pair, no params (`lpap_triton`) | v2 / v3 |
-| **surrogate** | per lossy pair LPAP-ring Transformer (12L/256d): tokens `e[..., G]` → local-class logits, differentiable stand-in for LPAP backward STE | v2 / v3 |
+| **surrogate** (`SoftLPAPSurrogate`) | per lossy pair parameter-free differentiable relaxation of exact LPAP (`k_max` soft displacement rolls in fp32 with `(tau, grad_scale)`): tokens `e[..., G]` → local-class log-probs for LPAP backward STE | v3 (replaced v2 Transformer) |
 | **frontend** | per lossy pair, no params: LPAP outputs → `(a, d)` | v2 / v3 |
 | **resolver** | per lossy pair LPAP-ring Transformer (8L/256d, raw amplitudes, no bucket pos emb): code → probe logits. Renamed from `decoder` in v2 | v3 (renamed) |
 | **restorer** | per lossy pair tapered direct Pre-Norm ResMLP (`3/2/1` blks, identity skip): scattered decoded energy `ê` → restored energy before shared `renderer` | v3 |

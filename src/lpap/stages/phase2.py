@@ -11,7 +11,7 @@ import torch
 from torch import nn
 
 from lpap.data import ImageSet
-from lpap.losses import accuracies, amplitude_weights, probe_ce, signal_l2, surrogate_ce
+from lpap.losses import accuracies, amplitude_weights, probe_ce, signal_l2
 from lpap.resmlp import tie_orthogonal_init
 from lpap.runtime.config import ConfigError, ModelConfig, load, to_dict
 from lpap.runtime.optim import learning_rate, make_optimizer
@@ -69,7 +69,7 @@ class Phase2Config:
 
 
 class Phase2Task:
-    """10-pass deterministic stacked supervision of lifters + surrogates + resolvers + restorers + renderer."""
+    """10-pass deterministic stacked supervision of lifters + resolvers + restorers + renderer."""
 
     best_metric = "rec/mean"
 
@@ -106,17 +106,14 @@ class Phase2Task:
         self.geometries = build_geometries(model, device)
 
         self.lifters = build_lifters(model, device)
-        self.surrogates = build_surrogates(model, self.geometries, device)
+        self.surrogates = build_surrogates(model, self.geometries, device, compile_step=config.compile)
         self.resolvers = build_resolvers(model, self.geometries, device)
         self.restorers = build_restorers(model, device)
         self.renderer = build_renderer(model, device)
         tie_orthogonal_init(self.lifters.base_lifter, self.renderer, seed=config.seed)
 
-        # Compiled handles for direct calls; uncompiled surrogates/resolvers go to functional_call.
+        # Compiled handles for direct calls; uncompiled resolvers go to functional_call.
         self._run_lifters = maybe_compile(self.lifters, enabled=config.compile, device=device)
-        self._run_surrogates = {
-            name: maybe_compile(mod, enabled=config.compile, device=device) for name, mod in self.surrogates.items()
-        }
         self._run_resolvers = {
             name: maybe_compile(mod, enabled=config.compile, device=device) for name, mod in self.resolvers.items()
         }
@@ -127,14 +124,12 @@ class Phase2Task:
 
         self.trainable_modules: tuple[nn.Module, ...] = (
             self.lifters,
-            self.surrogates,
             self.resolvers,
             self.restorers,
             self.renderer,
         )
         self._clip_groups: dict[str, list[nn.Parameter]] = {
             "rec": [p for m in (self.lifters, self.restorers, self.renderer) for p in m.parameters()],
-            "surr": list(self.surrogates.parameters()),
             "res": list(self.resolvers.parameters()),
         }
         self.all_params = [p for m in self.trainable_modules for p in m.parameters()]
@@ -156,7 +151,6 @@ class Phase2Task:
         # Lifters run in fp32 outside autocast so energies and exact LPAP codes are invariant to bf16 rounding.
         prefixes = self._run_lifters(residuals)
         rec_losses: list[torch.Tensor] = []
-        surr_ce_total = signals.new_zeros((), dtype=torch.float32)
         res_ce_total = signals.new_zeros((), dtype=torch.float32)
         metrics: dict[str, torch.Tensor] = {}
 
@@ -180,7 +174,6 @@ class Phase2Task:
                     geometry,
                     surrogate=self.surrogates[name],
                     resolver=self.resolvers[name],
-                    run_surrogate=self._run_surrogates[name],
                     run_resolver=self._run_resolvers[name],
                     run_restorer=self._run_restorers[name],
                     run_renderer=self._run_renderer,
@@ -198,27 +191,22 @@ class Phase2Task:
                 rec_losses.append(tier_mse)
                 metrics[f"rec/{name}"] = tier_mse.detach()
 
-                # Detached CE losses averaged per prefix (÷K) so denominator matches K separate passes.
-                s_ces: list[torch.Tensor] = []
+                # Detached resolver CE averaged per prefix (÷K) so denominator matches K separate passes.
                 r_ces: list[torch.Tensor] = []
                 for k_idx in range(k_count):
                     lo, hi = k_idx * batch_size, (k_idx + 1) * batch_size
                     sub_code = slice_exact_code(out.code, lo, hi)
-                    s_ces.append(surrogate_ce(out.surr_logits_det[lo:hi], sub_code, power=self._ce_weight_power))
                     r_ces.append(probe_ce(out.res_logits_det[lo:hi], sub_code, power=self._ce_weight_power))
-                s_ce_tier = torch.stack(s_ces).mean()
                 r_ce_tier = torch.stack(r_ces).mean()
-                surr_ce_total = surr_ce_total + s_ce_tier
                 res_ce_total = res_ce_total + r_ce_tier
 
-                metrics[f"surr_ce/{name}"] = s_ce_tier.detach()
                 metrics[f"res_ce/{name}"] = r_ce_tier.detach()
 
                 # Track accuracies & support stats on full-stack prefix e_ll (last chunk).
                 ll_lo = (k_count - 1) * batch_size
                 ll_code = slice_exact_code(out.code, ll_lo, k_count * batch_size)
                 ll_weights = amplitude_weights(ll_code)
-                s_acc, s_wacc = accuracies(out.surr_logits_det[ll_lo:], ll_code.local_classes, ll_weights)
+                s_acc, s_wacc = accuracies(out.surr_logits[ll_lo:], ll_code.local_classes, ll_weights)
                 r_acc, r_wacc = accuracies(out.res_logits_det[ll_lo:], ll_code.probes, ll_weights)
                 metrics[f"surr_acc/{name}"] = s_acc
                 metrics[f"surr_wacc/{name}"] = s_wacc
@@ -235,11 +223,10 @@ class Phase2Task:
             metrics[f"rec_pair/{self.lossless_spec.name}_from_{self.lossless_spec.name}"] = mse_ll.detach()
 
             rec_mean = torch.stack(rec_losses).sum() / rung_count
-            total = rec_mean + surr_ce_total + res_ce_total
+            total = rec_mean + res_ce_total
 
         metrics["loss/total"] = total.detach()
         metrics["loss/rec"] = rec_mean.detach()
-        metrics["loss/surr_ce"] = surr_ce_total.detach()
         metrics["loss/res_ce"] = res_ce_total.detach()
         metrics["rec/mean"] = rec_mean.detach()
         return total, metrics
@@ -349,7 +336,6 @@ class Phase2Task:
             "model": to_dict(self.model),
             "teacher": self.teacher.to_payload(),
             "lifters": {k: v.detach().cpu().clone() for k, v in self.lifters.state_dict().items()},
-            "surrogates": {k: v.detach().cpu().clone() for k, v in self.surrogates.state_dict().items()},
             "resolvers": {k: v.detach().cpu().clone() for k, v in self.resolvers.state_dict().items()},
             "restorers": {k: v.detach().cpu().clone() for k, v in self.restorers.state_dict().items()},
             "renderer": {k: v.detach().cpu().clone() for k, v in self.renderer.state_dict().items()},
@@ -367,7 +353,6 @@ class Phase2Task:
         w = state["weights"]
         verify_model_match(w, self.model, label="phase2 resume checkpoint")
         self.lifters.load_state_dict(w["lifters"])
-        self.surrogates.load_state_dict(w["surrogates"])
         self.resolvers.load_state_dict(w["resolvers"])
         self.restorers.load_state_dict(w["restorers"])
         self.renderer.load_state_dict(w["renderer"])

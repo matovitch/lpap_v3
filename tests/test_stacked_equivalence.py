@@ -6,10 +6,10 @@ import copy
 
 import torch
 
-from lpap.codec import decoded_energy, frontend, resolver_through, surrogate_through
+from lpap.codec import decoded_energy, frontend, resolver_through
 from lpap.data import ImageSet
 from lpap.geometry import PairSpec
-from lpap.losses import probe_ce, signal_l2, surrogate_ce
+from lpap.losses import probe_ce, signal_l2
 from lpap.lpap import exact_code
 from lpap.pca import PCATeacher
 from lpap.resolver import ResolverConfig
@@ -25,27 +25,24 @@ def _naive_10pass_loss(task: Phase2Task, signals: torch.Tensor) -> torch.Tensor:
     prefixes = task.lifters(residuals)
     rung_count = len(task.pair_names)
     rec_losses: list[torch.Tensor] = []
-    surr_ce_total = signals.new_zeros((), dtype=torch.float32)
     res_ce_total = signals.new_zeros((), dtype=torch.float32)
 
     for tier_idx, spec in enumerate(task.lossy_specs):
         name = spec.name
         geometry = task.geometries[name]
         pair_mses: list[torch.Tensor] = []
-        s_ces: list[torch.Tensor] = []
         r_ces: list[torch.Tensor] = []
         for prefix_idx in range(tier_idx, rung_count):
             energy = prefixes[prefix_idx]
             tokens = geometry.fold(energy)
             code = exact_code(energy, geometry, use_triton=False)
-            s_logits_through = surrogate_through(task.surrogates[name], tokens)
-            inputs = frontend(tokens, code, geometry, s_logits_through)
+            s_logits = task.surrogates[name](tokens)
+            inputs = frontend(tokens, code, geometry, s_logits)
             p_logits_through = resolver_through(task.resolvers[name], inputs)
             dec_e = decoded_energy(inputs, p_logits_through, geometry)
             x_hat = task.renderer(task.restorers[name](dec_e))
 
             pair_mses.append(signal_l2(x_hat, targets[tier_idx]))
-            s_ces.append(surrogate_ce(task.surrogates[name](tokens.detach()), code))
             r_ces.append(
                 probe_ce(
                     task.resolvers[name](inputs.amplitudes.detach(), inputs.dib_weights.detach()),
@@ -53,12 +50,11 @@ def _naive_10pass_loss(task: Phase2Task, signals: torch.Tensor) -> torch.Tensor:
                 )
             )
         rec_losses.append(torch.stack(pair_mses).mean())
-        surr_ce_total = surr_ce_total + torch.stack(s_ces).mean()
         res_ce_total = res_ce_total + torch.stack(r_ces).mean()
 
     rec_losses.append(signal_l2(task.renderer(prefixes[-1]), targets[-1]))
     rec_mean = torch.stack(rec_losses).sum() / rung_count
-    return rec_mean + surr_ce_total + res_ce_total
+    return rec_mean + res_ce_total
 
 
 def test_stacked_10pass_matches_naive_10pass_loss_and_grads() -> None:
@@ -71,7 +67,7 @@ def test_stacked_10pass_matches_naive_10pass_loss_and_grads() -> None:
         renderer_blocks=1,
         energizer_blocks=2,
         resmlp_d_ff=128,
-        surrogate=SurrogateConfig(hidden_dim=16, layer_count=1, head_count=2),
+        surrogate=SurrogateConfig(),
         resolver=ResolverConfig(hidden_dim=16, layer_count=1, head_count=2),
         pairs=(
             PairSpec("c8_k4", bucket_count=8, k_max=4, permutation_seed=11),

@@ -34,7 +34,7 @@ def _tiny_model() -> ModelConfig:
         renderer_blocks=1,
         energizer_blocks=1,
         resmlp_d_ff=128,
-        surrogate=SurrogateConfig(hidden_dim=16, layer_count=1, head_count=2),
+        surrogate=SurrogateConfig(),
         resolver=ResolverConfig(hidden_dim=16, layer_count=1, head_count=2),
     )
 

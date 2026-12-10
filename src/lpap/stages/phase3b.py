@@ -1,4 +1,4 @@
-"""Phase 3b: raw end-to-end joint fine-tuning (energizer + surrogates + resolvers + restorers + renderer)."""
+"""Phase 3b: raw end-to-end joint fine-tuning (energizer + resolvers + restorers + renderer)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import torch
 from torch import nn
 
 from lpap.data import ImageSet
-from lpap.losses import accuracies, amplitude_weights, probe_ce, signal_l2, surrogate_ce
+from lpap.losses import accuracies, amplitude_weights, probe_ce, signal_l2
 from lpap.resmlp import tie_orthogonal_init
 from lpap.runtime.config import ConfigError, ModelConfig, load, to_dict
 from lpap.runtime.optim import VALID_SCHEDULES, learning_rate, make_optimizer
@@ -138,7 +138,7 @@ class Phase3bTask:
         self.geometries = build_geometries(model, device)
 
         self.energizer = build_energizer(model, device)
-        self.surrogates = build_surrogates(model, self.geometries, device)
+        self.surrogates = build_surrogates(model, self.geometries, device, compile_step=config.compile)
         self.resolvers = build_resolvers(model, self.geometries, device)
         self.restorers = build_restorers(model, device)
         self.renderer = build_renderer(model, device)
@@ -151,15 +151,11 @@ class Phase3bTask:
             if phase3a_weights is not None:
                 self.energizer.load_state_dict(phase3a_weights["energizer"])
             if phase2_weights is not None:
-                self.surrogates.load_state_dict(phase2_weights["surrogates"])
                 self.resolvers.load_state_dict(phase2_weights["resolvers"])
                 self.restorers.load_state_dict(phase2_weights["restorers"])
                 self.renderer.load_state_dict(phase2_weights["renderer"])
 
         self._run_energizer = maybe_compile(self.energizer, enabled=config.compile, device=device)
-        self._run_surrogates = {
-            name: maybe_compile(mod, enabled=config.compile, device=device) for name, mod in self.surrogates.items()
-        }
         self._run_resolvers = {
             name: maybe_compile(mod, enabled=config.compile, device=device) for name, mod in self.resolvers.items()
         }
@@ -170,14 +166,12 @@ class Phase3bTask:
 
         self.trainable_modules: tuple[nn.Module, ...] = (
             self.energizer,
-            self.surrogates,
             self.resolvers,
             self.restorers,
             self.renderer,
         )
         self._clip_groups: dict[str, list[nn.Parameter]] = {
             "rec": [p for m in (self.energizer, self.restorers, self.renderer) for p in m.parameters()],
-            "surr": list(self.surrogates.parameters()),
             "res": list(self.resolvers.parameters()),
         }
         self.all_params = [p for m in self.trainable_modules for p in m.parameters()]
@@ -214,7 +208,6 @@ class Phase3bTask:
 
         rec_losses: list[torch.Tensor] = []
         enc_res_ces: list[torch.Tensor] = []
-        surr_ce_total = signals.new_zeros((), dtype=torch.float32)
         res_ce_total = signals.new_zeros((), dtype=torch.float32)
 
         with autocast(self.device):
@@ -226,7 +219,6 @@ class Phase3bTask:
                     geometry,
                     surrogate=self.surrogates[name],
                     resolver=self.resolvers[name],
-                    run_surrogate=self._run_surrogates[name],
                     run_resolver=self._run_resolvers[name],
                     run_restorer=self._run_restorers[name],
                     run_renderer=self._run_renderer,
@@ -236,17 +228,14 @@ class Phase3bTask:
                 rec_losses.append(mse)
                 metrics[f"rec/{name}"] = mse.detach()
 
-                s_ce = surrogate_ce(out.surr_logits_det, out.code, power=self._ce_weight_power)
                 r_ce = probe_ce(out.res_logits_det, out.code, power=self._ce_weight_power)
-                surr_ce_total = surr_ce_total + s_ce
                 res_ce_total = res_ce_total + r_ce
                 if self.config.enc_res_ce_weight > 0.0:
                     enc_res_ces.append(probe_ce(out.res_logits_through, out.code, power=self._ce_weight_power))
 
                 weights = amplitude_weights(out.code)
-                s_acc, s_wacc = accuracies(out.surr_logits_det, out.code.local_classes, weights)
+                s_acc, s_wacc = accuracies(out.surr_logits, out.code.local_classes, weights)
                 r_acc, r_wacc = accuracies(out.res_logits_det, out.code.probes, weights)
-                metrics[f"surr_ce/{name}"] = s_ce.detach()
                 metrics[f"res_ce/{name}"] = r_ce.detach()
                 metrics[f"surr_acc/{name}"] = s_acc
                 metrics[f"surr_wacc/{name}"] = s_wacc
@@ -261,7 +250,7 @@ class Phase3bTask:
             metrics[f"rec/{self.lossless_spec.name}"] = mse_ll.detach()
 
             rec_mean = torch.stack(rec_losses).sum() / rung_count
-            total = rec_mean + surr_ce_total + res_ce_total
+            total = rec_mean + res_ce_total
             if enc_res_ces:
                 enc_res_ce = torch.stack(enc_res_ces).mean()
                 enc_res_ce_weighted = self.config.enc_res_ce_weight * enc_res_ce
@@ -273,7 +262,6 @@ class Phase3bTask:
 
         metrics["loss/total"] = total.detach()
         metrics["loss/rec"] = rec_mean.detach()
-        metrics["loss/surr_ce"] = surr_ce_total.detach()
         metrics["loss/res_ce"] = res_ce_total.detach()
         metrics["rec/mean"] = rec_mean.detach()
         return total, metrics
@@ -283,7 +271,6 @@ class Phase3bTask:
             "stage": "phase3b",
             "model": to_dict(self.model),
             "energizer": {k: v.detach().cpu().clone() for k, v in self.energizer.state_dict().items()},
-            "surrogates": {k: v.detach().cpu().clone() for k, v in self.surrogates.state_dict().items()},
             "resolvers": {k: v.detach().cpu().clone() for k, v in self.resolvers.state_dict().items()},
             "restorers": {k: v.detach().cpu().clone() for k, v in self.restorers.state_dict().items()},
             "renderer": {k: v.detach().cpu().clone() for k, v in self.renderer.state_dict().items()},
@@ -291,7 +278,6 @@ class Phase3bTask:
 
     def _load_module_weights(self, w: dict[str, Any]) -> None:
         self.energizer.load_state_dict(w["energizer"])
-        self.surrogates.load_state_dict(w["surrogates"])
         self.resolvers.load_state_dict(w["resolvers"])
         self.restorers.load_state_dict(w["restorers"])
         self.renderer.load_state_dict(w["renderer"])

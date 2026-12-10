@@ -316,6 +316,17 @@ class LoadedRun:
         )
 
 
+def _parse_model_for_inspection(raw: dict[str, Any] | None) -> tuple[ModelConfig, bool]:
+    """Parse ``model`` from a checkpoint, tolerating legacy Transformer ``surrogate`` tables for read-only inspection."""
+    if raw is None:
+        return load_model(), False
+    surr = raw.get("surrogate")
+    if isinstance(surr, dict) and "hidden_dim" in surr:
+        patched = {**raw, "surrogate": {"tau": 0.05, "grad_scale": 0.2, "ckpt_chunk": 0}}
+        return from_dict(ModelConfig, patched), True
+    return from_dict(ModelConfig, raw), False
+
+
 def load_run_checkpoint(
     store: ArtifactStore,
     run: str,
@@ -337,7 +348,7 @@ def load_run_checkpoint(
 
     # Phase 1 PCA-only artifact (pca.pt)
     if "pca" in payload and "weights" not in payload and "stage" not in payload:
-        model = from_dict(ModelConfig, payload["model"]) if "model" in payload else load_model()
+        model, _ = _parse_model_for_inspection(payload.get("model"))
         teacher: Teacher = PCATeacher.from_payload(payload["pca"], device=dev)
         return LoadedRun(
             run=run,
@@ -353,7 +364,7 @@ def load_run_checkpoint(
 
     w = extract_weights(payload)
     stage = str(w.get("stage", "unknown"))
-    model = from_dict(ModelConfig, w["model"]) if "model" in w else load_model()
+    model, legacy_surrogate = _parse_model_for_inspection(w.get("model"))
     geoms = build_geometries(model, dev)
 
     energizer = None
@@ -373,9 +384,8 @@ def load_run_checkpoint(
         lifters.eval()
 
     surrogates = None
-    if "surrogates" in w:
+    if "resolvers" in w and not legacy_surrogate:
         surrogates = build_surrogates(model, geoms, dev)
-        surrogates.load_state_dict(w["surrogates"])
         surrogates.eval()
 
     resolvers = None

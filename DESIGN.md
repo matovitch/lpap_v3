@@ -124,23 +124,21 @@ grade against `x_C*`:
 **Explicit loss & gradient contract:**
 
     L_p2 = (1/4) · Σ_{C ∈ {128,256,512,ll}} mean_{C' ≥ C} MSE(x̂_{C,C'}, x_C*)
-         + Σ_{C ∈ {128,256,512}} mean_{C' ≥ C} [ λ_s · CE_a2(surrogate_C, e_{C'})
-                                               + λ_d · CE_a2(resolver_C, e_{C'}) ]
+         + Σ_{C ∈ {128,256,512}} mean_{C' ≥ C} CE(resolver_C, e_{C'})
 
-- Exact `FOUNDATION §2` straight-through gradient routing (carried over from
-  `lpap_v2`): exact LPAP forward (`a, d, b_idx` from `lpap_triton`),
-  `surrogate_through` and `resolver_through` evaluated with detached parameters
-  for the L2 backward path, while `surrogate_ce` and `probe_ce` train
-  `surrogate_C` and `resolver_C` on detached inputs/codes.
-- CE losses & clipping: `surrogate_ce` and `probe_ce` are unscaled (`1.0×`),
-  averaged per tier across prefixes (`÷4`, `÷3`, `÷2`) and **summed** across
-  lossy tiers. Because each tier's `surrogate_C` and `resolver_C` have disjoint
-  parameters and train on detached inputs — and gradient clipping is applied
-  independently per objective group (`rec`, `surr`, `res`) — no `ce_loss_weight`
-  equalizer is needed and every tier's CE gradient scale stays invariant to the
-  number of lossy tiers. In Phase 3b, optional `enc_res_ce_weight` (default
-  `0.0`) adds `enc_res_ce_weight · mean_C probe_ce(res_logits_through_C, code)`
-  directly into the Energizer without updating Resolver weights.
+- Exact `FOUNDATION §2` straight-through gradient routing: exact LPAP forward
+  (`a, d, b_idx` from `lpap_triton`), parameter-free `SoftLPAPSurrogate` and
+  detached-parameter `resolver_through` for the L2 backward path, while
+  `probe_ce` trains `resolver_C` on detached `(a, w)` inputs.
+- CE loss & clipping: `probe_ce` is unscaled (`1.0×`), averaged per tier across
+  prefixes (`÷4`, `÷3`, `÷2`) and **summed** across lossy tiers. Because each
+  tier's `resolver_C` has disjoint parameters and trains on detached inputs —
+  and gradient clipping is applied independently per objective group (`rec`,
+  `res`) — no `ce_loss_weight` equalizer is needed and every tier's CE gradient
+  scale stays invariant to the number of lossy tiers. In Phase 3b, optional
+  `enc_res_ce_weight` (default `0.0`) adds
+  `enc_res_ce_weight · mean_C probe_ce(res_logits_through_C, code)` directly
+  into the Energizer without updating Resolver weights.
 - **Explicit departures from `lpap_v2` `FOUNDATION.md`:**
   1. Direct Pre-Norm ResMLPs replace the 4-step 1D-Hilbert `FlowField`.
   2. Energy `e_C` is left **free** (no per-sample mean anchoring).
@@ -173,12 +171,12 @@ All Pre-Norm ResMLPs operate uniformly on `d_model = 1024` with hidden width
   1 blk + `Linear₀` (~5.2M).
 - Tapered per-pair `restorer_C` (`3 / 2 / 1` blks = `12.6M / 8.4M / 4.2M`,
   ~25.2M total — heavier for `c128` with 87.5% dropped coords, lighter for
-  `c512`), alongside the LPAP-ring Transformers (`surrogate`: 12L/256d ~9.5M
-  × 3 = 28.5M, `resolver`: 8L/256d ~6.3M × 3 = 19M).
+  `c512`), alongside parameter-free `SoftLPAPSurrogate` (0 params) and the
+  `resolver` Transformers (`8L/256d` ~6.3M × 3 = 19M).
 - Shared `renderer`: 4 blks (~17M).
 - Phase 3 `energizer`: 6 blks (~25.2M).
-Phase 2 totals ~137M params (~15–25 GB VRAM at `B = 64` including the 9
-stacked Transformer passes, leaving ample headroom and fast step times).
+Phase 2 totals ~108M params (28.5M fewer than with learned Transformer
+surrogates, with substantially lower VRAM and faster step times).
 
 Why this replaces the earlier `judge` + `spread` design:
 - **No `judge` / Hessian:** supervising `x̂_C` directly against `x_C*`
@@ -200,16 +198,15 @@ frozen Phase 3b codec can itself be looped back as the Phase 2 teacher
 1. **3a — Distill `energizer`:** freeze the teacher and the Phase 2 lifter stack, and
    train a single 6-block layout-agnostic `energizer(x) → e` on
    `MSE(energizer(x), e_ll)`.
-2. **3b — Raw end-to-end fine-tune (~115M params, 4 passes/step):** discard the
-   teacher and lifters; initialize `surrogate_C`, `resolver_C`, `restorer_C`, and
-   `renderer` from their Phase 2 weights; fine-tune the full system on raw
-   signal L2 with equal `1/4` tier weights (`C ∈ {128, 256, 512, ll}`) plus
-   `λ_ce · (CE_a2(surrogate_C) + CE_a2(resolver_C))` under the same
-   `FOUNDATION §2` routing (exact LPAP forward, `surrogate_C` for backward STE):
+2. **3b — Raw end-to-end fine-tune (~86M params, 4 passes/step):** discard the
+   teacher and lifters; initialize `resolver_C`, `restorer_C`, and `renderer`
+   from their Phase 2 weights; fine-tune the full system on raw signal L2 with
+   equal `1/4` tier weights (`C ∈ {128, 256, 512, ll}`) plus `probe_ce` under
+   the same `FOUNDATION §2` routing (exact LPAP forward, parameter-free
+   `SoftLPAPSurrogate` for backward STE):
 
        L_p3b = (1/4) · Σ_{C ∈ {128,256,512,ll}} MSE(x̂_C, x)
-             + Σ_{C ∈ {128,256,512}} [ λ_s · CE_a2(surrogate_C, e)
-                                     + λ_d · CE_a2(resolver_C, e) ]
+             + Σ_{C ∈ {128,256,512}} CE(resolver_C, e)
 
 ## First checks (empirical baselines on `valA`)
 
@@ -231,15 +228,15 @@ frozen Phase 3b codec can itself be looped back as the Phase 2 teacher
   (unit tests on PCA/RMS/shapes/zero-init/gradient routing → 1-batch overfit &
   grad-norm audit → short smoke run inspecting `energy_mean`/`energy_std`,
   `surrogate_weighted_acc`, `probe_weighted_acc`, and per-tier MSEs).
-- **Precision contract (fp32 energy producers & LPAP codes; bf16 backend):**
+- **Precision contract (fp32 energy producers, LPAP codes & SoftLPAP; bf16 learned backend):**
   The energy producers (`LifterStack` in Phase 2/3a and `energizer` in
-  Phase 3a/3b) run in **fp32 outside autocast**, and `exact_code`, `frontend`,
-  and `decoded_energy` always operate in **fp32**. This guarantees exact parity
-  between CUDA training/validation and fp32 inference with zero bf16 rounding
-  flips in discrete LPAP bucket selection (at negligible cost relative to the
-  LPAP-ring Transformers). Backend modules (`surrogate`, `resolver`, `restorer`,
-  `renderer`) run under `torch.amp.autocast("cuda", dtype=torch.bfloat16)` with
-  fp32 residual accumulation in `ResMLP`. (The 16-bit figure in
+  Phase 3a/3b) run in **fp32 outside autocast**, and `exact_code`,
+  `SoftLPAPSurrogate`, `frontend`, and `decoded_energy` always operate in
+  **fp32**. This guarantees exact parity between CUDA training/validation and
+  fp32 inference with zero bf16 rounding flips in discrete LPAP bucket
+  selection. Learned backend modules (`resolver`, `restorer`, `renderer`) run
+  under `torch.amp.autocast("cuda", dtype=torch.bfloat16)` with fp32 residual
+  accumulation in `ResMLP`. (The 16-bit figure in
   `C_eff ≈ C · (16 + H(dib)) / 16` refers only to serialized wire-format
   amplitudes.)
 - **Checkpoint selection (`best.pt`):** Phase 2 selects on `rec/mean` (10-pass

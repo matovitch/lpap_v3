@@ -22,7 +22,7 @@ from lpap.runtime.config import ModelConfig
 from lpap.runtime.run import RunConfig
 from lpap.stages.phase2 import Phase2Config, Phase2Task
 from lpap.stages.phase3b import Phase3bConfig, Phase3bTask
-from lpap.surrogate import SurrogateConfig
+from lpap.surrogate import SoftLPAPSurrogate, SurrogateConfig
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for bf16 + compile smoke tests")
 
@@ -41,7 +41,7 @@ def _small_cuda_model() -> ModelConfig:
         renderer_blocks=1,
         energizer_blocks=2,
         resmlp_d_ff=128,
-        surrogate=SurrogateConfig(hidden_dim=32, layer_count=1, head_count=2),
+        surrogate=SurrogateConfig(),
         resolver=ResolverConfig(hidden_dim=32, layer_count=1, head_count=2, enriched_inputs=True),
     )
 
@@ -137,6 +137,41 @@ def test_cuda_bf16_compile_phase2_and_phase3b_smoke():
     val3b = p3b_task.validate()
     assert math.isfinite(val3b["rec/mean"])
     del p3b_task
+    torch._dynamo.reset()
+    gc.collect()
+    torch.cuda.empty_cache()
+
+
+def test_soft_lpap_compiled_matches_eager_under_bf16_autocast():
+    device = torch.device("cuda")
+    torch.manual_seed(0)
+    geom = PairGeometry(PairSpec("c16_k4", 16, 4, 11), 64).to(device)
+    cfg = SurrogateConfig(tau=0.05, grad_scale=0.2)
+    eager = SoftLPAPSurrogate(geom, cfg, compile_step=False).to(device)
+    compiled = SoftLPAPSurrogate(geom, cfg, compile_step=True).to(device)
+
+    for batch_size in (1, 4, 16):
+        tokens = torch.randn(batch_size, geom.bucket_count, geom.probe_count, device=device)
+        t_eager = tokens.clone().requires_grad_(True)
+        t_comp = tokens.clone().requires_grad_(True)
+        weight = torch.randn(batch_size, geom.bucket_count, geom.class_count, device=device)
+
+        with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
+            out_eager = eager(t_eager)
+            out_comp = compiled(t_comp)
+
+        assert out_eager.dtype == torch.float32
+        assert out_comp.dtype == torch.float32
+        p_eager = torch.softmax(out_eager, dim=-1)
+        p_comp = torch.softmax(out_comp, dim=-1)
+        assert torch.allclose(p_comp, p_eager, atol=1e-5, rtol=1e-4)
+
+        (p_eager * weight).sum().backward()
+        (p_comp * weight).sum().backward()
+        assert t_eager.grad is not None and t_comp.grad is not None
+        assert torch.isfinite(t_comp.grad).all()
+        assert torch.allclose(t_comp.grad, t_eager.grad, atol=1e-4, rtol=1e-3)
+
     torch._dynamo.reset()
     gc.collect()
     torch.cuda.empty_cache()

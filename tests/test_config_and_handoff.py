@@ -34,7 +34,7 @@ def _base_model(*, d_ff: int = 128) -> ModelConfig:
         renderer_blocks=1,
         energizer_blocks=1,
         resmlp_d_ff=d_ff,
-        surrogate=SurrogateConfig(hidden_dim=16, layer_count=1, head_count=2),
+        surrogate=SurrogateConfig(),
         resolver=ResolverConfig(hidden_dim=16, layer_count=1, head_count=2),
     )
 
@@ -45,7 +45,7 @@ def test_model_config_rejects_bad_pair_order_and_rung_widths():
         renderer_blocks=1,
         energizer_blocks=1,
         resmlp_d_ff=128,
-        surrogate=SurrogateConfig(hidden_dim=16, layer_count=1, head_count=2),
+        surrogate=SurrogateConfig(),
         resolver=ResolverConfig(hidden_dim=16, layer_count=1, head_count=2),
     )
 
@@ -226,11 +226,11 @@ def test_phase3b_continuation_loads_all_weights_and_checks_model(tmp_path: Path)
     )
     saved = torch.load(tmp_path / "runs" / "p3b-s1" / "best.pt", map_location="cpu", weights_only=False)["weights"]
 
-    # Continuation via Phase3bTask copies all five module families and starts at step 0.
+    # Continuation via Phase3bTask copies all four trainable module families and starts at step 0.
     cfg3b = load(Phase3bConfig, "phase3b", common_overrides)
     cont = Phase3bTask(model_a, cfg3b, ImageSet(raw, device), phase3b_weights=saved, device=device)
     assert cont.step_count == 0
-    for key in ("energizer", "surrogates", "resolvers", "restorers", "renderer"):
+    for key in ("energizer", "resolvers", "restorers", "renderer"):
         for name, tensor in saved[key].items():
             assert torch.equal(cont.weights()[key][name], tensor), f"mismatch in {key}.{name}"
 
@@ -499,7 +499,7 @@ def test_ce_weight_power_l1_vs_l2_and_validation() -> None:
     with pytest.raises(ConfigError, match="ce_weight_power"):
         load(Phase3bConfig, "phase3b", {"ce_weight_power": -1.0})
 
-    # Verify Phase3bTask passes ce_weight_power through to surrogate_ce and probe_ce.
+    # Verify Phase3bTask passes ce_weight_power through to probe_ce.
     model = _base_model(d_ff=64)
     raw = torch.randint(0, 256, (32, 1, 8, 8), dtype=torch.uint8, generator=torch.Generator().manual_seed(7))
     ds = ImageSet(raw, "cpu")
@@ -524,7 +524,6 @@ def test_ce_weight_power_l1_vs_l2_and_validation() -> None:
     _, m1 = t_l1.compute_batch_loss(batch)
     _, m2 = t_l2.compute_batch_loss(batch)
     assert not torch.isclose(m1["loss/res_ce"], m2["loss/res_ce"])
-    assert not torch.isclose(m1["loss/surr_ce"], m2["loss/surr_ce"])
 
 
 def test_phase2_and_phase3b_scratch_start_with_matched_orthogonal_identity() -> None:

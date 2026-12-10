@@ -45,7 +45,6 @@ from lpap.stages._common import (
     build_renderer,
     build_resolvers,
     build_restorers,
-    build_surrogates,
 )
 from lpap.surrogate import SurrogateConfig
 
@@ -59,7 +58,7 @@ def _tiny_model() -> ModelConfig:
         renderer_blocks=1,
         energizer_blocks=1,
         resmlp_d_ff=32,
-        surrogate=SurrogateConfig(hidden_dim=16, layer_count=1, head_count=2),
+        surrogate=SurrogateConfig(),
         resolver=ResolverConfig(hidden_dim=16, layer_count=1, head_count=2),
         pairs=(
             PairSpec("c16_k4", bucket_count=16, k_max=4),
@@ -151,7 +150,6 @@ def test_end_to_end_inspect_and_plots(tmp_path: Path) -> None:
         "stage": "phase3b",
         "model": to_dict(model),
         "energizer": build_energizer(model, dev).state_dict(),
-        "surrogates": build_surrogates(model, geoms, dev).state_dict(),
         "resolvers": build_resolvers(model, geoms, dev).state_dict(),
         "restorers": build_restorers(model, dev).state_dict(),
         "renderer": build_renderer(model, dev).state_dict(),
@@ -161,7 +159,16 @@ def test_end_to_end_inspect_and_plots(tmp_path: Path) -> None:
 
     loaded = load_run_checkpoint(store, "demo-s1", filename="best.pt", device=dev)
     assert loaded.has_codec
+    assert loaded.surrogates is not None
     assert loaded.step == 100
+
+    # Legacy Transformer-surrogate checkpoint still loads cleanly for inspection with surrogates=None.
+    legacy_model = {**to_dict(model), "surrogate": {"hidden_dim": 16, "layer_count": 1, "head_count": 2}}
+    legacy_weights = {**weights, "model": legacy_model, "surrogates": {}}
+    checkpoint.save({"step": 50, "best": 0.02, "weights": legacy_weights}, store.local("legacy-s1", "best.pt"))
+    legacy_loaded = load_run_checkpoint(store, "legacy-s1", filename="best.pt", device=dev)
+    assert legacy_loaded.has_codec
+    assert legacy_loaded.surrogates is None
 
     n_eval = ds.validation.numel()
     report = evaluate_run(loaded, ds, n_eval=n_eval, batch_size=8, pca=pca)

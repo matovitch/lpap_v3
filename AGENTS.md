@@ -11,13 +11,13 @@
 ## Pipeline overview
 
 1. **Phase 1 (`lpap.stages.phase1.fit`)**: exact float64 PCA on train split (`valA` validation), saves `pca.pt` with rung widths `148 / 296 / 584 / 1024` and per-slice scalar RMS.
-2. **Phase 2 (`lpap.stages.phase2.train`)**: tapered additive lifter stack (`lift_128 + delta_256 + delta_512 + delta_ll`) + layout-agnostic LPAP backend (`surrogates`, `resolvers`, `restorers`, `renderer`) trained via 10 deterministic upper-triangular sublosses.
+2. **Phase 2 (`lpap.stages.phase2.train`)**: tapered additive lifter stack (`lift_128 + delta_256 + delta_512 + delta_ll`) + layout-agnostic LPAP backend (parameter-free `SoftLPAPSurrogate` + trainable `resolvers`, `restorers`, `renderer`) trained via 10 deterministic upper-triangular sublosses.
 3. **Phase 3a (`lpap.stages.phase3a.train`)**: freeze PCA + lifters; distill direct 6-block `energizer(x) → e_ll` on MSE with downstream exact-LPAP validation checks.
-4. **Phase 3b (`lpap.stages.phase3b.train`)**: discard PCA + lifters; fine-tune `energizer + surrogates + resolvers + restorers + renderer` end-to-end on raw signal L2 (equal `1/4` tier weights). Requires both `phase2_source` and `phase3a_source` unless `from_scratch=True` is explicitly set.
+4. **Phase 3b (`lpap.stages.phase3b.train`)**: discard PCA + lifters; fine-tune `energizer + resolvers + restorers + renderer` end-to-end on raw signal L2 (equal `1/4` tier weights) using parameter-free `SoftLPAPSurrogate` for LPAP STE. Requires both `phase2_source` and `phase3a_source` unless `from_scratch=True` is explicitly set.
 
 ## Precision & checkpoint invariants
 
-- Energy producers (`LifterStack`, `energizer`) run in **fp32 outside autocast**, and `exact_code`, `frontend`, and `decoded_energy` always run in **fp32**; backend modules (`surrogate`, `resolver`, `restorer`, `renderer`) run under CUDA `bf16` autocast.
+- Energy producers (`LifterStack`, `energizer`) run in **fp32 outside autocast**, and `exact_code`, `SoftLPAPSurrogate`, `frontend`, and `decoded_energy` always run in **fp32**; learned backend modules (`resolver`, `restorer`, `renderer`) run under CUDA `bf16` autocast.
 - `last.pt` (`state_dict()`) saves weights + AdamW optimizer + step + RNG state for exact resume; `best.pt` (`weights()`) saves weights + embedded `model` config for evaluation and handoffs.
 - All upstream and resume checkpoint loads check `verify_model_match(...)` against the active `ModelConfig`.
 

@@ -33,12 +33,12 @@ A signal `x ∈ ℝ^N` (`N = 1024`) is mapped to an unconstrained energy vector
   5. For the lossless pair `(C = N, k_max = 1)`, LPAP is the identity (`a = e`).
 - **Precision invariant:** The energy producers (`LifterStack` in Phase 2 / 3a
   and `energizer` in Phase 3a / 3b) always run in **fp32 outside autocast**, and
-  `exact_code`, `frontend`, and `decoded_energy` always operate in **fp32**.
-  This guarantees bit-consistent energies and discrete LPAP bucket selections
-  between CUDA training, validation, and fp32 inference (no bf16 rounding flips
-  in LPAP argmax). The backend Transformers and `ResMLP` decoders (`surrogate`,
-  `resolver`, `restorer`, `renderer`) run under CUDA `bf16` autocast (with fp32
-  residual accumulation inside `ResMLP`).
+  `exact_code`, `SoftLPAPSurrogate`, `frontend`, and `decoded_energy` always
+  operate in **fp32**. This guarantees bit-consistent energies and discrete LPAP
+  bucket selections between CUDA training, validation, and fp32 inference (no
+  bf16 rounding flips in LPAP argmax). The learned backend modules (`resolver`,
+  `restorer`, `renderer`) run under CUDA `bf16` autocast (with fp32 residual
+  accumulation inside `ResMLP`).
 
 ---
 
@@ -48,11 +48,15 @@ Exact LPAP selection is piecewise constant with respect to `e`, so training
 routes reconstruction gradients cleanly through a differentiable **surrogate**
 while keeping the **forward** pass strictly exact:
 
-### §2.1 Exact forward, detached-parameter backward (`surrogate_through`, `resolver_through`)
+### §2.1 Exact forward, differentiable backward (`SoftLPAPSurrogate`, `resolver_through`)
 
-- **Surrogate (`Surrogate`):** maps folded tokens `T ∈ ℝ^{B×C×P}` to local-class
-  logits `ℓ_s ∈ ℝ^{B×C×(k_max·P)}` using an LPAP-ring Transformer (relative
-  displacement attention bias, per-sample RMS-normalized token input).
+- **Surrogate (`SoftLPAPSurrogate`):** parameter-free differentiable relaxation
+  of exact LPAP. Maps folded tokens `T ∈ ℝ^{B×C×P}` to local-class
+  log-probabilities `ℓ_s ∈ ℝ^{B×C×(k_max·P)}` by unrolling `k_max` soft
+  displacement rolls in fp32 with temperature `tau` (default `0.05`) and
+  decoupled backward gradient scaling `grad_scale` (default `0.2`, applied as an
+  identity-forward STE scale so sharp decisions do not saturate the `rec`
+  gradient clip). Has zero learned parameters and requires no auxiliary CE loss.
 - **Resolver (`Resolver`):** maps transmitted code `(a, w)` to probe logits
   `ℓ_p ∈ ℝ^{B×C×P}` using a Transformer over per-bucket tokens derived strictly
   from `(a, w)` (source-lane + DIB embeddings, and when `enriched_inputs = true`,
@@ -61,10 +65,11 @@ while keeping the **forward** pass strictly exact:
   same-lane occupancy `occ_b` / `1 / occ_b`, and magnitude/signed same-lane
   contrast features — detached so `resolver_through` keeps clean linear input
   gradients into `e` while `res_ce` trains the enriched projections normally).
-- When computing the reconstruction path `L_rec`, both `surrogate` and
-  `resolver` are evaluated via `torch.func.functional_call` with **detached
-  parameters** (`surrogate_through`, `resolver_through`): gradients flow *through*
-  them into `e` (via `T`), never *into* their weights.
+- When computing the reconstruction path `L_rec`, `SoftLPAPSurrogate` is called
+  directly (parameter-free) and `resolver` is evaluated via
+  `torch.func.functional_call` with **detached parameters** (`resolver_through`):
+  gradients flow *through* `resolver` into `e` (via `T`), never *into* its
+  weights.
 
 ### §2.2 Frontend straight-through (`frontend`)
 
@@ -96,13 +101,16 @@ p_prob = softmax(ℓ_p, dim=-1)
 Forward is the exact expectation under the resolver's probe posterior; backward
 is plain autograd through `a`, `w`, and `ℓ_p`.
 
-### §2.4 Decoupled auxiliary CE losses
+### §2.4 Decoupled auxiliary CE loss
 
-`surrogate` and `resolver` weights train **exclusively** on `a²`-weighted
-cross-entropy evaluated on **detached** inputs:
+`resolver` weights train **exclusively** on amplitude-weighted cross-entropy
+evaluated on **detached** inputs:
 
-- `surrogate_ce(surrogate(T.detach()), code)` updates `surrogate` only.
 - `probe_ce(resolver(a.detach(), w.detach()), code)` updates `resolver` only.
+
+`SoftLPAPSurrogate` has zero learnable parameters and requires no surrogate CE
+loss (its `surr_acc` / `surr_wacc` agreement with exact LPAP is still tracked as
+a diagnostic).
 
 ---
 

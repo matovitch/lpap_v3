@@ -5,12 +5,12 @@ from __future__ import annotations
 import pytest
 import torch
 
-from lpap.codec import decoded_energy, frontend, resolver_through, surrogate_through
+from lpap.codec import decoded_energy, frontend, resolver_through
 from lpap.geometry import PairGeometry, PairSpec
 from lpap.losses import dib_entropy_bits, probe_ce
 from lpap.lpap import ExactCode, exact_code
 from lpap.resolver import Resolver, ResolverConfig
-from lpap.surrogate import Surrogate, SurrogateConfig
+from lpap.surrogate import SoftLPAPSurrogate, SurrogateConfig
 
 
 def _tiny_pair() -> PairGeometry:
@@ -24,8 +24,9 @@ def test_frontend_exact_forward_and_ste_gradient() -> None:
     tokens = geom.fold(energy)
     code = exact_code(energy, geom, use_triton=False)
 
-    surrogate = Surrogate(geom, SurrogateConfig(hidden_dim=16, layer_count=1, head_count=2))
-    logits = surrogate_through(surrogate, tokens)
+    surrogate = SoftLPAPSurrogate(geom, SurrogateConfig())
+    assert list(surrogate.parameters()) == []
+    logits = surrogate(tokens)
     inputs = frontend(tokens, code, geom, logits)
 
     assert torch.equal(inputs.amplitudes.detach(), code.amplitudes)
@@ -35,7 +36,72 @@ def test_frontend_exact_forward_and_ste_gradient() -> None:
     loss = inputs.amplitudes.square().sum() + inputs.dib_weights.square().sum()
     loss.backward()
     assert energy.grad is not None and energy.grad.abs().sum() > 0
-    assert all(p.grad is None for p in surrogate.parameters())
+
+
+def test_soft_lpap_surrogate_exact_limit_invariance_grad_scale_and_ckpt() -> None:
+    torch.manual_seed(0)
+    geom = _tiny_pair()
+    energy = torch.randn(8, 32)
+    code = exact_code(energy, geom, use_triton=False)
+    tokens = geom.fold(energy)
+
+    # Exact LPAP limit at small tau.
+    sharp = SoftLPAPSurrogate(geom, SurrogateConfig(tau=1e-4, grad_scale=1.0))
+    sharp_logits = sharp(tokens)
+    assert sharp_logits.shape == (8, geom.bucket_count, geom.class_count)
+    assert sharp_logits.argmax(-1).eq(code.local_classes).float().mean().item() > 0.99
+
+    # Probability mass conservation, scale invariance, and sign-flip invariance.
+    surr = SoftLPAPSurrogate(geom, SurrogateConfig(tau=0.05, grad_scale=1.0))
+    logits = surr(tokens)
+    probs = logits.exp()
+    assert torch.allclose(probs.sum(dim=-1), torch.ones_like(probs.sum(dim=-1)), atol=1e-5)
+    assert torch.allclose(surr(tokens * 7.5), logits, atol=1e-4)
+    assert torch.allclose(surr(-tokens), logits, atol=1e-6)
+
+    # Decoupled grad_scale preserves forward logits identically while scaling backward grads linearly.
+    t_full = tokens.detach().clone().requires_grad_(True)
+    t_scaled = tokens.detach().clone().requires_grad_(True)
+    t_zero = tokens.detach().clone().requires_grad_(True)
+    l_full = SoftLPAPSurrogate(geom, SurrogateConfig(tau=0.05, grad_scale=1.0))(t_full)
+    l_scaled = SoftLPAPSurrogate(geom, SurrogateConfig(tau=0.05, grad_scale=0.2))(t_scaled)
+    l_zero = SoftLPAPSurrogate(geom, SurrogateConfig(tau=0.05, grad_scale=0.0))(t_zero)
+    assert torch.equal(l_full.detach(), l_scaled.detach())
+    assert torch.equal(l_full.detach(), l_zero.detach())
+
+    w = torch.randn_like(l_full)
+    (l_full * w).sum().backward()
+    (l_scaled * w).sum().backward()
+    (l_zero * w).sum().backward()
+    assert t_full.grad is not None and t_scaled.grad is not None and t_zero.grad is not None
+    assert torch.allclose(t_scaled.grad, t_full.grad * 0.2, atol=1e-5, rtol=1e-4)
+    assert torch.allclose(t_zero.grad, torch.zeros_like(t_zero.grad), atol=1e-7)
+
+    # Activation checkpointing matches uncheckpointed forward and backward.
+    t_ckpt = tokens.detach().clone().requires_grad_(True)
+    l_ckpt = SoftLPAPSurrogate(geom, SurrogateConfig(tau=0.05, grad_scale=0.2, ckpt_chunk=2))(t_ckpt)
+    assert torch.allclose(l_ckpt, l_scaled, atol=1e-6)
+    (l_ckpt * w).sum().backward()
+    assert t_ckpt.grad is not None
+    assert torch.allclose(t_ckpt.grad, t_scaled.grad, atol=1e-5, rtol=1e-4)
+
+    # Zero input stays finite with finite gradients.
+    zeros = torch.zeros(2, geom.bucket_count, geom.probe_count, requires_grad=True)
+    z_out = surr(zeros)
+    assert torch.isfinite(z_out).all()
+    z_out.sum().backward()
+    assert zeros.grad is not None and torch.isfinite(zeros.grad).all()
+
+    # Config and lossless validation.
+    with pytest.raises(ValueError, match="tau"):
+        SurrogateConfig(tau=0.0)
+    with pytest.raises(ValueError, match="grad_scale"):
+        SurrogateConfig(grad_scale=-0.1)
+    with pytest.raises(ValueError, match="ckpt_chunk"):
+        SurrogateConfig(ckpt_chunk=-1)
+    lossless = PairGeometry(PairSpec("lossless", bucket_count=32, k_max=1), value_count=32)
+    with pytest.raises(ValueError, match="lossless"):
+        SoftLPAPSurrogate(lossless, SurrogateConfig())
 
 
 def test_resolver_through_detaches_resolver_params() -> None:
@@ -45,16 +111,15 @@ def test_resolver_through_detaches_resolver_params() -> None:
     tokens = geom.fold(energy)
     code = exact_code(energy, geom, use_triton=False)
 
-    surrogate = Surrogate(geom, SurrogateConfig(hidden_dim=16, layer_count=1, head_count=2))
+    surrogate = SoftLPAPSurrogate(geom, SurrogateConfig())
     resolver = Resolver(geom, ResolverConfig(hidden_dim=16, layer_count=1, head_count=2))
-    logits = surrogate_through(surrogate, tokens)
+    logits = surrogate(tokens)
     inputs = frontend(tokens, code, geom, logits)
     probe_logits = resolver_through(resolver, inputs)
     dec_e = decoded_energy(inputs, probe_logits, geom)
 
     dec_e.square().mean().backward()
     assert energy.grad is not None and energy.grad.abs().sum() > 0
-    assert all(p.grad is None for p in surrogate.parameters())
     assert all(p.grad is None for p in resolver.parameters())
 
 
@@ -105,7 +170,7 @@ def test_resolver_enriched_inputs_features_gradients_and_zero_safe() -> None:
     tokens = geom.fold(energy)
     code = exact_code(energy, geom, use_triton=False)
 
-    surrogate = Surrogate(geom, SurrogateConfig(hidden_dim=16, layer_count=1, head_count=2))
+    surrogate = SoftLPAPSurrogate(geom, SurrogateConfig())
     resolver = Resolver(geom, ResolverConfig(hidden_dim=16, layer_count=1, head_count=2, enriched_inputs=True))
 
     # Verify exact forward occupancy, geometric-mean margin, and signed/unsigned lane contrast.
@@ -171,7 +236,7 @@ def test_resolver_enriched_inputs_features_gradients_and_zero_safe() -> None:
     # _compute_rich_features is detached from (amplitudes, dib_weights) so nonlinear/STE
     # derivatives cannot explode energizer gradients during resolver_through, while res_ce
     # still trains both bucket embeddings and rich_features from zero-init.
-    logits = surrogate_through(surrogate, tokens)
+    logits = surrogate(tokens)
     inputs = frontend(tokens, code, geom, logits)
     amp_req = inputs.amplitudes.float()
     a_sq_req = amp_req.square()

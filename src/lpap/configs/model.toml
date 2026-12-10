@@ -9,9 +9,9 @@ energizer_blocks = 6
 resmlp_d_ff = 2048
 
 [surrogate]
-hidden_dim = 256
-layer_count = 12
-head_count = 8
+tau = 0.05
+grad_scale = 0.2
+ckpt_chunk = 0
 
 [resolver]
 hidden_dim = 256

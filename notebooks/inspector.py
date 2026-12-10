@@ -515,17 +515,15 @@ def tab_curves(TAB_CURVES, active_tab, analysis, mo, render_fig):
             _rec_s, _rec_v = _primary.get("train", "loss/rec") if _primary else (None, None)
             _sce_s, _sce_v = _primary.get("train", "loss/surr_ce") if _primary else (None, None)
             _rce_s, _rce_v = _primary.get("train", "loss/res_ce") if _primary else (None, None)
-            if _primary is not None and _sce_v is not None and _sce_v.size and _rce_v.size:
-                _ce_weight = float(_primary.latest_config.get("ce_weight", 0.05))
+            _esh_s, _esh_v = _primary.get("train", "loss/enc_res_ce_share") if _primary else (None, None)
+            if _primary is not None and _rce_v is not None and _rce_v.size:
                 _rec_last = float(_rec_v[-1]) if _rec_v is not None and _rec_v.size else 0.0
-                _ce_term = _ce_weight * (float(_sce_v[-1]) + float(_rce_v[-1]))
-                _tot = max(_rec_last + _ce_term, 1e-12)
-                _ce_lines.append(
-                    f"**Latest loss balance (step `{int(_sce_s[-1]):,}`):** "
-                    f"`loss/rec = {_rec_last:.5f}` ({100 * _rec_last / _tot:.1f}%) · "
-                    f"`{_ce_weight} * (surr_ce + res_ce) = {_ce_term:.5f}` ({100 * _ce_term / _tot:.1f}%) · "
-                    f"`surr_ce = {float(_sce_v[-1]):.4f}`, `res_ce = {float(_rce_v[-1]):.4f}`"
-                )
+                _parts = [f"`loss/rec = {_rec_last:.5f}`", f"`res_ce = {float(_rce_v[-1]):.4f}`"]
+                if _sce_v is not None and _sce_v.size:
+                    _parts.append(f"`surr_ce = {float(_sce_v[-1]):.4f}`")
+                if _esh_v is not None and _esh_v.size:
+                    _parts.append(f"`enc_res_ce share = {100.0 * float(_esh_v[-1]):.1f}%`")
+                _ce_lines.append(f"**Latest loss summary (step `{int(_rce_s[-1]):,}`):** " + " · ".join(_parts))
             _cfg_acc = (
                 mo.accordion(
                     {

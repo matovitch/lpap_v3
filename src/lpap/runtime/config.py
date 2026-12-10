@@ -1,7 +1,7 @@
 """Strict TOML → frozen dataclass loader.
 
 Every field is required, except ``Optional`` fields, which default to ``None``.
-Unknown keys are errors. Overrides use dotted keys, e.g. ``{"surrogate.layer_count": 4}``.
+Unknown keys are errors. Overrides use dotted keys, e.g. ``{"surrogate.tau": 0.1}``.
 """
 
 from __future__ import annotations

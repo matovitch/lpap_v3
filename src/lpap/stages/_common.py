@@ -11,7 +11,7 @@ from typing import Any
 import torch
 from torch import nn
 
-from lpap.codec import ResolverInputs, decoded_energy, frontend, resolver_through, surrogate_through
+from lpap.codec import ResolverInputs, decoded_energy, frontend, resolver_through
 from lpap.data import ImageSet, ensure_images, load_images
 from lpap.gallery import grid, signal_tiles, write_png
 from lpap.geometry import PairGeometry, PairSpec
@@ -24,7 +24,7 @@ from lpap.runtime import checkpoint
 from lpap.runtime.config import ConfigError, ModelConfig, StorageConfig, from_dict, load_model, load_storage, to_dict
 from lpap.runtime.hub import ArtifactStore
 from lpap.runtime.run import BEST
-from lpap.surrogate import Surrogate
+from lpap.surrogate import SoftLPAPSurrogate
 from lpap.teacher import LPAPTeacher, Teacher
 
 PCA_FILE = "pca.pt"
@@ -61,8 +61,20 @@ def build_geometries(model: ModelConfig, device: torch.device) -> dict[str, Pair
     return {spec.name: PairGeometry(spec, model.value_count).to(device) for spec in lossy_pairs(model)}
 
 
-def build_surrogates(model: ModelConfig, geometries: dict[str, PairGeometry], device: torch.device) -> nn.ModuleDict:
-    return nn.ModuleDict({name: Surrogate(geom, model.surrogate).to(device) for name, geom in geometries.items()})
+def build_surrogates(
+    model: ModelConfig,
+    geometries: dict[str, PairGeometry],
+    device: torch.device,
+    *,
+    compile_step: bool = False,
+) -> nn.ModuleDict:
+    use_compile = compile_step and device.type == "cuda"
+    return nn.ModuleDict(
+        {
+            name: SoftLPAPSurrogate(geom, model.surrogate, compile_step=use_compile).to(device)
+            for name, geom in geometries.items()
+        }
+    )
 
 
 def build_resolvers(model: ModelConfig, geometries: dict[str, PairGeometry], device: torch.device) -> nn.ModuleDict:
@@ -251,7 +263,7 @@ def support_entropy(code: ExactCode, value_count: int) -> torch.Tensor:
 class TierTrainOutputs:
     recon: torch.Tensor
     code: ExactCode
-    surr_logits_det: torch.Tensor
+    surr_logits: torch.Tensor
     res_logits_det: torch.Tensor
     res_logits_through: torch.Tensor
 
@@ -279,27 +291,25 @@ def lossy_tier_train_forward(
     *,
     surrogate: nn.Module,
     resolver: nn.Module,
-    run_surrogate: nn.Module,
     run_resolver: nn.Module,
     run_restorer: nn.Module,
     run_renderer: nn.Module,
 ) -> TierTrainOutputs:
-    """Run one lossy tier's FOUNDATION §2 forward (exact LPAP + STE) and detached CE heads."""
+    """Run one lossy tier's FOUNDATION §2 forward (exact LPAP + SoftLPAP STE) and detached resolver CE head."""
     tokens = geometry.fold(energy)
     code = exact_code(energy, geometry)
-    s_logits_through = surrogate_through(surrogate, tokens)
-    inputs = frontend(tokens, code, geometry, s_logits_through)
+    s_logits = surrogate(tokens)
+    inputs = frontend(tokens, code, geometry, s_logits)
     p_logits_through = resolver_through(resolver, inputs)
     dec_e = decoded_energy(inputs, p_logits_through, geometry)
     recon = run_renderer(run_restorer(dec_e))
 
-    s_logits_det = run_surrogate(tokens.detach())
     amp_det, dib_w_det = resolver_inputs_detached(inputs)
     p_logits_det = run_resolver(amp_det, dib_w_det)
     return TierTrainOutputs(
         recon=recon,
         code=code,
-        surr_logits_det=s_logits_det,
+        surr_logits=s_logits.detach(),
         res_logits_det=p_logits_det,
         res_logits_through=p_logits_through,
     )

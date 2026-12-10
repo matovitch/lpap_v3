@@ -29,7 +29,7 @@ def _tiny_model() -> ModelConfig:
         renderer_blocks=1,
         energizer_blocks=2,
         resmlp_d_ff=128,
-        surrogate=SurrogateConfig(hidden_dim=16, layer_count=1, head_count=2),
+        surrogate=SurrogateConfig(),
         resolver=ResolverConfig(hidden_dim=16, layer_count=1, head_count=2),
         pairs=(
             PairSpec("c8_k4", bucket_count=8, k_max=4, permutation_seed=11),
@@ -58,7 +58,7 @@ def _has_zero_or_no_grad(module: torch.nn.Module) -> bool:
     return all(p.grad is None or p.grad.abs().sum().item() == 0 for p in module.parameters())
 
 
-def test_phase2_gradient_routing_isolates_surrogate_and_resolver() -> None:
+def test_phase2_gradient_routing_isolates_resolver() -> None:
     torch.manual_seed(0)
     model = _tiny_model()
     dataset = _tiny_dataset()
@@ -79,8 +79,9 @@ def test_phase2_gradient_routing_isolates_surrogate_and_resolver() -> None:
         run=_tiny_run(),
     )
     task = Phase2Task(model, cfg, dataset, pca, device=torch.device("cpu"))
+    assert list(task.surrogates.parameters()) == []
 
-    # L_rec alone through lossy_tier_train_forward must NOT leak any gradient into surrogates or resolvers.
+    # L_rec alone through lossy_tier_train_forward must NOT leak any gradient into resolvers.
     residuals, targets = task.teacher.residuals_and_targets(signals)
     prefixes = task.lifters(residuals)
     spec = task.lossy_specs[0]
@@ -89,7 +90,6 @@ def test_phase2_gradient_routing_isolates_surrogate_and_resolver() -> None:
         task.geometries[spec.name],
         surrogate=task.surrogates[spec.name],
         resolver=task.resolvers[spec.name],
-        run_surrogate=task.surrogates[spec.name],
         run_resolver=task.resolvers[spec.name],
         run_restorer=task.restorers[spec.name],
         run_renderer=task.renderer,
@@ -99,15 +99,14 @@ def test_phase2_gradient_routing_isolates_surrogate_and_resolver() -> None:
     assert _has_nonzero_grad(task.lifters)
     assert _has_nonzero_grad(task.restorers)
     assert _has_nonzero_grad(task.renderer)
-    assert _has_zero_or_no_grad(task.surrogates)
     assert _has_zero_or_no_grad(task.resolvers)
 
-    # Full Phase 2 loss gives nonzero finite gradients to all 5 module families.
+    # Full Phase 2 loss gives nonzero finite gradients to all 4 trainable module families.
     task.optimizer.zero_grad(set_to_none=True)
     loss_full, _ = task.compute_batch_loss(signals)
     loss_full.backward()
 
-    for mod in (task.lifters, task.surrogates, task.resolvers, task.restorers, task.renderer):
+    for mod in (task.lifters, task.resolvers, task.restorers, task.renderer):
         assert _has_nonzero_grad(mod)
         assert all(torch.isfinite(p.grad).all() for p in mod.parameters() if p.grad is not None)
 
@@ -141,7 +140,7 @@ def test_phase3b_gradient_routing_and_enc_res_ce() -> None:
         device=torch.device("cpu"),
     )
 
-    # 1. L_rec alone must not touch surrogates or resolvers.
+    # 1. L_rec alone must not touch resolvers.
     energy = task_base.energizer(signals)
     spec = task_base.lossy_specs[0]
     out = lossy_tier_train_forward(
@@ -149,7 +148,6 @@ def test_phase3b_gradient_routing_and_enc_res_ce() -> None:
         task_base.geometries[spec.name],
         surrogate=task_base.surrogates[spec.name],
         resolver=task_base.resolvers[spec.name],
-        run_surrogate=task_base.surrogates[spec.name],
         run_resolver=task_base.resolvers[spec.name],
         run_restorer=task_base.restorers[spec.name],
         run_renderer=task_base.renderer,
@@ -158,10 +156,9 @@ def test_phase3b_gradient_routing_and_enc_res_ce() -> None:
     assert _has_nonzero_grad(task_base.energizer)
     assert _has_nonzero_grad(task_base.restorers)
     assert _has_nonzero_grad(task_base.renderer)
-    assert _has_zero_or_no_grad(task_base.surrogates)
     assert _has_zero_or_no_grad(task_base.resolvers)
 
-    # 2. enc_res_ce_weight > 0 changes energizer grads without touching resolver/surrogate/restorer/renderer grads.
+    # 2. enc_res_ce_weight > 0 changes energizer grads without touching resolver/restorer/renderer grads.
     task_base.optimizer.zero_grad(set_to_none=True)
     loss_base, m_base = task_base.compute_batch_loss(signals)
     loss_base.backward()
@@ -185,7 +182,6 @@ def test_phase3b_gradient_routing_and_enc_res_ce() -> None:
 
     for mod_base, mod_enc in (
         (task_base.resolvers, task_enc.resolvers),
-        (task_base.surrogates, task_enc.surrogates),
         (task_base.restorers, task_enc.restorers),
         (task_base.renderer, task_enc.renderer),
     ):

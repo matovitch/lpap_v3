@@ -42,11 +42,6 @@ def frozen_call(module: nn.Module, *args: torch.Tensor) -> torch.Tensor:
     return functional_call(module, (params, buffers), args)
 
 
-def surrogate_through(surrogate: nn.Module, tokens: Float[torch.Tensor, "batch c p"]) -> torch.Tensor:
-    """Frontend call (§2.1): tokens live, surrogate params detached."""
-    return frozen_call(surrogate, tokens)
-
-
 def resolver_through(resolver: nn.Module, inputs: ResolverInputs) -> torch.Tensor:
     """Live reconstruction call (§2.1): resolver inputs live, resolver params detached."""
     return frozen_call(resolver, inputs.amplitudes, inputs.dib_weights)
