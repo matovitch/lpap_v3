@@ -317,14 +317,19 @@ class LoadedRun:
 
 
 def _parse_model_for_inspection(raw: dict[str, Any] | None) -> tuple[ModelConfig, bool]:
-    """Parse ``model`` from a checkpoint, tolerating legacy Transformer ``surrogate`` tables for read-only inspection."""
+    """Parse ``model`` from a checkpoint, tolerating legacy surrogate/resolver keys for read-only inspection."""
     if raw is None:
         return load_model(), False
-    surr = raw.get("surrogate")
+    patched = dict(raw)
+    legacy_surrogate = False
+    surr = patched.get("surrogate")
     if isinstance(surr, dict) and "hidden_dim" in surr:
-        patched = {**raw, "surrogate": {"tau": 0.05, "grad_scale": 0.2, "ckpt_chunk": 0}}
-        return from_dict(ModelConfig, patched), True
-    return from_dict(ModelConfig, raw), False
+        patched["surrogate"] = {"tau": 0.05, "grad_scale": 0.2, "ckpt_chunk": 0}
+        legacy_surrogate = True
+    res = patched.get("resolver")
+    if isinstance(res, dict) and "enriched_inputs" in res:
+        patched["resolver"] = {k: v for k, v in res.items() if k != "enriched_inputs"}
+    return from_dict(ModelConfig, patched), legacy_surrogate
 
 
 def load_run_checkpoint(
@@ -389,7 +394,7 @@ def load_run_checkpoint(
         surrogates.eval()
 
     resolvers = None
-    if "resolvers" in w:
+    if "resolvers" in w and any(k.endswith(".probe_head.weight") for k in w["resolvers"]):
         resolvers = build_resolvers(model, geoms, dev)
         resolvers.load_state_dict(w["resolvers"])
         resolvers.eval()

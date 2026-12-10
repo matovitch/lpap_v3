@@ -17,7 +17,7 @@ from lpap.geometry import PairGeometry, PairSpec
 from lpap.lpap import exact_code
 from lpap.pca import PCATeacher
 from lpap.resmlp import LifterStack, ResMLP
-from lpap.resolver import ResolverConfig
+from lpap.resolver import Resolver, ResolverConfig
 from lpap.runtime.config import ModelConfig
 from lpap.runtime.run import RunConfig
 from lpap.stages.phase2 import Phase2Config, Phase2Task
@@ -42,7 +42,7 @@ def _small_cuda_model() -> ModelConfig:
         energizer_blocks=2,
         resmlp_d_ff=128,
         surrogate=SurrogateConfig(),
-        resolver=ResolverConfig(hidden_dim=32, layer_count=1, head_count=2, enriched_inputs=True),
+        resolver=ResolverConfig(hidden_dim=32, layer_count=1, head_count=2),
     )
 
 
@@ -171,6 +171,51 @@ def test_soft_lpap_compiled_matches_eager_under_bf16_autocast():
         assert t_eager.grad is not None and t_comp.grad is not None
         assert torch.isfinite(t_comp.grad).all()
         assert torch.allclose(t_comp.grad, t_eager.grad, atol=1e-4, rtol=1e-3)
+
+    torch._dynamo.reset()
+    gc.collect()
+    torch.cuda.empty_cache()
+
+
+def test_resolver_compiled_matches_eager_under_bf16_autocast():
+    torch._inductor.config.compile_threads = 1
+    device = torch.device("cuda")
+    torch.manual_seed(0)
+    geom = PairGeometry(PairSpec("c16_k4", 16, 4, 11), 64).to(device)
+    cfg = ResolverConfig(hidden_dim=32, layer_count=1, head_count=2, sinkhorn_iters=8)
+    eager = Resolver(geom, cfg).to(device)
+    compiled = torch.compile(eager)
+
+    energy = torch.randn(16, 64, device=device)
+    code = exact_code(energy, geom)
+    a_e = code.amplitudes.clone().requires_grad_(True)
+    w_e = torch.nn.functional.one_hot(code.dibs, geom.k_max).float().requires_grad_(True)
+    a_c = a_e.detach().clone().requires_grad_(True)
+    w_c = w_e.detach().clone().requires_grad_(True)
+    grad_w = torch.randn(16, geom.bucket_count, geom.probe_count, device=device)
+
+    with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
+        out_e = eager(a_e, w_e)
+        out_c = compiled(a_c, w_c)
+
+    assert out_e.dtype == torch.float32
+    assert out_c.dtype == torch.float32
+    assert torch.allclose(out_c, out_e, atol=2e-2, rtol=2e-2)
+
+    (out_e * grad_w).sum().backward()
+    g_params_e = [p.grad.detach().clone() for p in eager.parameters() if p.grad is not None]
+    eager.zero_grad(set_to_none=True)
+    (out_c * grad_w).sum().backward()
+    g_params_c = [p.grad.detach().clone() for p in eager.parameters() if p.grad is not None]
+    eager.zero_grad(set_to_none=True)
+
+    assert a_c.grad is not None and torch.isfinite(a_c.grad).all()
+    assert w_c.grad is not None and torch.isfinite(w_c.grad).all()
+    assert torch.allclose(a_c.grad, a_e.grad, atol=5e-2, rtol=5e-2)
+    assert len(g_params_e) == len(g_params_c)
+    for ge, gc_ in zip(g_params_e, g_params_c, strict=True):
+        assert torch.isfinite(ge).all()
+        assert torch.isfinite(gc_).all()
 
     torch._dynamo.reset()
     gc.collect()

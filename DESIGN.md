@@ -142,9 +142,10 @@ grade against `x_C*`:
 - **Explicit departures from `lpap_v2` `FOUNDATION.md`:**
   1. Direct Pre-Norm ResMLPs replace the 4-step 1D-Hilbert `FlowField`.
   2. Energy `e_C` is left **free** (no per-sample mean anchoring).
-  3. Fixed `a²`-weighted CE and position-free `resolver` with per-sample
-     RMS-normalized amplitudes (matching `surrogate`, insulating `resolver`
-     from unconstrained energy scale drift).
+  3. Parameter-free `SoftLPAPSurrogate` replaces learned surrogate Transformers,
+     and the Reverse-Cascade Bayesian `Resolver` (`4L/128d`, ~1.0M/tier) combines
+     raw & RMS-normalized amplitudes, an exact eviction-ceiling marginal prior,
+     per-lane probe heads, and differentiable Slack-0 Sinkhorn.
 
 **Balanced sizing (RTX 6000 96 GB, `B = 64`, `bf16`):**
 All Pre-Norm ResMLPs operate uniformly on `d_model = 1024` with hidden width
@@ -171,12 +172,12 @@ All Pre-Norm ResMLPs operate uniformly on `d_model = 1024` with hidden width
   1 blk + `Linear₀` (~5.2M).
 - Tapered per-pair `restorer_C` (`3 / 2 / 1` blks = `12.6M / 8.4M / 4.2M`,
   ~25.2M total — heavier for `c128` with 87.5% dropped coords, lighter for
-  `c512`), alongside parameter-free `SoftLPAPSurrogate` (0 params) and the
-  `resolver` Transformers (`8L/256d` ~6.3M × 3 = 19M).
+  `c512`), alongside parameter-free `SoftLPAPSurrogate` (0 params) and compact
+  Reverse-Cascade Bayesian `resolver` modules (`4L/128d` ~1.0M × 3 = ~3.1M).
 - Shared `renderer`: 4 blks (~17M).
 - Phase 3 `energizer`: 6 blks (~25.2M).
-Phase 2 totals ~108M params (28.5M fewer than with learned Transformer
-surrogates, with substantially lower VRAM and faster step times).
+Phase 2 totals ~92M params (~44M fewer than with learned Transformer surrogates
+and `8L/256d` resolvers, with substantially lower VRAM and faster step times).
 
 Why this replaces the earlier `judge` + `spread` design:
 - **No `judge` / Hessian:** supervising `x̂_C` directly against `x_C*`

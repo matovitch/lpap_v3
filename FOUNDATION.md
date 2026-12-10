@@ -57,14 +57,18 @@ while keeping the **forward** pass strictly exact:
   decoupled backward gradient scaling `grad_scale` (default `0.2`, applied as an
   identity-forward STE scale so sharp decisions do not saturate the `rec`
   gradient clip). Has zero learned parameters and requires no auxiliary CE loss.
-- **Resolver (`Resolver`):** maps transmitted code `(a, w)` to probe logits
-  `ℓ_p ∈ ℝ^{B×C×P}` using a Transformer over per-bucket tokens derived strictly
-  from `(a, w)` (source-lane + DIB embeddings, and when `enriched_inputs = true`,
-  zero-initialized explicit bucket embeddings plus a zero-initialized residual
-  MLP over detached log-amplitude, eviction-floor & geometric-mean margins,
-  same-lane occupancy `occ_b` / `1 / occ_b`, and magnitude/signed same-lane
-  contrast features — detached so `resolver_through` keeps clean linear input
-  gradients into `e` while `res_ce` trains the enriched projections normally).
+- **Resolver (`Resolver`):** Reverse-Cascade Bayesian probe inference mapping
+  transmitted code `(a, w)` to fp32 probe log-probabilities `ℓ_p ∈ ℝ^{B×C×P}`
+  derived strictly from `(a, w)`. Combines:
+  1. a learnable per-coordinate Gaussian marginal + exact LPAP eviction-ceiling
+     prior `s_keep - λ·log P(|e| <= M_l)` (where `M_l = min_{j ∈ W(l)} |a_j|`),
+  2. a compact bucket Transformer (`4L/128d`) over raw & RMS-normalized
+     amplitudes, source-lane / DIB / bucket embeddings, and detached window/lane
+     & Bayes features (so `resolver_through` keeps clean input gradients into
+     `e` while `res_ce` trains the feature projections normally),
+  3. a per-lane batched-GEMM `PerLaneProbeHead` adding contextual residuals, and
+  4. differentiable Slack-0 Partial-Matching Sinkhorn enforcing per-lane mutual
+     exclusion while accounting for evicted probes.
 - When computing the reconstruction path `L_rec`, `SoftLPAPSurrogate` is called
   directly (parameter-free) and `resolver` is evaluated via
   `torch.func.functional_call` with **detached parameters** (`resolver_through`):

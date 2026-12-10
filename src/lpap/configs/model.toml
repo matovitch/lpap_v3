@@ -14,10 +14,10 @@ grad_scale = 0.2
 ckpt_chunk = 0
 
 [resolver]
-hidden_dim = 256
-layer_count = 8
-head_count = 8
-enriched_inputs = true
+hidden_dim = 128
+layer_count = 4
+head_count = 4
+sinkhorn_iters = 8
 
 [[pairs]]
 name = "c128_k16"
