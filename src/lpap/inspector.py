@@ -939,11 +939,12 @@ def plot_training_curves(
     if ax.get_legend_handles_labels()[0]:
         ax.legend(fontsize=7.5)
 
-    # Panel 3: Surrogate & Resolver CE
+    # Panel 3: Surrogate & Resolver CE (+ optional enc_res_ce share)
     ax = axes[0, 2]
     ce_specs = [
         ("train", "loss/surr_ce", "surr_ce (total)", "#d95f02", "-"),
         ("train", "loss/res_ce", "res_ce (total)", "#7570b3", "-"),
+        ("train", "loss/enc_res_ce", "enc_res_ce (mean)", "#e7298a", "-."),
     ]
     for sp, key, lbl, col, ls in ce_specs:
         x, y = stitched.get(sp, key)
@@ -959,6 +960,22 @@ def plot_training_curves(
         if x.size:
             ls = "--" if mname.startswith("surr_ce/") else ":"
             ax.plot(x / 1000.0, y, color=TIER_COLORS[i % len(TIER_COLORS)], ls=ls, lw=1.1, alpha=0.8, label=mname)
+    sx, sy = stitched.get("train", "loss/enc_res_ce_share")
+    if sx.size:
+        ax2 = ax.twinx()
+        ax2.plot(
+            sx / 1000.0,
+            sy * 100.0,
+            color="#e7298a",
+            ls=":",
+            lw=1.6,
+            alpha=0.85,
+            label=f"enc_ce share ({sy[-1] * 100:.1f}%)",
+        )
+        ax2.set_ylabel("enc_ce share (%)", color="#e7298a", fontsize=8.5)
+        ax2.tick_params(axis="y", labelcolor="#e7298a")
+        ax2.set_ylim(0.0, max(35.0, float(sy.max()) * 115.0))
+        ax2.legend(fontsize=7.0, loc="lower right")
     _draw_boundaries(ax, stitched.boundaries)
     ax.set_title("Surrogate & Resolver Cross-Entropy")
     ax.set_xlabel("Step (k)")
@@ -967,7 +984,7 @@ def plot_training_curves(
         ax.set_yscale("log")
     ax.grid(alpha=0.25)
     if ax.get_legend_handles_labels()[0]:
-        ax.legend(fontsize=7.0, ncol=2)
+        ax.legend(fontsize=7.0, ncol=2, loc="upper right")
 
     # Panel 4: Val wAcc (weighted accuracy)
     ax = axes[1, 0]
@@ -1025,13 +1042,25 @@ def plot_training_curves(
     if ax.get_legend_handles_labels()[0]:
         ax.legend(fontsize=6.8, loc="lower left", ncol=2)
 
-    # Panel 6: Grad norm, LR, energy_std
+    # Panel 6: Grad norm (per-group when available), LR, energy_std
     ax = axes[1, 2]
-    gx, gy = stitched.get("train", "grad_norm")
+    group_specs = [
+        ("grad_norm/rec", "gn/rec", "#e7298a"),
+        ("grad_norm/res", "gn/res", "#7570b3"),
+        ("grad_norm/surr", "gn/surr", "#d95f02"),
+    ]
+    has_group_gn = any(stitched.get("train", k)[0].size for k, _, _ in group_specs)
+    if has_group_gn:
+        for key, lbl, col in group_specs:
+            gx, gy = stitched.get("train", key)
+            if gx.size:
+                ax.plot(gx / 1000.0, gy, color=col, lw=1.2, alpha=0.8, label=f"{lbl} ({gy[-1]:.3f})")
+    else:
+        gx, gy = stitched.get("train", "grad_norm")
+        if gx.size:
+            ax.plot(gx / 1000.0, gy, color="#e7298a", lw=1.1, alpha=0.75, label=f"grad_norm ({gy[-1]:.4f})")
     ex, ey = stitched.get("validation", "energy_std")
     lx, ly = stitched.get("train", "lr")
-    if gx.size:
-        ax.plot(gx / 1000.0, gy, color="#e7298a", lw=1.1, alpha=0.75, label=f"grad_norm ({gy[-1]:.4f})")
     if lx.size:
         scale = 1e4
         ax.plot(lx / 1000.0, ly * scale, color="#66a61e", ls="--", lw=1.4, label=f"lr ×1e4 ({ly[-1]:.1e})")
@@ -1045,6 +1074,8 @@ def plot_training_curves(
     ax.set_title("Stability: grad_norm, LR & energy_std")
     ax.set_xlabel("Step (k)")
     ax.set_ylabel("grad_norm / lr×1e4")
+    if has_group_gn:
+        ax.set_yscale("log")
     ax.grid(alpha=0.25)
     if ax.get_legend_handles_labels()[0]:
         ax.legend(fontsize=7.2, loc="upper left")
