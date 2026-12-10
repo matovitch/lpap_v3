@@ -1780,6 +1780,14 @@ class TierResolverAudit:
     top_lanes: tuple[TopErrorLane, ...]
     top10_lane_e2_share: float
     worst_val_indices: tuple[int, ...]
+    rank_err_rate: tuple[float, ...]
+    rank_a2_err: tuple[float, ...]
+    first_err_rank_median: float | None
+    first_err_rank_p10: float | None
+
+    @property
+    def error_rate(self) -> float:
+        return self.error_buckets / max(self.total_buckets, 1)
 
     def category(self, key: str) -> ErrorCategoryStats:
         for item in self.categories:
@@ -2028,6 +2036,10 @@ def audit_resolver_errors(
         lane_a2_total = torch.zeros(c_cnt, dtype=torch.float64)
         lane_err_events = torch.zeros(c_cnt, dtype=torch.long)
 
+        rank_err_counts = torch.zeros(c_cnt, dtype=torch.long)
+        rank_a2_total = torch.zeros(c_cnt, dtype=torch.float64)
+        first_err_ranks = torch.full((n_samples,), c_cnt, dtype=torch.long)
+
         per_img_hard_e2 = torch.zeros(n_samples, dtype=torch.float64)
         hard_e2_sum = 0.0
         soft_e2_sum = 0.0
@@ -2071,6 +2083,15 @@ def audit_resolver_errors(
             err_buckets_total += int(wrong.sum().item())
             amps_sq = code.amplitudes.square()
             naive_a2_sum += float((amps_sq * wrong.float()).sum().item())
+
+            # Per-image bucket rank by |amplitude| (0 = loudest surviving bucket in image).
+            amp_order = torch.argsort(code.amplitudes.abs(), dim=-1, descending=True)
+            wrong_by_rank = wrong.gather(1, amp_order)
+            a2_by_rank = amps_sq.gather(1, amp_order)
+            rank_err_counts += wrong_by_rank.long().sum(dim=0).cpu()
+            rank_a2_total += (a2_by_rank * wrong_by_rank.float()).to(torch.float64).sum(dim=0).cpu()
+            first_err_b = torch.where(wrong_by_rank, buckets_idx, torch.full_like(buckets_idx, c_cnt)).amin(dim=-1)
+            first_err_ranks[start:end] = first_err_b.cpu()
 
             lane_a2 = eb.new_zeros(bsz, c_cnt).scatter_add_(1, lanes, amps_sq * wrong.float())
             lane_wrong_cnt = torch.zeros(bsz, c_cnt, device=loaded.device, dtype=torch.long)
@@ -2199,6 +2220,16 @@ def audit_resolver_errors(
             float(lane_e2_total[lane_order[:top_k_lanes]].sum().item()) / hard_e2_sum if hard_e2_sum > 0.0 else 0.0
         )
         worst_idx = tuple(int(i) for i in torch.argsort(per_img_hard_e2, descending=True)[: min(8, n_samples)].tolist())
+        rank_err_rate = tuple(float(c) / float(max(n_samples, 1)) for c in rank_err_counts.tolist())
+        rank_a2_err = tuple(float(v) / denom_nd for v in rank_a2_total.tolist())
+        has_err = first_err_ranks < c_cnt
+        if has_err.any():
+            fer = first_err_ranks[has_err].float()
+            first_err_med: float | None = float(fer.median().item())
+            first_err_p10: float | None = float(torch.quantile(fer, 0.1).item())
+        else:
+            first_err_med = None
+            first_err_p10 = None
 
         tiers_out.append(
             TierResolverAudit(
@@ -2223,6 +2254,10 @@ def audit_resolver_errors(
                 top_lanes=tuple(top_lanes),
                 top10_lane_e2_share=top10_share,
                 worst_val_indices=worst_idx,
+                rank_err_rate=rank_err_rate,
+                rank_a2_err=rank_a2_err,
+                first_err_rank_median=first_err_med,
+                first_err_rank_p10=first_err_p10,
             )
         )
 
@@ -2721,6 +2756,191 @@ def plot_resolver_error_breakdown(
     ax.legend(fontsize=7.3, loc="upper left")
 
     fig.tight_layout(rect=(0.0, 0.06, 1.0, 0.93))
+    return fig
+
+
+def plot_resolver_error_by_rank(
+    audit: ResolverAudit,
+    *,
+    compare: ResolverAudit | None = None,
+    n_bins: int = 32,
+) -> Figure:
+    """Heatmap + histograms of Resolver errors as a function of bucket |amp| rank.
+
+    Top panel: 2D heatmap of error rate (%) by ``(tier, |amp| rank)``, with evicted
+    ranks ``r >= C`` masked in gray and per-tier median first-error rank marked.
+    Bottom-left: overlaid binned error-rate (%) histogram per tier on the shared
+    rank axis (exposing matched-rank tier ordering vs evicted-tail effects).
+    Bottom-right: overlaid binned ``a²`` error-mass histogram (×1e-3 per bin),
+    highlighting which ranks carry the actual squared-amplitude error mass.
+    """
+    tiers = audit.tiers
+    n_t = len(tiers)
+    if n_t == 0:
+        fig = _new_figure((8.0, 3.0))
+        ax = fig.add_subplot(111)
+        ax.text(0.5, 0.5, "No tiers to display", ha="center", va="center")
+        ax.axis("off")
+        return fig
+
+    cmp_map = {t.name: t for t in compare.tiers} if compare is not None else {}
+    max_c = max(t.bucket_count for t in tiers)
+    bin_w = max(1, (max_c + max(1, n_bins) - 1) // max(1, n_bins))
+    actual_bins = (max_c + bin_w - 1) // bin_w
+
+    def _bin_rate_pct(t: TierResolverAudit) -> tuple[np.ndarray, np.ndarray]:
+        rates = np.asarray(t.rank_err_rate, dtype=np.float64) * 100.0
+        n_tier_bins = (t.bucket_count + bin_w - 1) // bin_w
+        edges = np.arange(n_tier_bins + 1, dtype=np.float64) * bin_w
+        edges[-1] = float(t.bucket_count)
+        vals = np.empty(n_tier_bins, dtype=np.float64)
+        for j in range(n_tier_bins):
+            lo = j * bin_w
+            hi = min((j + 1) * bin_w, t.bucket_count)
+            vals[j] = float(rates[lo:hi].mean()) if hi > lo else 0.0
+        return edges, vals
+
+    def _bin_a2_mass(t: TierResolverAudit) -> tuple[np.ndarray, np.ndarray]:
+        a2 = np.asarray(t.rank_a2_err, dtype=np.float64) * 1e3
+        n_tier_bins = (t.bucket_count + bin_w - 1) // bin_w
+        edges = np.arange(n_tier_bins + 1, dtype=np.float64) * bin_w
+        edges[-1] = float(t.bucket_count)
+        vals = np.empty(n_tier_bins, dtype=np.float64)
+        for j in range(n_tier_bins):
+            lo = j * bin_w
+            hi = min((j + 1) * bin_w, t.bucket_count)
+            vals[j] = float(a2[lo:hi].sum()) if hi > lo else 0.0
+        return edges, vals
+
+    fig = _new_figure((13.8, 6.8))
+    gs = GridSpec(2, 2, figure=fig, height_ratios=[0.95, 1.2], hspace=0.44, wspace=0.22)
+    title_extra = f" vs {compare.run} (dashed)" if compare is not None else ""
+    fig.suptitle(
+        f"Resolver Errors by Bucket |amp| Rank — {audit.run} (N={audit.n_eval:,}){title_extra}",
+        fontsize=11.5,
+        fontweight="bold",
+        y=0.97,
+    )
+
+    # Panel 1 (top, full width): 2D Heatmap of Error Rate (%) by (Tier, |amp| rank)
+    ax_hm = fig.add_subplot(gs[0, :])
+    heat = np.full((n_t, actual_bins), np.nan, dtype=np.float64)
+    for i, t in enumerate(tiers):
+        _, vals = _bin_rate_pct(t)
+        heat[i, : len(vals)] = vals
+
+    valid_vals = heat[np.isfinite(heat)]
+    vmax = max(float(valid_vals.max()) if valid_vals.size else 1.0, 1.0)
+    cmap = matplotlib.colormaps["YlOrRd"].with_extremes(bad="#efefef")
+    im = ax_hm.imshow(
+        np.ma.masked_invalid(heat),
+        aspect="auto",
+        interpolation="nearest",
+        cmap=cmap,
+        vmin=0.0,
+        vmax=vmax,
+        extent=(0.0, float(actual_bins * bin_w), float(n_t) - 0.5, -0.5),
+    )
+    ax_hm.set_yticks(np.arange(n_t))
+    ax_hm.set_yticklabels([f"{t.name} (P={t.probe_count})" for t in tiers], fontsize=9.0)
+    ax_hm.set_xlim(0.0, float(max_c))
+    ax_hm.set_xlabel("Bucket |amp| rank (0 = loudest surviving bucket in image)")
+    ax_hm.set_title(f"Error Rate Heatmap (%) — {bin_w}-rank bins (gray = evicted r ≥ C)", fontsize=10.0)
+
+    # Mark tier boundaries, evicted regions, and median first-error rank per row
+    for i, t in enumerate(tiers):
+        if t.bucket_count < max_c:
+            ax_hm.plot([t.bucket_count, t.bucket_count], [i - 0.48, i + 0.48], color="#666666", lw=1.2, ls=":")
+            ax_hm.text(
+                0.5 * (t.bucket_count + max_c),
+                i,
+                f"evicted (r ≥ {t.bucket_count})",
+                ha="center",
+                va="center",
+                fontsize=8.0,
+                color="#777777",
+                style="italic",
+            )
+        if t.first_err_rank_median is not None:
+            med = t.first_err_rank_median
+            ax_hm.plot([med, med], [i - 0.44, i + 0.44], color="#08306b", lw=2.0)
+            x_off = max(4.0, max_c * 0.012)
+            ha = "left" if med + x_off < t.bucket_count * 0.82 else "right"
+            tx = med + x_off if ha == "left" else max(2.0, med - x_off)
+            ax_hm.text(
+                tx,
+                i,
+                f"1st-err med #{med:.0f}",
+                ha=ha,
+                va="center",
+                fontsize=7.5,
+                fontweight="bold",
+                color="#08306b",
+                bbox={"facecolor": "white", "edgecolor": "#08306b", "alpha": 0.82, "pad": 1.4, "lw": 0.6},
+            )
+
+    cbar = fig.colorbar(im, ax=ax_hm, pad=0.015, fraction=0.025)
+    cbar.set_label("Error rate (%)", fontsize=8.5)
+    cbar.ax.tick_params(labelsize=8.0)
+
+    tier_colors = ["#1f77b4", "#ff7f0e", "#2ca02c", "#9467bd", "#d62728", "#8c564b"]
+
+    # Panel 2 (bottom-left): Error-rate histogram (%) vs bucket |amp| rank
+    ax_rate = fig.add_subplot(gs[1, 0])
+    max_rate_y = 1.0
+    for i, t in enumerate(tiers):
+        color = tier_colors[i % len(tier_colors)]
+        edges, vals = _bin_rate_pct(t)
+        vals_ext = np.append(vals, vals[-1])
+        med_str = f", 1st med #{t.first_err_rank_median:.0f}" if t.first_err_rank_median is not None else ""
+        label = f"{t.name} ({t.error_rate * 100:.2f}%{med_str})"
+        ax_rate.step(edges, vals_ext, where="post", color=color, lw=1.8, label=label)
+        ax_rate.fill_between(edges, 0.0, vals_ext, step="post", color=color, alpha=0.10)
+        if vals.size:
+            max_rate_y = max(max_rate_y, float(vals.max()))
+        if t.name in cmp_map:
+            c_edges, c_vals = _bin_rate_pct(cmp_map[t.name])
+            c_ext = np.append(c_vals, c_vals[-1])
+            ax_rate.step(c_edges, c_ext, where="post", color=color, lw=1.2, ls="--", alpha=0.75)
+            if c_vals.size:
+                max_rate_y = max(max_rate_y, float(c_vals.max()))
+
+    ax_rate.set_xlim(0.0, float(max_c))
+    ax_rate.set_ylim(0.0, max_rate_y * 1.15)
+    ax_rate.set_xlabel("Bucket |amp| rank (0 = loudest)")
+    ax_rate.set_ylabel("Error rate (%)")
+    ax_rate.set_title("Error-Rate Histogram by Rank (matched-rank tier comparison)", fontsize=9.8)
+    ax_rate.grid(alpha=0.25)
+    ax_rate.legend(fontsize=7.6, loc="upper left")
+
+    # Panel 3 (bottom-right): a² error-mass histogram (×1e-3 per bin) vs bucket |amp| rank
+    ax_a2 = fig.add_subplot(gs[1, 1])
+    max_a2_y = 1e-3
+    for i, t in enumerate(tiers):
+        color = tier_colors[i % len(tier_colors)]
+        edges, vals = _bin_a2_mass(t)
+        vals_ext = np.append(vals, vals[-1])
+        label = f"{t.name} (Σ a² err = {t.naive_a2_mse * 1e3:.2f}×1e-3)"
+        ax_a2.step(edges, vals_ext, where="post", color=color, lw=1.8, label=label)
+        ax_a2.fill_between(edges, 0.0, vals_ext, step="post", color=color, alpha=0.12)
+        if vals.size:
+            max_a2_y = max(max_a2_y, float(vals.max()))
+        if t.name in cmp_map:
+            c_edges, c_vals = _bin_a2_mass(cmp_map[t.name])
+            c_ext = np.append(c_vals, c_vals[-1])
+            ax_a2.step(c_edges, c_ext, where="post", color=color, lw=1.2, ls="--", alpha=0.75)
+            if c_vals.size:
+                max_a2_y = max(max_a2_y, float(c_vals.max()))
+
+    ax_a2.set_xlim(0.0, float(max_c))
+    ax_a2.set_ylim(0.0, max_a2_y * 1.18)
+    ax_a2.set_xlabel("Bucket |amp| rank (0 = loudest)")
+    ax_a2.set_ylabel(f"a² error mass ×1e-3 (per {bin_w}-rank bin)")
+    ax_a2.set_title("Energy-Weighted Error Histogram (a² · 1[wrong] by Rank)", fontsize=9.8)
+    ax_a2.grid(alpha=0.25)
+    ax_a2.legend(fontsize=7.6, loc="upper right")
+
+    fig.subplots_adjust(top=0.89, bottom=0.09, left=0.08, right=0.95)
     return fig
 
 

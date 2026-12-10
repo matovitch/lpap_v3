@@ -675,6 +675,7 @@ def tab_resolver_compute(TAB_RESOLVER, active_tab, analysis, mo, render_fig):
         audit_lane_geometry,
         plot_lane_geometry_and_sudoku,
         plot_resolver_error_breakdown,
+        plot_resolver_error_by_rank,
         run_resolver_diagnostics,
     )
 
@@ -713,6 +714,11 @@ def tab_resolver_compute(TAB_RESOLVER, active_tab, analysis, mo, render_fig):
                     if _errors is not None
                     else None
                 )
+                _rank_img = (
+                    render_fig(plot_resolver_error_by_rank(_errors, compare=_cmp_errors))
+                    if _errors is not None
+                    else None
+                )
                 _geom_img = render_fig(
                     plot_lane_geometry_and_sudoku(
                         _geom,
@@ -729,6 +735,7 @@ def tab_resolver_compute(TAB_RESOLVER, active_tab, analysis, mo, render_fig):
                     "compare_geometry": _cmp_geom,
                     "compare_sudoku": _cmp_sudoku,
                     "err_img": _err_img,
+                    "rank_img": _rank_img,
                     "geom_img": _geom_img,
                 }
     return (resolver_bundle,)
@@ -803,13 +810,19 @@ def tab_resolver(TAB_RESOLVER, active_tab, mo, resolver_bundle, resolver_tier_pi
             _items.append(mo.md("#### 1. True Energy MSE Error Decomposition (`‖dec_e − oracle_e‖²`)"))
             _items.append(resolver_bundle["err_img"])
             _err_rows = [
-                "| Tier | Hard / Soft `‖Δe‖²` (×1e-3) | occ=1 | occ=2 3rd-probe | occ=2 pigeonhole | occ=2 opp-swap | occ=2 same-swap | occ≥3 | occ=1 rank (true → pred) |",
-                "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+                "| Tier | Hard / Soft `‖Δe‖²` (×1e-3) | 1st-err rank (med / p10) | occ=1 | occ=2 3rd-probe | occ=2 pigeonhole | occ=2 opp-swap | occ=2 same-swap | occ≥3 | occ=1 rank (true → pred) |",
+                "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
             ]
             for _t in _errors.tiers:
                 _c = _t.category
+                _fer_str = (
+                    f"**#{_t.first_err_rank_median:.0f}** / #{_t.first_err_rank_p10:.0f}"
+                    if _t.first_err_rank_median is not None and _t.first_err_rank_p10 is not None
+                    else "none"
+                )
                 _err_rows.append(
                     f"| `{_t.name}` | **{_t.hard_energy_mse * 1e3:.3f}** / {_t.soft_energy_mse * 1e3:.3f} | "
+                    f"{_fer_str} | "
                     f"**{_c('occ1').true_e2_share * 100:.1f}%** ({_c('occ1').lane_events:,}) | "
                     f"{_c('occ2_third_probe').true_e2_share * 100:.1f}% ({_c('occ2_third_probe').lane_events:,}) | "
                     f"{_c('occ2_pigeonhole').true_e2_share * 100:.1f}% ({_c('occ2_pigeonhole').lane_events:,}) | "
@@ -820,8 +833,13 @@ def tab_resolver(TAB_RESOLVER, active_tab, mo, resolver_bundle, resolver_tier_pi
                 )
             _items.append(mo.md("\n".join(_err_rows)))
 
-        # Section 2: Lane Geometry & Sudoku Headroom
-        _items.append(mo.md("#### 2. Permutation Co-Adaptation & Linear Sudoku Headroom"))
+        # Section 2: Resolver error heatmap & histograms by bucket |amp| rank
+        if _errors is not None and resolver_bundle["rank_img"] is not None:
+            _items.append(mo.md("#### 2. Resolver Errors by Bucket `|amp|` Rank (Heatmap & Histograms)"))
+            _items.append(resolver_bundle["rank_img"])
+
+        # Section 3: Lane Geometry & Sudoku Headroom
+        _items.append(mo.md("#### 3. Permutation Co-Adaptation & Linear Sudoku Headroom"))
         _items.append(resolver_bundle["geom_img"])
         _g_rows = [
             "| Tier | Top-M colliding pairs (actual / rand) | Collision score (pct) | Same-lane corr (top-K / all) | Cross-tier shared | Res vs Lin occ=1 | Lin rescue occ=1 | Lin rescue occ=2 (same / opp) |",
@@ -850,7 +868,7 @@ def tab_resolver(TAB_RESOLVER, active_tab, mo, resolver_bundle, resolver_tier_pi
             )
         )
 
-        # Section 3: Interactive per-tier top error lanes & worst validation indices
+        # Section 4: Interactive per-tier top error lanes & worst validation indices
         if _errors is not None and _errors.tiers:
             try:
                 _sel = _errors.tier(resolver_tier_picker.value)
@@ -867,7 +885,7 @@ def tab_resolver(TAB_RESOLVER, active_tab, mo, resolver_bundle, resolver_tier_pi
                     f"| {_rk} | `{_ln.lane}` | **{_ln.true_e2_share * 100:.2f}%** | {_ln.naive_a2_share * 100:.2f}% | "
                     f"{_ln.error_events:,} | {_slot_str} | {_corr_str} |"
                 )
-            _items.append(mo.md("#### 3. Top Error Lanes & Worst Images (by True `‖Δe‖²`)"))
+            _items.append(mo.md("#### 4. Top Error Lanes & Worst Images (by True `‖Δe‖²`)"))
             _items.append(
                 mo.hstack(
                     [

@@ -26,6 +26,7 @@ from lpap.inspector import (
     plot_rate_distortion,
     plot_reconstruction_gallery,
     plot_resolver_error_breakdown,
+    plot_resolver_error_by_rank,
     plot_single_image_deep_dive,
     plot_training_curves,
     run_resolver_diagnostics,
@@ -212,6 +213,17 @@ def test_end_to_end_inspect_and_plots(tmp_path: Path) -> None:
             assert t_err.category("occ2_third_probe").lane_events == 0
         assert len(t_err.top_lanes) <= 10
         assert len(t_err.worst_val_indices) <= 8
+        assert len(t_err.rank_err_rate) == t_err.bucket_count
+        assert len(t_err.rank_a2_err) == t_err.bucket_count
+        assert abs(sum(t_err.rank_err_rate) / t_err.bucket_count - t_err.error_rate) < 1e-6
+        assert abs(sum(t_err.rank_a2_err) - t_err.naive_a2_mse) < 1e-6
+        if t_err.error_buckets > 0:
+            assert t_err.first_err_rank_median is not None
+            assert t_err.first_err_rank_p10 is not None
+            assert 0.0 <= t_err.first_err_rank_p10 <= t_err.first_err_rank_median < t_err.bucket_count
+        else:
+            assert t_err.first_err_rank_median is None
+            assert t_err.first_err_rank_p10 is None
 
     for t_geom in diag.geometry.tiers:
         assert 0.0 <= t_geom.collision_score_pct <= 100.0
@@ -229,6 +241,8 @@ def test_end_to_end_inspect_and_plots(tmp_path: Path) -> None:
 
     _assert_renders_png(plot_resolver_error_breakdown(diag.errors))
     _assert_renders_png(plot_resolver_error_breakdown(diag.errors, compare=diag.errors))
+    _assert_renders_png(plot_resolver_error_by_rank(diag.errors))
+    _assert_renders_png(plot_resolver_error_by_rank(diag.errors, compare=diag.errors))
     _assert_renders_png(plot_lane_geometry_and_sudoku(diag.geometry, diag.sudoku))
     _assert_renders_png(
         plot_lane_geometry_and_sudoku(
