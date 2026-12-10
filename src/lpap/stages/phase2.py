@@ -26,6 +26,7 @@ from lpap.stages._common import (
     build_restorers,
     build_surrogates,
     build_teacher_from_checkpoint,
+    clip_param_groups,
     default_device,
     eval_context,
     evaluate_tier_exact,
@@ -55,7 +56,6 @@ class Phase2Config:
     min_lr_ratio: float
     weight_decay: float
     grad_clip: float
-    ce_loss_weight: float
     validation_batches: int
     seed: int
     compile: bool
@@ -132,6 +132,11 @@ class Phase2Task:
             self.restorers,
             self.renderer,
         )
+        self._clip_groups: dict[str, list[nn.Parameter]] = {
+            "rec": [p for m in (self.lifters, self.restorers, self.renderer) for p in m.parameters()],
+            "surr": list(self.surrogates.parameters()),
+            "res": list(self.resolvers.parameters()),
+        }
         self.all_params = [p for m in self.trainable_modules for p in m.parameters()]
         self.optimizer = make_optimizer(
             self.all_params,
@@ -230,7 +235,7 @@ class Phase2Task:
             metrics[f"rec_pair/{self.lossless_spec.name}_from_{self.lossless_spec.name}"] = mse_ll.detach()
 
             rec_mean = torch.stack(rec_losses).sum() / rung_count
-            total = rec_mean + self.config.ce_loss_weight * (surr_ce_total + res_ce_total)
+            total = rec_mean + surr_ce_total + res_ce_total
 
         metrics["loss/total"] = total.detach()
         metrics["loss/rec"] = rec_mean.detach()
@@ -246,8 +251,7 @@ class Phase2Task:
         loss, metrics = self.compute_batch_loss(signals)
         loss.backward()
         if self.config.grad_clip > 0:
-            grad_norm = torch.nn.utils.clip_grad_norm_(self.all_params, self.config.grad_clip)
-            metrics["grad_norm"] = grad_norm.detach()
+            metrics.update(clip_param_groups(self._clip_groups, self.config.grad_clip))
         self.optimizer.step()
         self.step_count += 1
         metrics["lr"] = float(self.optimizer.param_groups[0]["lr"])

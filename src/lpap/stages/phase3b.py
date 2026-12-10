@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import warnings
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +27,7 @@ from lpap.stages._common import (
     build_resolvers,
     build_restorers,
     build_surrogates,
+    clip_param_groups,
     default_device,
     eval_context,
     evaluate_tier_exact,
@@ -56,17 +58,27 @@ class Phase3bConfig:
     min_lr_ratio: float
     weight_decay: float
     grad_clip: float
-    ce_loss_weight: float
     validation_batches: int
     seed: int
     compile: bool
     gallery_samples: int
     run: RunConfig
+    enc_res_ce_weight: float = 0.0
     schedule: str | None = None
     ema_decay: float | None = None
     ce_weight_power: float | None = None
 
     def __post_init__(self) -> None:
+        if self.enc_res_ce_weight < 0.0:
+            raise ConfigError(f"phase3b.enc_res_ce_weight: expected non-negative float, got {self.enc_res_ce_weight!r}")
+        if self.enc_res_ce_weight > 0.02:
+            warnings.warn(
+                f"phase3b.enc_res_ce_weight={self.enc_res_ce_weight!r} is large (> 0.02): "
+                "Resolver CE gradients into the Energizer are ~10-20x larger than rec_mean and may collapse "
+                "probe diversity (ce_loss_weight was removed; enc_res_ce_weight is not a detached CE scaler).",
+                UserWarning,
+                stacklevel=2,
+            )
         if self.schedule is not None and self.schedule not in VALID_SCHEDULES:
             raise ConfigError(f"phase3b.schedule: expected one of {VALID_SCHEDULES}, got {self.schedule!r}")
         if self.ema_decay is not None and not (0.0 < self.ema_decay < 1.0):
@@ -163,6 +175,11 @@ class Phase3bTask:
             self.restorers,
             self.renderer,
         )
+        self._clip_groups: dict[str, list[nn.Parameter]] = {
+            "rec": [p for m in (self.energizer, self.restorers, self.renderer) for p in m.parameters()],
+            "surr": list(self.surrogates.parameters()),
+            "res": list(self.resolvers.parameters()),
+        }
         self.all_params = [p for m in self.trainable_modules for p in m.parameters()]
         self.optimizer = make_optimizer(
             self.all_params,
@@ -196,6 +213,7 @@ class Phase3bTask:
         }
 
         rec_losses: list[torch.Tensor] = []
+        enc_res_ces: list[torch.Tensor] = []
         surr_ce_total = signals.new_zeros((), dtype=torch.float32)
         res_ce_total = signals.new_zeros((), dtype=torch.float32)
 
@@ -222,6 +240,8 @@ class Phase3bTask:
                 r_ce = probe_ce(out.res_logits_det, out.code, power=self._ce_weight_power)
                 surr_ce_total = surr_ce_total + s_ce
                 res_ce_total = res_ce_total + r_ce
+                if self.config.enc_res_ce_weight > 0.0:
+                    enc_res_ces.append(probe_ce(out.res_logits_through, out.code, power=self._ce_weight_power))
 
                 weights = amplitude_weights(out.code)
                 s_acc, s_wacc = accuracies(out.surr_logits_det, out.code.local_classes, weights)
@@ -241,7 +261,15 @@ class Phase3bTask:
             metrics[f"rec/{self.lossless_spec.name}"] = mse_ll.detach()
 
             rec_mean = torch.stack(rec_losses).sum() / rung_count
-            total = rec_mean + self.config.ce_loss_weight * (surr_ce_total + res_ce_total)
+            total = rec_mean + surr_ce_total + res_ce_total
+            if enc_res_ces:
+                enc_res_ce = torch.stack(enc_res_ces).mean()
+                enc_res_ce_weighted = self.config.enc_res_ce_weight * enc_res_ce
+                total = total + enc_res_ce_weighted
+                enc_ce_w_det = enc_res_ce_weighted.detach()
+                metrics["loss/enc_res_ce"] = enc_res_ce.detach()
+                metrics["loss/enc_res_ce_weighted"] = enc_ce_w_det
+                metrics["loss/enc_res_ce_share"] = enc_ce_w_det / (rec_mean.detach() + enc_ce_w_det).clamp_min(1e-12)
 
         metrics["loss/total"] = total.detach()
         metrics["loss/rec"] = rec_mean.detach()
@@ -305,8 +333,7 @@ class Phase3bTask:
         loss, metrics = self.compute_batch_loss(signals)
         loss.backward()
         if self.config.grad_clip > 0:
-            grad_norm = torch.nn.utils.clip_grad_norm_(self.all_params, self.config.grad_clip)
-            metrics["grad_norm"] = grad_norm.detach()
+            metrics.update(clip_param_groups(self._clip_groups, self.config.grad_clip))
         self.optimizer.step()
         self._update_ema()
         self.step_count += 1

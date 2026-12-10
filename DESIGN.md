@@ -132,13 +132,15 @@ grade against `x_C*`:
   `surrogate_through` and `resolver_through` evaluated with detached parameters
   for the L2 backward path, while `surrogate_ce` and `probe_ce` train
   `surrogate_C` and `resolver_C` on detached inputs/codes.
-- CE weights & hyperparams: shared `λ_ce = 0.05` (`ce_loss_weight`) for both
-  surrogate and resolver, **`a²`-weighted** CE, averaged per tier across
-  prefixes (`÷4`, `÷3`, `÷2`) and **summed** across lossy tiers. Summing across
-  tiers is intentional: each tier's `surrogate_C` and `resolver_C` have disjoint
-  parameters and train on detached inputs, so summing does not trade off against
-  `L_rec` and keeps every tier's CE gradient scale invariant to the number of
-  lossy tiers.
+- CE losses & clipping: `surrogate_ce` and `probe_ce` are unscaled (`1.0×`),
+  averaged per tier across prefixes (`÷4`, `÷3`, `÷2`) and **summed** across
+  lossy tiers. Because each tier's `surrogate_C` and `resolver_C` have disjoint
+  parameters and train on detached inputs — and gradient clipping is applied
+  independently per objective group (`rec`, `surr`, `res`) — no `ce_loss_weight`
+  equalizer is needed and every tier's CE gradient scale stays invariant to the
+  number of lossy tiers. In Phase 3b, optional `enc_res_ce_weight` (default
+  `0.0`) adds `enc_res_ce_weight · mean_C probe_ce(res_logits_through_C, code)`
+  directly into the Energizer without updating Resolver weights.
 - **Explicit departures from `lpap_v2` `FOUNDATION.md`:**
   1. Direct Pre-Norm ResMLPs replace the 4-step 1D-Hilbert `FlowField`.
   2. Energy `e_C` is left **free** (no per-sample mean anchoring).

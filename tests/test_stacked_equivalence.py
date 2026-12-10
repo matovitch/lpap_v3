@@ -58,7 +58,7 @@ def _naive_10pass_loss(task: Phase2Task, signals: torch.Tensor) -> torch.Tensor:
 
     rec_losses.append(signal_l2(task.renderer(prefixes[-1]), targets[-1]))
     rec_mean = torch.stack(rec_losses).sum() / rung_count
-    return rec_mean + task.config.ce_loss_weight * (surr_ce_total + res_ce_total)
+    return rec_mean + surr_ce_total + res_ce_total
 
 
 def test_stacked_10pass_matches_naive_10pass_loss_and_grads() -> None:
@@ -90,7 +90,6 @@ def test_stacked_10pass_matches_naive_10pass_loss_and_grads() -> None:
         min_lr_ratio=0.1,
         weight_decay=0.0,
         grad_clip=0.0,
-        ce_loss_weight=0.05,
         validation_batches=1,
         seed=0,
         compile=False,

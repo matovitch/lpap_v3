@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -253,6 +253,24 @@ class TierTrainOutputs:
     code: ExactCode
     surr_logits_det: torch.Tensor
     res_logits_det: torch.Tensor
+    res_logits_through: torch.Tensor
+
+
+def clip_param_groups(
+    groups: Mapping[str, Sequence[nn.Parameter]],
+    max_norm: float,
+) -> dict[str, torch.Tensor]:
+    """Clip each disjoint parameter group independently and return per-group + combined pre-clip L2 norms."""
+    metrics: dict[str, torch.Tensor] = {}
+    sq_total: torch.Tensor | None = None
+    for name, params in groups.items():
+        norm = torch.nn.utils.clip_grad_norm_(params, max_norm).detach()
+        metrics[f"grad_norm/{name}"] = norm
+        sq = norm.float().square()
+        sq_total = sq if sq_total is None else sq_total + sq
+    if sq_total is not None:
+        metrics["grad_norm"] = sq_total.sqrt()
+    return metrics
 
 
 def lossy_tier_train_forward(
@@ -283,6 +301,7 @@ def lossy_tier_train_forward(
         code=code,
         surr_logits_det=s_logits_det,
         res_logits_det=p_logits_det,
+        res_logits_through=p_logits_through,
     )
 
 
