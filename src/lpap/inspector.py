@@ -327,8 +327,10 @@ def _parse_model_for_inspection(raw: dict[str, Any] | None) -> tuple[ModelConfig
         patched["surrogate"] = {"tau": 0.05, "grad_scale": 0.2, "ckpt_chunk": 0}
         legacy_surrogate = True
     res = patched.get("resolver")
-    if isinstance(res, dict) and "enriched_inputs" in res:
-        patched["resolver"] = {k: v for k, v in res.items() if k != "enriched_inputs"}
+    if isinstance(res, dict):
+        res_clean = {k: v for k, v in res.items() if k != "enriched_inputs"}
+        res_clean.setdefault("sinkhorn_iters", 8)
+        patched["resolver"] = res_clean
     return from_dict(ModelConfig, patched), legacy_surrogate
 
 

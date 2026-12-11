@@ -162,13 +162,24 @@ def test_end_to_end_inspect_and_plots(tmp_path: Path) -> None:
     assert loaded.surrogates is not None
     assert loaded.step == 100
 
-    # Legacy Transformer-surrogate checkpoint still loads cleanly for inspection with surrogates=None.
-    legacy_model = {**to_dict(model), "surrogate": {"hidden_dim": 16, "layer_count": 1, "head_count": 2}}
-    legacy_weights = {**weights, "model": legacy_model, "surrogates": {}}
+    # Legacy Transformer-surrogate + pre-R1b Resolver checkpoint still loads cleanly for inspection.
+    legacy_model = {
+        **to_dict(model),
+        "surrogate": {"hidden_dim": 16, "layer_count": 1, "head_count": 2},
+        "resolver": {"hidden_dim": 16, "layer_count": 1, "head_count": 2, "enriched_inputs": True},
+    }
+    legacy_weights = {
+        **weights,
+        "model": legacy_model,
+        "surrogates": {},
+        "resolvers": {"c16_k4.head.weight": torch.zeros(1)},
+    }
     checkpoint.save({"step": 50, "best": 0.02, "weights": legacy_weights}, store.local("legacy-s1", "best.pt"))
     legacy_loaded = load_run_checkpoint(store, "legacy-s1", filename="best.pt", device=dev)
-    assert legacy_loaded.has_codec
+    assert legacy_loaded.can_energize
+    assert not legacy_loaded.has_codec
     assert legacy_loaded.surrogates is None
+    assert legacy_loaded.resolvers is None
 
     n_eval = ds.validation.numel()
     report = evaluate_run(loaded, ds, n_eval=n_eval, batch_size=8, pca=pca)
