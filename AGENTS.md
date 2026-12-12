@@ -2,9 +2,7 @@
 
 ## Architecture & authority
 
-- Foundational invariants (LPAP math §1, gradient routing §2, runtime §3): [`FOUNDATION.md`](FOUNDATION.md).
-- Terminology contract: [`GLOSSARY.md`](GLOSSARY.md).
-- Visual explainers: [`docs/soft_lpap_surrogate.html`](docs/soft_lpap_surrogate.html) and [`docs/reverse_cascade_resolver.html`](docs/reverse_cascade_resolver.html).
+- Foundational invariants & terminology (§0 glossary, §1 LPAP math, §2 gradient routing, §3 runtime): [`docs/FOUNDATION.md`](docs/FOUNDATION.md).
 - Default configs live in `src/lpap/configs/{model,storage,train}.toml`.
   **Never guess config keys — inspect `src/lpap/configs/*.toml` or `TrainConfig` / `ModelConfig` directly.**
 
