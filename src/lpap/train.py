@@ -247,7 +247,7 @@ def _extract_task_field(payload: dict[str, Any], key: str) -> dict[str, Any] | N
 
 
 class LPAPTask:
-    """End-to-end raw signal L2 training on all pairs with adaptive lossy dib-bits weights."""
+    """End-to-end raw signal L2 training with multiplicative dib-bits L2 weight updates."""
 
     best_metric = "rec/mean"
 
@@ -278,6 +278,7 @@ class LPAPTask:
         self._dib_bits_ema = {
             spec.name: torch.zeros((), dtype=torch.float32, device=device) for spec in self.lossy_specs
         }
+        self._rec_w = {spec.name: torch.ones((), dtype=torch.float32, device=device) for spec in self.lossy_specs}
 
         self.energizer = ResMLP(model.value_count, model.energizer_blocks, model.resmlp_d_ff, projected=True).to(device)
         use_compile = config.compile and device.type == "cuda"
@@ -399,15 +400,18 @@ class LPAPTask:
                 metrics[f"support_entropy/{name}"] = _support_entropy(out.code, self.model.value_count)
 
             h_ema = torch.stack([self._dib_bits_ema[spec.name] for spec in self.lossy_specs])
-            weights = lossy_count * torch.softmax(-h_ema / self.config.dib_weight_temp, dim=0)
-            for spec, weight in zip(self.lossy_specs, weights, strict=True):
+            factors = lossy_count * torch.softmax(-h_ema / self.config.dib_weight_temp, dim=0)
+            w_stack = torch.stack([self._rec_w[spec.name] for spec in self.lossy_specs]) * factors
+            w_stack = lossy_count * w_stack / w_stack.sum().clamp_min(1e-12)
+            for spec, weight in zip(self.lossy_specs, w_stack, strict=True):
+                self._rec_w[spec.name].copy_(weight.detach())
                 metrics[f"rec_w/{spec.name}"] = weight.detach().clone()
 
             mse_ll = signal_l2(self._run_renderer(energy), signals)
             metrics[f"rec/{self.lossless_spec.name}"] = mse_ll.detach()
 
             weighted_lossy = torch.stack(
-                [weight * mse for weight, mse in zip(weights.detach(), lossy_mses, strict=True)]
+                [weight.detach() * mse for weight, mse in zip(w_stack, lossy_mses, strict=True)]
             ).sum()
             rec_mean = (weighted_lossy + mse_ll) / rung_count
             total = rec_mean + res_ce_total
@@ -563,6 +567,20 @@ class LPAPTask:
         with self._use_ema_weights():
             return self._module_weights()
 
+    def _load_scalar_buffers(
+        self,
+        payload: Any,
+        *,
+        target: dict[str, torch.Tensor],
+        default: float,
+    ) -> dict[str, torch.Tensor]:
+        out = {name: torch.full((), default, dtype=torch.float32, device=self.device) for name in target}
+        if isinstance(payload, dict):
+            for name in out:
+                if name in payload:
+                    out[name] = payload[name].detach().to(device=self.device, dtype=torch.float32)
+        return out
+
     def state_dict(self) -> dict[str, Any]:
         state: dict[str, Any] = {
             "weights": self._module_weights(),
@@ -570,6 +588,7 @@ class LPAPTask:
             "step_count": self.step_count,
             "rng": self.rng.get_state(),
             "dib_bits_ema": {name: value.detach().cpu().clone() for name, value in self._dib_bits_ema.items()},
+            "rec_w": {name: value.detach().cpu().clone() for name, value in self._rec_w.items()},
         }
         if self._ema_params is not None:
             state["ema"] = self.weights()
@@ -588,17 +607,10 @@ class LPAPTask:
                 self._ema_params = self._load_ema_params(ema_state)
             else:
                 self._ema_params = [p.detach().clone() for p in self.all_params]
-        dib_ema = state.get("dib_bits_ema")
-        if isinstance(dib_ema, dict):
-            for name in self._dib_bits_ema:
-                if name in dib_ema:
-                    self._dib_bits_ema[name] = dib_ema[name].detach().to(device=self.device, dtype=torch.float32)
-                else:
-                    self._dib_bits_ema[name] = torch.zeros((), dtype=torch.float32, device=self.device)
-        else:
-            self._dib_bits_ema = {
-                spec.name: torch.zeros((), dtype=torch.float32, device=self.device) for spec in self.lossy_specs
-            }
+        self._dib_bits_ema = self._load_scalar_buffers(
+            state.get("dib_bits_ema"), target=self._dib_bits_ema, default=0.0
+        )
+        self._rec_w = self._load_scalar_buffers(state.get("rec_w"), target=self._rec_w, default=1.0)
         self.step_count = int(state["step_count"])
         self.rng.set_state(state["rng"])
 

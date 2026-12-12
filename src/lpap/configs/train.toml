@@ -15,7 +15,7 @@ compile = true
 gallery_samples = 8
 
 [run]
-name = "lpap-core-dibw-s1"
+name = "lpap-core-dibw-mul-s1"
 steps = 200000
 budget_minutes = 300.0
 log_every = 100

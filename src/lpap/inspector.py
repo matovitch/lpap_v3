@@ -1005,7 +1005,7 @@ def plot_training_curves(
     compare_label: str | None = None,
     tier_names: list[str] | None = None,
 ) -> Figure:
-    """2×2 dashboard of validation MSE, accuracies, DIB/C_eff, and losses/grad norms."""
+    """2×2 dashboard: val MSE, accuracies, DIB entropy + train rec_w, train losses."""
     tiers = tier_names or ["c128_k16", "c256_k24", "c512_k32"]
     fig = Figure(figsize=(12.0, 7.6), dpi=120)
     axes = fig.subplots(2, 2)
@@ -1058,21 +1058,40 @@ def plot_training_curves(
     ax_acc.legend(frameon=False, fontsize=7.5)
     _style_ax(ax_acc)
 
-    # 3. H(dib) bits over training.
+    # 3. Val H(dib) + train adaptive L2 weights (twin axis).
+    dib_handles: list[Any] = []
     for name in tiers:
         color = TIER_COLORS.get(name, "#334155")
         s_dib = log_data.get("validation", f"dib_bits/{name}")
         if s_dib is not None:
-            ax_dib.plot(s_dib[0], s_dib[1], color=color, lw=1.8, label=name)
+            (line,) = ax_dib.plot(s_dib[0], s_dib[1], color=color, lw=1.8, label=name)
+            dib_handles.append(line)
         if compare_log is not None:
             c_dib = compare_log.get("validation", f"dib_bits/{name}")
             if c_dib is not None:
                 ax_dib.plot(c_dib[0], c_dib[1], color=color, lw=1.2, ls="--", alpha=0.6)
-    ax_dib.set_title("DIB Entropy $H(\\mathrm{dib})$ (bits/bucket)")
+    ax_dib.set_title(r"DIB Entropy $H(\mathrm{dib})$ + train $w$ (dotted)")
     ax_dib.set_xlabel("Step")
     ax_dib.set_ylabel("Bits")
-    ax_dib.legend(frameon=False, fontsize=8)
     _style_ax(ax_dib)
+
+    ax_w = ax_dib.twinx()
+    w_handles: list[Any] = []
+    for name in tiers:
+        color = TIER_COLORS.get(name, "#334155")
+        s_w = log_data.get("train", f"rec_w/{name}")
+        if s_w is not None:
+            (line,) = ax_w.plot(s_w[0], s_w[1], color=color, lw=1.2, ls=":", alpha=0.85, label=f"$w$ {name}")
+            w_handles.append(line)
+        if compare_log is not None:
+            c_w = compare_log.get("train", f"rec_w/{name}")
+            if c_w is not None:
+                ax_w.plot(c_w[0], c_w[1], color=color, lw=1.0, ls="-.", alpha=0.45)
+    ax_w.set_ylabel(r"Train $w$ (multiplicative dib update)")
+    ax_w.axhline(1.0, color="#94a3b8", lw=0.8, ls="--", alpha=0.7)
+    ax_w.spines["top"].set_visible(False)
+    if dib_handles or w_handles:
+        ax_dib.legend(handles=[*dib_handles, *w_handles], frameon=False, fontsize=7.5, loc="best")
 
     # 4. Train losses & grad norms.
     for key, lbl, color in [

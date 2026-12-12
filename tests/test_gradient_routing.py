@@ -181,7 +181,7 @@ def test_dib_weight_config_validation() -> None:
         load(TrainConfig, "train", overrides={"dib_weight_temp": -1.0})
 
 
-def test_dib_weight_formula() -> None:
+def test_dib_weight_multiplicative_update() -> None:
     torch.manual_seed(3)
     model = _tiny_model()
     dataset = _tiny_dataset()
@@ -217,8 +217,18 @@ def test_dib_weight_formula() -> None:
 
     task._dib_bits_ema[names[0]].fill_(0.0)
     task._dib_bits_ema[names[1]].fill_(4.0)
-    _, metrics_ord = task.compute_batch_loss(signals)
-    w0 = float(metrics_ord[f"rec_w/{names[0]}"])
-    w1 = float(metrics_ord[f"rec_w/{names[1]}"])
-    assert w0 > w1
-    assert sum(float(metrics_ord[f"rec_w/{name}"]) for name in names) == pytest.approx(lossy_count, abs=1e-5)
+    _, metrics_1 = task.compute_batch_loss(signals)
+    w0_1 = float(metrics_1[f"rec_w/{names[0]}"])
+    w1_1 = float(metrics_1[f"rec_w/{names[1]}"])
+    assert w0_1 > w1_1
+    assert sum(float(metrics_1[f"rec_w/{name}"]) for name in names) == pytest.approx(lossy_count, abs=1e-5)
+
+    # Persistent gap keeps multiplying: low-H weight grows further.
+    task._dib_bits_ema[names[0]].fill_(0.0)
+    task._dib_bits_ema[names[1]].fill_(4.0)
+    _, metrics_2 = task.compute_batch_loss(signals)
+    w0_2 = float(metrics_2[f"rec_w/{names[0]}"])
+    w1_2 = float(metrics_2[f"rec_w/{names[1]}"])
+    assert w0_2 > w0_1
+    assert w1_2 < w1_1
+    assert sum(float(metrics_2[f"rec_w/{name}"]) for name in names) == pytest.approx(lossy_count, abs=1e-5)
