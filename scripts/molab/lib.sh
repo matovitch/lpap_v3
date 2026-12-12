@@ -31,6 +31,10 @@ fi
 LPAP_REMOTE_ROOT="${LPAP_REMOTE_ROOT:-/tmp/lpap}"
 
 molab_require_env() {
+  local tool
+  for tool in curl jq; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "missing required tool: $tool" >&2; return 1; }
+  done
   [[ -n "${MOLAB_URL:-}" ]] || { echo "set MOLAB_URL (or create .molab.env)" >&2; return 1; }
   [[ -n "$MOLAB_TOKEN" ]] || { echo "set MOLAB_TOKEN / MOLAB_TOKEN_FILE (or create .molab.env)" >&2; return 1; }
 }

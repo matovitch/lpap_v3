@@ -9,7 +9,7 @@ import torch
 
 from lpap.data import ImageSet
 from lpap.geometry import PairSpec
-from lpap.losses import signal_l2
+from lpap.losses import signal_mse
 from lpap.resolver import ResolverConfig
 from lpap.runtime.config import ConfigError, ModelConfig, load
 from lpap.runtime.run import RunConfig
@@ -106,7 +106,7 @@ def test_gradient_routing_and_enc_res_ce() -> None:
         run_restorer=task_base.restorers[spec.name],
         run_renderer=task_base.renderer,
     )
-    signal_l2(out.recon, signals).backward()
+    signal_mse(out.recon, signals).backward()
     assert _has_nonzero_grad(task_base.energizer)
     assert _has_nonzero_grad(task_base.restorers)
     assert _has_nonzero_grad(task_base.renderer)

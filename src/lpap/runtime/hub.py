@@ -81,6 +81,16 @@ class ArtifactStore:
             return path if path.is_file() else None
         return Path(downloaded)
 
+    def fetch_remote_copy(self, run: str, filename: str) -> Path | None:
+        """Download ``run/filename`` into the HF cache without overwriting ``self.local``; ``None`` if absent."""
+        if not self.remote:
+            return None
+        try:
+            downloaded = self.api.hf_hub_download(self.repo_id, f"{run}/{filename}", force_download=False)
+        except (EntryNotFoundError, RepositoryNotFoundError):
+            return None
+        return Path(downloaded)
+
     def list_runs(self, *, include_remote: bool = True) -> dict[str, list[str]]:
         """Return ``{run_name: sorted(filenames)}`` across local cache and optional HF repo."""
         runs: dict[str, set[str]] = {}
@@ -124,5 +134,5 @@ class ArtifactStore:
 
     def _ensure_repo(self) -> None:
         if not self._repo_ready:
-            self.api.create_repo(self.repo_id, exist_ok=True)
+            self.api.create_repo(self.repo_id, private=True, exist_ok=True)
             self._repo_ready = True

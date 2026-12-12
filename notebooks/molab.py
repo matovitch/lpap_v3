@@ -16,8 +16,8 @@ def _(mo):
     mo.md("""
     # LPAP v3
 
-    Layout-agnostic, end-to-end LPAP training (`energizer + resolvers + restorers + renderer`)
-    using parameter-free `SoftLPAPSurrogate` and Reverse-Cascade Bayesian `Resolver`.
+    Layout-agnostic, end-to-end LPAP training (`energizer + SoftLPAP τ + resolvers + restorers + renderer`)
+    using `SoftLPAPSurrogate` (learnable per-tier `τ`) and Reverse-Cascade Bayesian `Resolver`.
 
     Interrupting the training cell saves and uploads; re-running the cell resumes.
 
@@ -56,7 +56,7 @@ def session(os):
 
     from lpap.geometry import PairGeometry
     from lpap.runtime.config import load_model, load_storage
-    from lpap.runtime.hub import ArtifactStore
+    from lpap.runtime.hub import ArtifactStore, load_hf_token
     from lpap.runtime.notify import enabled as notify_enabled
 
     # molab persists only small source files in /marimo: data and runs live in /tmp, HF keeps the runs.
@@ -64,7 +64,8 @@ def session(os):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model_config = load_model()
     storage = load_storage()
-    store = ArtifactStore(root, storage.artifacts_repo if os.environ.get("HF_TOKEN") else None)
+    _hf_token = load_hf_token()
+    store = ArtifactStore(root, storage.artifacts_repo if _hf_token else None, token=_hf_token)
     geometries = {spec.name: PairGeometry(spec, model_config.value_count).to(device) for spec in model_config.pairs}
     environment = {
         "torch": torch.__version__,
@@ -75,7 +76,7 @@ def session(os):
         "pairs": list(geometries),
     }
     environment
-    return device, geometries, model_config, root, storage, store, torch
+    return device, geometries, load_hf_token, model_config, root, storage, store, torch
 
 
 @app.cell
@@ -107,14 +108,15 @@ def _(mo):
 
 
 @app.cell
-def images(device, images_button, mo, root, storage):
-    from lpap.data import IMAGES_LOCAL, ImageSet, ensure_images, load_images
+def images(images_button, mo, root, storage):
+    from lpap.data import IMAGES_LOCAL, ensure_images, load_images, split_indices
 
     cached = (root / IMAGES_LOCAL).is_file()
     mo.stop(not cached and not images_button.value, mo.md("_Press **Ensure images** (downloads 1.2 GB on first use)._"))
     images_path = ensure_images(root, bucket=storage.images_bucket, remote=storage.images_remote)
-    image_set = ImageSet(load_images(images_path), device)
-    {"images": image_set.images.shape[0], "train": image_set.train.numel(), "validation": image_set.validation.numel()}
+    _raw = load_images(images_path)
+    _train_idx, _val_idx = split_indices(_raw.shape[0])
+    {"images": _raw.shape[0], "train": _train_idx.numel(), "validation": _val_idx.numel()}
     return (images_path,)
 
 
@@ -221,16 +223,25 @@ def _(mo):
 
 
 @app.cell
-def run_train(device, images_path, mo, progress_view, root, store, train_button):
+def run_train(device, images_path, load_hf_token, mo, progress_view, root, store, train_button):
     mo.stop(not train_button.value, mo.md("_Press **Run Training**._"))
     from lpap.runtime.config import load
     from lpap.train import TrainConfig, train
 
+    # Re-check HF_TOKEN at launch time so secrets injected after the session cell still upload.
+    _will_upload = store.remote or bool(load_hf_token())
+    if not _will_upload:
+        mo.output.append(
+            mo.callout(
+                mo.md("**Local-only training:** no `HF_TOKEN` detected — checkpoints will NOT be uploaded to HF."),
+                kind="warn",
+            )
+        )
     run_name = load(TrainConfig, "train").run.name
     train_result = train(
         root,
         run=run_name,
-        upload=store.remote,
+        upload=_will_upload,
         images_path=images_path,
         progress=progress_view(run_name),
         device=device,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import warnings
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -21,7 +22,7 @@ from lpap.losses import (
     dib_entropy_bits,
     normalized_entropy,
     probe_ce,
-    signal_l2,
+    signal_mse,
     soft_dib_entropy_bits,
     soft_lpap_ce,
 )
@@ -30,9 +31,9 @@ from lpap.resmlp import ResMLP, tie_orthogonal_init
 from lpap.resolver import Resolver
 from lpap.runtime import checkpoint
 from lpap.runtime.config import ConfigError, ModelConfig, from_dict, load, load_model, load_storage, to_dict
-from lpap.runtime.hub import ArtifactStore
+from lpap.runtime.hub import ArtifactStore, load_hf_token
 from lpap.runtime.optim import VALID_SCHEDULES, learning_rate, make_optimizer
-from lpap.runtime.run import BEST, LAST, ProgressFn, RunConfig, RunResult
+from lpap.runtime.run import BEST, LAST, ProgressFn, RunConfig, RunResult, load_freshest_checkpoint
 from lpap.runtime.run import run as run_loop
 from lpap.surrogate import SoftLPAPSurrogate
 
@@ -55,7 +56,23 @@ class TrainConfig:
     run: RunConfig
 
     def __post_init__(self) -> None:
-        if self.enc_res_ce_weight < 0.0:
+        if self.batch_size <= 0:
+            raise ConfigError(f"train.batch_size: expected positive int, got {self.batch_size!r}")
+        if not math.isfinite(self.learning_rate) or self.learning_rate <= 0.0:
+            raise ConfigError(f"train.learning_rate: expected positive finite float, got {self.learning_rate!r}")
+        if self.warmup_steps < 0:
+            raise ConfigError(f"train.warmup_steps: expected non-negative int, got {self.warmup_steps!r}")
+        if not math.isfinite(self.min_lr_ratio) or not (0.0 <= self.min_lr_ratio <= 1.0):
+            raise ConfigError(f"train.min_lr_ratio: expected float in [0, 1], got {self.min_lr_ratio!r}")
+        if not math.isfinite(self.weight_decay) or self.weight_decay < 0.0:
+            raise ConfigError(f"train.weight_decay: expected non-negative finite float, got {self.weight_decay!r}")
+        if not math.isfinite(self.grad_clip) or self.grad_clip < 0.0:
+            raise ConfigError(f"train.grad_clip: expected non-negative finite float, got {self.grad_clip!r}")
+        if self.validation_batches <= 0:
+            raise ConfigError(f"train.validation_batches: expected positive int, got {self.validation_batches!r}")
+        if self.gallery_samples <= 0:
+            raise ConfigError(f"train.gallery_samples: expected positive int, got {self.gallery_samples!r}")
+        if not math.isfinite(self.enc_res_ce_weight) or self.enc_res_ce_weight < 0.0:
             raise ConfigError(f"train.enc_res_ce_weight: expected non-negative float, got {self.enc_res_ce_weight!r}")
         if self.enc_res_ce_weight > 0.02:
             warnings.warn(
@@ -67,7 +84,7 @@ class TrainConfig:
             )
         if self.schedule not in VALID_SCHEDULES:
             raise ConfigError(f"train.schedule: expected one of {VALID_SCHEDULES}, got {self.schedule!r}")
-        if not (0.0 <= self.ema_decay < 1.0):
+        if not math.isfinite(self.ema_decay) or not (0.0 <= self.ema_decay < 1.0):
             raise ConfigError(f"train.ema_decay: expected value in [0, 1), got {self.ema_decay!r}")
 
 
@@ -142,6 +159,7 @@ def lossy_tier_forward(
     code = exact_code(energy, geometry)
     # STE into energizer: freeze tau so reconstruction does not train SoftLPAP.
     s_logits = surrogate(tokens, train_tau=False)
+    # Diagnostic metric only since 32ec734 (no H(dib) regularizer in total loss).
     soft_h = soft_dib_entropy_bits(s_logits.detach(), geometry.k_max, geometry.probe_count)
     # Hard-LPAP CE into tau only: freeze tokens so the energizer is untouched.
     surr_ce = soft_lpap_ce(surrogate(tokens.detach(), train_tau=True), code)
@@ -196,7 +214,7 @@ def evaluate_tier_exact(
     dib_bits = dib_entropy_bits(code, geometry.spec.k_max)
     c_eff = geometry.spec.bucket_count * (16.0 + dib_bits) / 16.0
     metrics: dict[str, torch.Tensor] = {
-        "rec": signal_l2(recon, target),
+        "rec": signal_mse(recon, target),
         "res_acc": res_acc,
         "res_wacc": res_wacc,
         "kept_share": _kept_energy_share(code, energy),
@@ -213,7 +231,7 @@ def evaluate_tier_exact(
 
 
 def verify_model_match(payload: dict[str, Any], model: ModelConfig, *, label: str) -> None:
-    """Ensure a checkpoint's embedded ``model`` config matches the active ``ModelConfig``."""
+    """Ensure a checkpoint's embedded ``model`` config (and optional lane hashes) match ``ModelConfig``."""
     raw = payload.get("model")
     if raw is None:
         raise ConfigError(f"{label} is missing embedded 'model' config")
@@ -223,16 +241,26 @@ def verify_model_match(payload: dict[str, Any], model: ModelConfig, *, label: st
         prev = to_dict(saved)
         diffs = [k for k in cur if cur[k] != prev.get(k)]
         raise ConfigError(f"{label} model config mismatch on {diffs}: checkpoint={prev}, current={cur}")
+    saved_hashes = payload.get("lane_hashes")
+    if isinstance(saved_hashes, dict):
+        expected_hashes = {
+            spec.name: PairGeometry(spec, model.value_count).lane_table_hash() for spec in model.lossy_pairs
+        }
+        if saved_hashes != expected_hashes:
+            raise ConfigError(
+                f"{label} lane-table hash mismatch (permutation changed across PyTorch versions?): "
+                f"checkpoint={saved_hashes}, current={expected_hashes}"
+            )
 
 
 def _fetch_checkpoint(store: ArtifactStore, source: str | Path, default_file: str = BEST) -> dict[str, Any]:
     path = Path(source)
     if path.is_file():
         return checkpoint.load(path)
-    fetched = store.fetch(str(source), default_file)
-    if fetched is None:
+    loaded = load_freshest_checkpoint(store, str(source), default_file)
+    if loaded is None:
         raise FileNotFoundError(f"checkpoint {source!r}/{default_file} not found locally or remotely")
-    return checkpoint.load(fetched)
+    return loaded[0]
 
 
 def _extract_weights(payload: dict[str, Any]) -> dict[str, Any]:
@@ -279,6 +307,9 @@ class LPAPTask:
         self.config = config
         self.dataset = dataset
         self.device = device
+
+        # Seed global RNG so scratch module initializations are reproducible from config.seed.
+        torch.manual_seed(config.seed)
 
         self.lossy_specs = model.lossy_pairs
         self.lossless_spec = model.lossless_pair
@@ -385,7 +416,7 @@ class LPAPTask:
                     run_renderer=self._run_renderer,
                 )
 
-                mse = signal_l2(out.recon, signals)
+                mse = signal_mse(out.recon, signals)
                 rec_losses.append(mse)
                 metrics[f"rec/{name}"] = mse.detach()
 
@@ -411,13 +442,15 @@ class LPAPTask:
                 metrics[f"kept_share/{name}"] = _kept_energy_share(out.code, energy)
                 metrics[f"support_entropy/{name}"] = _support_entropy(out.code, self.model.value_count)
 
-            mse_ll = signal_l2(self._run_renderer(energy), signals)
+            mse_ll = signal_mse(self._run_renderer(energy), signals)
             rec_losses.append(mse_ll)
             metrics[f"rec/{self.lossless_spec.name}"] = mse_ll.detach()
 
             rec_mean = torch.stack(rec_losses).sum() / rung_count
             surr_ce = torch.stack(surr_ces).mean()
-            # Unweighted sum: detach/freeze isolate which modules each term updates.
+            # Unweighted across disjoint module groups (detach/freeze isolate gradients):
+            # rec_mean = mean over all pairs (lossy + lossless), res_ce_total = sum over lossy tiers,
+            # surr_ce = mean over lossy tiers, enc_res_ce = mean over lossy tiers * enc_res_ce_weight.
             total = rec_mean + res_ce_total + surr_ce
             if enc_res_ces:
                 enc_res_ce = torch.stack(enc_res_ces).mean()
@@ -439,6 +472,7 @@ class LPAPTask:
     def _module_weights(self) -> dict[str, Any]:
         return {
             "model": to_dict(self.model),
+            "lane_hashes": {name: geom.lane_table_hash() for name, geom in self.geometries.items()},
             "energizer": {k: v.detach().cpu().clone() for k, v in self.energizer.state_dict().items()},
             "surrogates": {k: v.detach().cpu().clone() for k, v in self.surrogates.state_dict().items()},
             "resolvers": {k: v.detach().cpu().clone() for k, v in self.resolvers.state_dict().items()},
@@ -530,7 +564,7 @@ class LPAPTask:
                         tier_recs.append(tier_m["rec"])
                         for key, val in tier_m.items():
                             batch_metrics[f"{key}/{name}"] = val
-                    mse_ll = signal_l2(self.renderer(energy), signals)
+                    mse_ll = signal_mse(self.renderer(energy), signals)
                     tier_recs.append(mse_ll)
                     batch_metrics[f"rec/{self.lossless_spec.name}"] = mse_ll
                     batch_metrics["rec/mean"] = torch.stack(tier_recs).mean()
@@ -632,7 +666,7 @@ def train(
     storage = load_storage(storage_overrides)
     config = load(TrainConfig, "train", overrides)
     run = config.run.name if run is None else run
-    store = ArtifactStore(root, storage.artifacts_repo if upload else None)
+    store = ArtifactStore(root, storage.artifacts_repo if upload else None, token=load_hf_token() if upload else None)
 
     init_weights = None
     init_optimizer = None

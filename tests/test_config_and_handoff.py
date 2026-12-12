@@ -13,10 +13,14 @@ from lpap.geometry import PairSpec
 from lpap.losses import probe_ce
 from lpap.lpap import ExactCode
 from lpap.resolver import ResolverConfig
+from lpap.runtime import checkpoint
 from lpap.runtime.config import ConfigError, ModelConfig, load, to_dict
+from lpap.runtime.hub import ArtifactStore
 from lpap.runtime.optim import learning_rate
+from lpap.runtime.run import RunConfig, load_freshest_checkpoint
+from lpap.runtime.run import run as run_loop
 from lpap.surrogate import SurrogateConfig
-from lpap.train import LPAPTask, TrainConfig, train
+from lpap.train import LPAPTask, TrainConfig, train, verify_model_match
 
 
 def _base_model(*, d_ff: int = 128) -> ModelConfig:
@@ -320,3 +324,184 @@ def test_scratch_init_starts_with_matched_orthogonal_identity() -> None:
     assert torch.allclose(task.renderer(e), x, atol=1e-5)
     _, metrics = task.compute_batch_loss(x)
     assert float(metrics["rec/lossless"]) < 1e-10
+
+
+def test_run_and_train_config_numeric_validation() -> None:
+    valid_run = dict(
+        name="ok",
+        steps=10,
+        budget_minutes=5.0,
+        log_every=1,
+        validate_every=5,
+        checkpoint_every=5,
+        upload_every=5,
+    )
+    RunConfig(**valid_run)
+
+    for bad_field in ("steps", "log_every", "validate_every", "checkpoint_every", "upload_every"):
+        with pytest.raises(ConfigError, match=bad_field):
+            RunConfig(**{**valid_run, bad_field: 0})
+    with pytest.raises(ConfigError, match="budget_minutes"):
+        RunConfig(**{**valid_run, "budget_minutes": 0.0})
+
+    for override, match in [
+        ({"batch_size": 0}, "batch_size"),
+        ({"learning_rate": 0.0}, "learning_rate"),
+        ({"warmup_steps": -1}, "warmup_steps"),
+        ({"min_lr_ratio": 1.5}, "min_lr_ratio"),
+        ({"min_lr_ratio": -0.1}, "min_lr_ratio"),
+        ({"weight_decay": -0.01}, "weight_decay"),
+        ({"grad_clip": -1.0}, "grad_clip"),
+        ({"validation_batches": 0}, "validation_batches"),
+        ({"gallery_samples": 0}, "gallery_samples"),
+    ]:
+        with pytest.raises(ConfigError, match=match):
+            load(TrainConfig, "train", override)
+
+
+def test_scratch_init_is_reproducible_from_config_seed() -> None:
+    device = torch.device("cpu")
+    model = _base_model(d_ff=64)
+    raw = torch.randint(0, 256, (48, 1, 8, 8), dtype=torch.uint8, generator=torch.Generator().manual_seed(9))
+    ds = ImageSet(raw, device)
+    cfg = load(TrainConfig, "train", {"batch_size": 8, "compile": False, "seed": 1234})
+
+    torch.manual_seed(1)
+    task_a = LPAPTask(model, cfg, ds, device=device)
+    torch.manual_seed(99999)
+    task_b = LPAPTask(model, cfg, ds, device=device)
+
+    wa, wb = task_a.weights(), task_b.weights()
+    for section in ("energizer", "surrogates", "resolvers", "restorers", "renderer"):
+        for name, tensor in wa[section].items():
+            assert torch.equal(tensor, wb[section][name]), f"seed mismatch in {section}.{name}"
+    assert float(task_a.train_step()["loss/total"]) == pytest.approx(
+        float(task_b.train_step()["loss/total"]), rel=0.0, abs=1e-7
+    )
+
+
+def test_verify_model_match_lane_hashes_and_legacy_compat() -> None:
+    device = torch.device("cpu")
+    model = _base_model(d_ff=64)
+    raw = torch.randint(0, 256, (48, 1, 8, 8), dtype=torch.uint8, generator=torch.Generator().manual_seed(9))
+    cfg = load(TrainConfig, "train", {"batch_size": 8, "compile": False, "seed": 7})
+    task = LPAPTask(model, cfg, ImageSet(raw, device), device=device)
+
+    w = task.weights()
+    assert "lane_hashes" in w
+    verify_model_match(w, model, label="current")
+
+    legacy = {k: v for k, v in w.items() if k != "lane_hashes"}
+    verify_model_match(legacy, model, label="legacy")
+
+    corrupted = {**w, "lane_hashes": {k: "0" * 64 for k in w["lane_hashes"]}}
+    with pytest.raises(ConfigError, match="lane-table hash mismatch"):
+        verify_model_match(corrupted, model, label="corrupted")
+
+
+def test_ensure_repo_creates_private_repo(tmp_path: Path) -> None:
+    calls: list[tuple[str, dict[str, object]]] = []
+
+    class FakeApi:
+        def create_repo(self, repo_id: str, **kwargs: object) -> None:
+            calls.append((repo_id, kwargs))
+
+    store = ArtifactStore(tmp_path, repo_id=None)
+    store.repo_id = "user/lpap-private"
+    store.api = FakeApi()  # type: ignore[assignment]
+    store._ensure_repo()
+    assert calls == [("user/lpap-private", {"private": True, "exist_ok": True})]
+
+
+def test_load_freshest_checkpoint_picks_higher_step(tmp_path: Path) -> None:
+    remote_dir = tmp_path / "remote"
+    remote_dir.mkdir()
+    store = ArtifactStore(tmp_path / "local", repo_id=None)
+
+    remote_file = remote_dir / "last.pt"
+
+    def fake_fetch_remote_copy(run: str, filename: str) -> Path | None:
+        return remote_file if remote_file.is_file() else None
+
+    def fake_fetch(run: str, filename: str, *, refresh: bool = False) -> Path | None:
+        dest = store.local(run, filename)
+        if refresh and remote_file.is_file():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(remote_file.read_bytes())
+        return dest if dest.is_file() else None
+
+    store.api = object()  # type: ignore[assignment]
+    store.fetch_remote_copy = fake_fetch_remote_copy  # type: ignore[method-assign]
+    store.fetch = fake_fetch  # type: ignore[method-assign]
+
+    # Case 1: remote (step 200) is newer than stale local (step 50) -> picks remote.
+    checkpoint.save({"step": 50, "tag": "local"}, store.local("demo", "last.pt"))
+    checkpoint.save({"step": 200, "tag": "remote"}, remote_file)
+    res = load_freshest_checkpoint(store, "demo", "last.pt")
+    assert res is not None
+    payload, from_remote = res
+    assert from_remote is True
+    assert payload["step"] == 200
+    assert payload["tag"] == "remote"
+
+    # Case 2: local (step 300) is newer than older remote (step 200) -> keeps local.
+    checkpoint.save({"step": 300, "tag": "local_new"}, store.local("demo", "last.pt"))
+    res2 = load_freshest_checkpoint(store, "demo", "last.pt")
+    assert res2 is not None
+    payload2, from_remote2 = res2
+    assert from_remote2 is False
+    assert payload2["step"] == 300
+    assert payload2["tag"] == "local_new"
+
+
+def test_periodic_upload_failure_warns_and_retries(tmp_path: Path) -> None:
+    class StubTask:
+        best_metric = "loss"
+
+        def __init__(self) -> None:
+            self.step = 0
+
+        def train_step(self) -> dict[str, float]:
+            self.step += 1
+            return {"loss": 1.0 / self.step}
+
+        def validate(self) -> dict[str, float]:
+            return {"loss": 1.0 / max(self.step, 1)}
+
+        def state_dict(self) -> dict[str, int]:
+            return {"step": self.step}
+
+        def load_state_dict(self, state: dict[str, int]) -> None:
+            self.step = state["step"]
+
+        def weights(self) -> dict[str, int]:
+            return {"step": self.step}
+
+    pushes: list[tuple[list[str], str]] = []
+    store = ArtifactStore(tmp_path, repo_id=None)
+
+    def flaky_push(run: str, filenames: list[str], message: str) -> bool:
+        pushes.append((list(filenames), message))
+        if len(pushes) == 1:
+            raise RuntimeError("transient 503")
+        return True
+
+    store.push = flaky_push  # type: ignore[method-assign]
+    run_cfg = RunConfig(
+        name="flaky",
+        steps=4,
+        budget_minutes=5.0,
+        log_every=2,
+        validate_every=2,
+        checkpoint_every=2,
+        upload_every=2,
+    )
+    with pytest.warns(RuntimeWarning, match="transient 503"):
+        result = run_loop(StubTask(), run="flaky", config={}, run_config=run_cfg, store=store)
+
+    assert result.step == 4
+    assert result.reason == "target"
+    # First periodic push failed (leaving best_dirty=True), second periodic push + final push succeeded.
+    assert len(pushes) == 3
+    assert "best.pt" in pushes[0][0]
+    assert "best.pt" in pushes[1][0]

@@ -59,32 +59,37 @@ class ResMLP(nn.Module):
 
 
 @torch.no_grad()
-def tie_orthogonal_init(encoder: ResMLP, decoder: ResMLP, *, seed: int | None = None) -> None:
-    """Initialize a projected ``(encoder, decoder)`` pair to matched orthogonal inverses.
+def tie_orthogonal_init(energizer: ResMLP, renderer: ResMLP, *, seed: int | None = None) -> None:
+    """Initialize a projected ``(energizer, renderer)`` pair to matched orthogonal inverses.
 
-    Sets ``encoder.in_proj = Q1``, ``encoder.out_proj = Q2``, ``decoder.in_proj = Q2^T``, and
-    ``decoder.out_proj = Q1^T`` with zero biases. With zero-init block ``fc2``, ``decoder(encoder(x)) == x``
+    Sets ``energizer.in_proj = Q1``, ``energizer.out_proj = Q2``, ``renderer.in_proj = Q2^T``, and
+    ``renderer.out_proj = Q1^T`` with zero biases. With zero-init block ``fc2``, ``renderer(energizer(x)) == x``
     at step 0 (up to fp32 rounding) while every slot starts fully delocalized.
     """
-    if not encoder.projected or not decoder.projected:
-        raise ValueError("tie_orthogonal_init requires projected=True on both encoder and decoder")
-    if encoder.in_proj is None or encoder.out_proj is None or decoder.in_proj is None or decoder.out_proj is None:
+    if not energizer.projected or not renderer.projected:
+        raise ValueError("tie_orthogonal_init requires projected=True on both energizer and renderer")
+    if energizer.in_proj is None or energizer.out_proj is None or renderer.in_proj is None or renderer.out_proj is None:
         raise ValueError("projected ResMLP missing in_proj/out_proj")
-    if encoder.d_model != decoder.d_model:
+    if energizer.d_model != renderer.d_model:
         raise ValueError(
-            f"tie_orthogonal_init requires matching dimensions, got encoder={encoder.d_model}, decoder={decoder.d_model}"
+            "tie_orthogonal_init requires matching dimensions, "
+            f"got energizer={energizer.d_model}, renderer={renderer.d_model}"
         )
-    d = encoder.d_model
+    d = energizer.d_model
     gen = torch.Generator(device="cpu").manual_seed(seed) if seed is not None else None
     q1 = torch.empty((d, d), dtype=torch.float32)
     q2 = torch.empty((d, d), dtype=torch.float32)
     nn.init.orthogonal_(q1, generator=gen)
     nn.init.orthogonal_(q2, generator=gen)
 
-    encoder.in_proj.weight.copy_(q1.to(device=encoder.in_proj.weight.device, dtype=encoder.in_proj.weight.dtype))
-    encoder.out_proj.weight.copy_(q2.to(device=encoder.out_proj.weight.device, dtype=encoder.out_proj.weight.dtype))
-    decoder.in_proj.weight.copy_(q2.T.to(device=decoder.in_proj.weight.device, dtype=decoder.in_proj.weight.dtype))
-    decoder.out_proj.weight.copy_(q1.T.to(device=decoder.out_proj.weight.device, dtype=decoder.out_proj.weight.dtype))
-    for proj in (encoder.in_proj, encoder.out_proj, decoder.in_proj, decoder.out_proj):
+    energizer.in_proj.weight.copy_(q1.to(device=energizer.in_proj.weight.device, dtype=energizer.in_proj.weight.dtype))
+    energizer.out_proj.weight.copy_(
+        q2.to(device=energizer.out_proj.weight.device, dtype=energizer.out_proj.weight.dtype)
+    )
+    renderer.in_proj.weight.copy_(q2.T.to(device=renderer.in_proj.weight.device, dtype=renderer.in_proj.weight.dtype))
+    renderer.out_proj.weight.copy_(
+        q1.T.to(device=renderer.out_proj.weight.device, dtype=renderer.out_proj.weight.dtype)
+    )
+    for proj in (energizer.in_proj, energizer.out_proj, renderer.in_proj, renderer.out_proj):
         if proj.bias is not None:
             proj.bias.zero_()

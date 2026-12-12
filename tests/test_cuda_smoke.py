@@ -87,7 +87,7 @@ def test_cuda_bf16_compile_train_smoke():
             log_every=1,
             validate_every=3,
             checkpoint_every=3,
-            upload_every=0,
+            upload_every=3,
         ),
     )
     task = LPAPTask(model, cfg, dataset, device=device)

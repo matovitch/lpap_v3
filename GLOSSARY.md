@@ -20,13 +20,13 @@ docs. Foundational contracts live in [`FOUNDATION.md`](FOUNDATION.md).
 
 | Term | Meaning |
 | --- | --- |
-| **energizer** | Pre-Norm ResMLP (6 blks, projected orthogonal init): raw signal `x` → energy `e` (`1024 → 1024`, layout-agnostic) |
-| **renderer** | shared Pre-Norm ResMLP (4 blks, matched orthogonal inverse init): restored energy → signal `x̂` (`1024 → 1024`, layout-agnostic) |
+| **energizer** | Pre-Norm ResMLP (projected orthogonal init; blocks per `model.toml`, default 6): raw signal `x` → energy `e` (`1024 → 1024`, layout-agnostic) |
+| **renderer** | shared Pre-Norm ResMLP (matched orthogonal inverse init; blocks per `model.toml`, default 4): restored energy → signal `x̂` (`1024 → 1024`, layout-agnostic) |
 | **LPAP** | exact Robin Hood compression operator per pair, no params (`lpap_triton`) |
 | **surrogate** (`SoftLPAPSurrogate`) | per lossy pair SoftLPAP with learnable positive `tau` (`k_max` soft displacement rolls in fp32 + shared `grad_scale`): tokens → local-class log-probs; STE freezes `tau`, hard-LPAP CE on detached tokens trains only `tau` |
 | **frontend** | per lossy pair, no params: exact LPAP forward + SoftLPAPSurrogate backward STE → `(a, w)` |
-| **resolver** | per lossy pair Reverse-Cascade Bayesian probe inference (eviction-ceiling prior + 4L/128d bucket Transformer + `PerLaneProbeHead` + Slack-0 Sinkhorn): code `(a, w)` → probe log-probs |
-| **restorer** | per lossy pair tapered Pre-Norm ResMLP (`3/2/1` blks, identity skip): scattered decoded energy `ê` → restored energy before shared `renderer` |
+| **resolver** | per lossy pair Reverse-Cascade Bayesian probe inference (eviction-ceiling prior + bucket Transformer per `model.toml`, default `4L/128d` + `PerLaneProbeHead` + Slack-0 Sinkhorn): code `(a, w)` → probe log-probs |
+| **restorer** | per lossy pair tapered Pre-Norm ResMLP (blocks per `model.toml`, default `3/2/1`, identity skip): scattered decoded energy `ê` → restored energy before shared `renderer` |
 
 With these, bare "encoder", "decoder" and "autoencoder" are avoided.
 

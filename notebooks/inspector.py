@@ -1,6 +1,6 @@
 import marimo
 
-__generated_with = "0.23.0"
+__generated_with = "0.25.1"
 app = marimo.App(width="full", app_title="LPAP Inspector")
 
 
@@ -216,7 +216,7 @@ def evaluate_runs(
         )
         _banner = mo.callout(
             mo.md(
-                f"**{_r.run_name}** (`{_r.checkpoint_name}`) — step **{_r.step:,}** | "
+                f"**{_r.run_name}** (`{_r.checkpoint_name}`, `{_r.weights_kind}` weights) — step **{_r.step:,}** | "
                 f"ckpt best `rec/mean`: **{_best}** | "
                 f"evaluated `{bundle.split}` ({len(bundle.sample_indices)} imgs): "
                 f"mean rec **{_mean_rec * 1e3:.3f}e-3** | device `{_r.device}`"
@@ -337,7 +337,8 @@ def tab_reconstructions(
     tab_bar,
 ):
     mo.stop(bundle is None or tab_bar.value != "Reconstructions")
-    _order = rank_samples(bundle, recon_tier.value, recon_sort.value)
+    _recon_tier = recon_tier.value if recon_tier.value in bundle.tiers else next(iter(bundle.tiers))
+    _order = rank_samples(bundle, _recon_tier, recon_sort.value)
     _pick_pos = int(_order[min(int(recon_rank_slider.value), len(_order) - 1)])
     mo.vstack(
         [
@@ -369,9 +370,10 @@ def tab_energy_atoms(atom_offset, atom_preset, bundle, mo, plot_energy_spectrum,
 @app.cell
 def tab_resolver(bundle, mo, plot_resolver_diagnostics, res_tier, tab_bar):
     mo.stop(bundle is None or tab_bar.value != "Resolver & Cascades")
-    _t = bundle.tiers[res_tier.value]
+    _res_tier = res_tier.value if res_tier.value in bundle.tiers else next(iter(bundle.tiers))
+    _t = bundle.tiers[_res_tier]
     _res_summary = mo.md(
-        f"**{res_tier.value}** — "
+        f"**{_res_tier}** — "
         f"Res Acc: **{_t.mean_res_acc * 100:.2f}%** | Res wAcc: **{_t.mean_res_wacc * 100:.2f}%** | "
         f"Surr wAcc: **{_t.mean_surr_wacc * 100:.2f}%** | "
         f"H(dib): **{_t.mean_dib_bits:.3f} b** | "
@@ -382,7 +384,7 @@ def tab_resolver(bundle, mo, plot_resolver_diagnostics, res_tier, tab_bar):
         [
             res_tier,
             _res_summary,
-            plot_resolver_diagnostics(bundle, res_tier.value),
+            plot_resolver_diagnostics(bundle, _res_tier),
         ]
     )
     return
@@ -391,7 +393,8 @@ def tab_resolver(bundle, mo, plot_resolver_diagnostics, res_tier, tab_bar):
 @app.cell
 def tab_deep_dive(bundle, dd_sample, dd_tier, inspect_single_image, mo, plot_single_image_deep_dive, tab_bar):
     mo.stop(bundle is None or tab_bar.value != "Single-Image Deep Dive")
-    _dd = inspect_single_image(bundle, int(dd_sample.value), dd_tier.value)
+    _dd_tier = dd_tier.value if dd_tier.value in bundle.tiers else next(iter(bundle.tiers))
+    _dd = inspect_single_image(bundle, int(dd_sample.value), _dd_tier)
     _dd_summary = mo.md(
         f"**Sample pos `{_dd.sample_pos}` (dataset idx `{_dd.dataset_idx}`, `{_dd.tier_name}`)** — "
         f"LPAP MSE: **{_dd.mse_lpap * 1e3:.3f}e-3** | Oracle: **{_dd.mse_oracle * 1e3:.3f}e-3** | "

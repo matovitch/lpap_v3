@@ -59,18 +59,19 @@ while keeping the **forward** pass strictly exact:
   derived strictly from `(a, w)`. Combines:
   1. a learnable per-coordinate Gaussian marginal + exact LPAP eviction-ceiling
      prior `s_keep - λ·log P(|e| <= M_l)` (where `M_l = min_{j ∈ W(l)} |a_j|`),
-  2. a compact bucket Transformer (`4L/128d`) over raw & RMS-normalized
-     amplitudes, source-lane / DIB / bucket embeddings, and detached window/lane
-     & Bayes features (so `resolver_through` keeps clean input gradients into
-     `e` while `res_ce` trains the feature projections normally),
+  2. a compact bucket Transformer (configured via `model.toml`, default `4L/128d`)
+     over raw & RMS-normalized amplitudes, source-lane / DIB / bucket embeddings,
+     and detached window/lane & Bayes features (so `resolver_through` keeps clean
+     input gradients into `e` while `res_ce` trains the feature projections
+     normally),
   3. a per-lane batched-GEMM `PerLaneProbeHead` adding contextual residuals, and
   4. differentiable Slack-0 Partial-Matching Sinkhorn enforcing per-lane mutual
      exclusion while accounting for evicted probes.
 - When computing the reconstruction path `L_rec`, `SoftLPAPSurrogate` is called
-  directly (parameter-free) and `resolver` is evaluated via
-  `torch.func.functional_call` with **detached parameters** (`resolver_through`):
-  gradients flow *through* `resolver` into `e` (via `T`), never *into* its
-  weights.
+  with `train_tau=False` (freezing `tau` on the reconstruction path) and
+  `resolver` is evaluated via `torch.func.functional_call` with **detached
+  parameters** (`resolver_through`): gradients flow *through* `resolver` into
+  `e` (via `T`), never *into* its weights.
 
 ### §2.2 Frontend straight-through (`frontend`)
 
@@ -102,7 +103,7 @@ p_prob = softmax(ℓ_p, dim=-1)
 Forward is the exact expectation under the resolver's probe posterior; backward
 is plain autograd through `a`, `w`, and `ℓ_p`.
 
-### §2.4 Decoupled auxiliary CE loss
+### §2.4 Decoupled auxiliary CE losses & loss aggregation
 
 `resolver` weights train **exclusively** on unweighted (L0) cross-entropy
 evaluated on **detached** inputs:
@@ -112,9 +113,22 @@ evaluated on **detached** inputs:
 When `enc_res_ce_weight > 0`, an additional `enc_res_ce_weight · probe_ce(resolver_through(resolver, inputs), code)`
 term routes gentle resolver-readability feedback into `energizer` without touching `resolver` parameters.
 
-`SoftLPAPSurrogate` has zero learnable parameters and requires no surrogate CE
-loss (its `surr_acc` / `surr_wacc` agreement with exact LPAP is still tracked as
-a diagnostic).
+`SoftLPAPSurrogate` has one learnable positive scalar `tau` per lossy pair
+(`log_tau` parameter). It trains **exclusively** on unweighted hard-LPAP
+local-class cross-entropy evaluated on **detached** tokens:
+
+- `soft_lpap_ce(surrogate(tokens.detach(), train_tau=True), code)` updates `tau` only.
+- On the reconstruction path, `surrogate(tokens, train_tau=False)` freezes `tau`
+  so reconstruction gradients flow only into `tokens` (and never update `tau`).
+
+The joint training objective `total = rec_mean + res_ce_total + surr_ce` (+ optional
+`enc_res_ce_weight · enc_res_ce`) sums these graph-isolated terms without extra
+loss weights, with per-term aggregations:
+
+- `rec_mean`: mean MSE over all pairs (all lossy tiers plus lossless).
+- `res_ce_total`: sum of `probe_ce` over lossy tiers.
+- `surr_ce`: mean of `soft_lpap_ce` over lossy tiers.
+- `enc_res_ce` (when `enc_res_ce_weight > 0`): mean of `probe_ce(resolver_through(...))` over lossy tiers.
 
 ---
 
@@ -125,17 +139,28 @@ a diagnostic).
   worker processes, or detached scripts.
 - **Interrupt = save:** Catching `KeyboardInterrupt` saves `last.pt` (and
   pushes if configured) before returning cleanly so re-running resumes seamlessly.
-- **Atomic checkpoints & config verification:**
+  Unexpected exceptions (such as `FloatingPointError` on non-finite metrics)
+  intentionally do not overwrite `last.pt` so a corrupted state cannot clobber
+  the last known-good periodic checkpoint; transient periodic upload errors warn
+  and continue so infra blips do not abort a long run.
+- **Atomic checkpoints, resume semantics & config verification:**
   - Every checkpoint write goes through a temporary file + `os.replace`.
-  - `last.pt` (`state_dict()`) stores weights + AdamW optimizer state +
-    step count + RNG state for exact resumption.
-  - `best.pt` (`weights()`) stores weights + embedded `model` config for
-    evaluation and downstream stage handoffs.
-  - Loading any upstream or resume checkpoint verifies that its embedded `model`
-    config matches the active `ModelConfig`.
-- **Storage layout:** Large files (datasets, checkpoints, logs) live under a
-  ephemeral scratch root (e.g. `/tmp/lpap_root` on molab), never inside the
-  persistent notebook workspace. Remote persistence uses Hugging Face dataset
-  repos (`ArtifactStore`).
+  - `last.pt` (`state_dict()`) stores raw weights + EMA (when `ema_decay > 0`) +
+    AdamW optimizer state + `step_count` + RNG state for exact resumption.
+  - `best.pt` (`weights()`) stores evaluation weights (EMA when active) +
+    embedded `model` config for evaluation and continuation handoffs.
+  - Same-name resume restores `step_count` and continues the active schedule;
+    continuation from `source=` starts a fresh `step_count = 0` so a new LR
+    schedule / WSD cooldown runs against the new `run.steps` (while
+    `load_optimizer=True` preserves AdamW moments and EMA).
+  - Loading any upstream (`source=`) or resume checkpoint verifies that its
+    embedded `model` config (and lane-table hashes when present) matches the
+    active `ModelConfig`. Inspection (`inspector.load_run`) builds `ModelConfig`
+    directly from the checkpoint's embedded `model` dict.
+- **Storage layout & residency:** Large files (datasets, checkpoints, logs) live
+  under an ephemeral scratch root (e.g. `/tmp/lpap` on molab), never inside the
+  persistent notebook workspace. Remote persistence uses private Hugging Face
+  model repos (`ArtifactStore`). During training, `ImageSet` holds the uint8
+  image archive resident on the training device (~1.4 GiB for the 1.4M dataset).
 - **Notifications:** Long runs send milestone/completion alerts via `tocsin`
   when credentials are configured (`secrets.toml` / env vars).

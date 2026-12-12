@@ -11,18 +11,10 @@ from jaxtyping import Float, UInt8
 
 from lpap.data import hilbert_unflatten
 
-ENERGY_DISPLAY_SCALE = 0.4
-
 
 def signal_tiles(values: Float[torch.Tensor, "batch n"]) -> Float[torch.Tensor, "batch side side"]:
     """Flat ``(B, N)`` Hilbert-order pixels → square tiles in ``[0, 1]``."""
     return hilbert_unflatten(values.detach().float().cpu()).clamp(0.0, 1.0)
-
-
-def energy_tiles(values: Float[torch.Tensor, "batch n"]) -> Float[torch.Tensor, "batch side side"]:
-    """Signed energies → grey tiles, 0 at mid-grey, ``tanh`` squashed."""
-    shown = 0.5 + 0.5 * torch.tanh(values.detach().float().cpu() / ENERGY_DISPLAY_SCALE)
-    return hilbert_unflatten(shown)
 
 
 def grid(

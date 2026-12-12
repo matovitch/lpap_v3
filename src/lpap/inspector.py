@@ -143,6 +143,7 @@ class LoadedRun:
     renderer: ResMLP
     log_path: Path | None
     device: torch.device
+    weights_kind: str = "eval"
 
 
 def default_store(root: str | Path = "lpap_root", *, offline: bool = False) -> ArtifactStore:
@@ -168,13 +169,17 @@ def list_available_runs(store: ArtifactStore, *, include_remote: bool = True) ->
     }
 
 
-def _extract_model_weights(payload: dict[str, Any]) -> dict[str, Any]:
+def _extract_model_weights(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    """Return ``(weights_dict, weights_kind)`` matching eval semantics (EMA when present in ``last.pt``)."""
     task = payload.get("task")
-    if isinstance(task, dict) and isinstance(task.get("weights"), dict):
-        return task["weights"]
+    if isinstance(task, dict):
+        if isinstance(task.get("ema"), dict):
+            return task["ema"], "ema"
+        if isinstance(task.get("weights"), dict):
+            return task["weights"], "raw"
     if isinstance(payload.get("weights"), dict):
-        return payload["weights"]
-    return payload
+        return payload["weights"], "eval"
+    return payload, "raw"
 
 
 def load_run(
@@ -192,7 +197,7 @@ def load_run(
     log_path = store.fetch(run_name, "log.sqlite", refresh=refresh)
 
     payload = checkpoint.load(ckpt_path)
-    weights = _extract_model_weights(payload)
+    weights, weights_kind = _extract_model_weights(payload)
     required_keys = {"model", "energizer", "resolvers", "restorers", "renderer"}
     missing = required_keys - set(weights.keys())
     if missing:
@@ -270,6 +275,7 @@ def load_run(
         renderer=renderer,
         log_path=log_path,
         device=dev,
+        weights_kind=weights_kind,
     )
 
 
@@ -691,7 +697,7 @@ def summary_rows(bundle: InspectionBundle) -> list[dict[str, Any]]:
                 "Oracle MSE (1e-3)": round(t.mean_oracle_mse * 1e3, 3),
                 "Res Gap (1e-3)": round((t.mean_mse - t.mean_oracle_mse) * 1e3, 3),
                 "Raw Scatter (1e-3)": round(t.mean_raw_scatter_mse * 1e3, 3),
-                "H(dib) bits": round(t.mean_dib_bits, 3),
+                "H(dib) bits (global)": round(t.mean_dib_bits, 3),
                 "C_eff": round(t.mean_c_eff, 1),
                 "PCA@C_eff (1e-3)": round(t.pca_at_mean_ceff_mse * 1e3, 3),
                 "Δ vs PCA (%)": round(t.delta_vs_pca_pct, 2),
@@ -710,7 +716,7 @@ def summary_rows(bundle: InspectionBundle) -> list[dict[str, Any]]:
             "Oracle MSE (1e-3)": round(bundle.lossless_mean_mse * 1e3, 3),
             "Res Gap (1e-3)": 0.0,
             "Raw Scatter (1e-3)": round(bundle.lossless_mean_mse * 1e3, 3),
-            "H(dib) bits": 0.0,
+            "H(dib) bits (global)": 0.0,
             "C_eff": float(bundle.signals.shape[-1]),
             "PCA@C_eff (1e-3)": 0.0,
             "Δ vs PCA (%)": 0.0,

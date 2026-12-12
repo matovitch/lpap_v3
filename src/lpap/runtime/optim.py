@@ -23,7 +23,7 @@ def make_optimizer(
 def learning_rate(config: Any, step: int) -> float:
     """Linear warmup over ``warmup_steps``, then ``cosine``, ``constant``, or ``linear`` schedule.
 
-    - ``cosine`` (default): cosine decay from ``learning_rate`` to ``learning_rate * min_lr_ratio``.
+    - ``cosine`` (fallback when ``config.schedule`` is omitted): cosine decay from ``learning_rate`` to ``learning_rate * min_lr_ratio``.
     - ``constant``: WSD stable phase — holds ``learning_rate`` constant after warmup across resumes.
     - ``linear``: WSD cooldown phase — linear decay from ``learning_rate`` to ``learning_rate * min_lr_ratio``.
     """

@@ -78,7 +78,7 @@ def test_resume_round_trip_exact(tmp_path: Path, ema_decay: float) -> None:
             log_every=1,
             validate_every=5,
             checkpoint_every=5,
-            upload_every=0,
+            upload_every=10,
         ),
     )
     torch.manual_seed(42)

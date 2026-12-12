@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 from pathlib import Path
 
 import torch
@@ -12,6 +13,7 @@ SPLIT_SEED = 20261123
 VALIDATION_FRACTION = 0.05
 
 
+@functools.cache
 def hilbert_order(side: int) -> Int[torch.Tensor, n]:
     """``order[i]`` is the row-major pixel index of Hilbert position ``i``."""
     if side <= 0 or side & (side - 1):
@@ -108,11 +110,6 @@ class ImageSet:
         """Yields every training signal once in fixed order (used to fit exact PCA)."""
         for start in range(0, self.train.numel(), chunk_size):
             yield self.batch(self.train[start : start + chunk_size])
-
-    def iter_validation(self, chunk_size: int = 8192):
-        """Yields every validation signal once in fixed order."""
-        for start in range(0, self.validation.numel(), chunk_size):
-            yield self.batch(self.validation[start : start + chunk_size])
 
     def sample_train(self, batch_size: int, generator: torch.Generator) -> Float[torch.Tensor, "batch n"]:
         """``generator`` lives on CPU so its state is device independent."""

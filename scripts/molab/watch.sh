@@ -9,8 +9,10 @@ stale=${3:-1200}
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 
+secrets="${LPAP_SECRETS_TOML:-$root/secrets.toml}"
+
 notify() {
-    (cd "$root" && pixi run -q python -m tocsin "$1" "$2" -c "$root/secrets.toml") \
+    (cd "$root" && pixi run -q python -m tocsin "$1" "$2" -c "$secrets") \
         || echo "tocsin failed" >&2
 }
 
@@ -35,7 +37,7 @@ age = time.time() - d.get("heartbeat", time.time()) if isinstance(d.get("heartbe
 print(d.get("run"), d.get("state"), d.get("step"), int(age))' "$status")
     echo "$(date +%H:%M) $run $state step=$step heartbeat_age=${age}s"
     if [ "$run" = "$last_run" ] && [ "$state" != "running" ]; then
-        notify "lpap: study done" "$run $state at step $step. Wake Copilot to read results."
+        notify "lpap: study done" "$run $state at step $step. Ready to inspect results."
         echo "done"; exit 0
     fi
     if [ "$state" = "running" ] && [ "$age" -gt "$stale" ]; then

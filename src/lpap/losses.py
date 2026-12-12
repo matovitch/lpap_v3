@@ -30,7 +30,7 @@ def soft_lpap_ce(class_logits: torch.Tensor, code: ExactCode) -> torch.Tensor:
     return F.cross_entropy(class_logits.float().flatten(0, -2), code.local_classes.flatten())
 
 
-def signal_l2(reconstruction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+def signal_mse(reconstruction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
     return (reconstruction.float() - target.float()).square().mean()
 
 

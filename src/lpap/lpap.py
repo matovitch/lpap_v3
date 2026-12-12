@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import math
+import warnings
 from dataclasses import dataclass
 
 import torch
 from jaxtyping import Float, Int
 
 from lpap.geometry import PairGeometry
+
+_TRITON_MISSING_WARNED = False
 
 
 @dataclass(frozen=True)
@@ -115,10 +118,20 @@ def lpap_tokens_torch(tokens: Float[torch.Tensor, "*batch c p"], *, k_max: int) 
 
 def lpap_tokens(tokens: Float[torch.Tensor, "*batch c p"], *, k_max: int, use_triton: bool = True) -> LPAPTokenResult:
     """Triton on CUDA when available and requested, torch reference otherwise."""
+    global _TRITON_MISSING_WARNED
     if use_triton and tokens.is_cuda:
-        from lpap.lpap_triton import lpap_tokens_triton
-
-        return lpap_tokens_triton(tokens, k_max=k_max)
+        try:
+            from lpap.lpap_triton import lpap_tokens_triton
+        except ImportError:
+            if not _TRITON_MISSING_WARNED:
+                warnings.warn(
+                    "triton is not installed; falling back to the PyTorch LPAP reference implementation",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                _TRITON_MISSING_WARNED = True
+        else:
+            return lpap_tokens_triton(tokens, k_max=k_max)
     return lpap_tokens_torch(tokens, k_max=k_max)
 
 

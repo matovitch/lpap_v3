@@ -124,7 +124,13 @@ def test_inspector_end_to_end_analysis_and_plots(tmp_path: Path) -> None:
 
     loaded = load_run(store, "tiny-core", checkpoint_name="best.pt", device="cpu")
     assert loaded.step == 2
+    assert loaded.weights_kind == "eval"
     assert set(loaded.tiers if hasattr(loaded, "tiers") else loaded.geometries) == {"c8_k4", "c16_k4"}
+
+    loaded_last = load_run(store, "tiny-core", checkpoint_name="last.pt", device="cpu")
+    assert loaded_last.weights_kind == "ema"
+    for key, tensor in loaded.energizer.state_dict().items():
+        assert torch.equal(loaded_last.energizer.state_dict()[key], tensor)
 
     pca_ref = fit_or_load_pca_ref(dataset)
     bundle = analyze_run(loaded, dataset, pca_ref, split="train", n_samples=16, batch_size=8)

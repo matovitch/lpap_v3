@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 
 import torch
@@ -41,6 +42,8 @@ class PairGeometry:
         self.probe_count = probe_count
         self.k_max = spec.k_max
         self.lane_table = lane_table(make_permutation(value_count, spec.permutation_seed), spec.bucket_count)
+        self._source_lanes_cache: Int[torch.Tensor, "c k"] | None = None
+        self._candidate_sources_cache: Int[torch.Tensor, "c k p"] | None = None
 
     @property
     def name(self) -> str:
@@ -56,19 +59,30 @@ class PairGeometry:
 
     def to(self, device: torch.device | str) -> PairGeometry:
         self.lane_table = self.lane_table.to(device)
+        self._source_lanes_cache = None
+        self._candidate_sources_cache = None
         return self
+
+    def lane_table_hash(self) -> str:
+        """SHA-256 digest of the canonical int64 lane table (detects cross-version RNG drift)."""
+        raw = self.lane_table.detach().cpu().to(torch.int64).contiguous().view(torch.uint8).reshape(-1)
+        return hashlib.sha256(bytes(raw.tolist())).hexdigest()
 
     def fold(self, values: Float[torch.Tensor, "*batch n"]) -> Float[torch.Tensor, "*batch c p"]:
         return values[..., self.lane_table]
 
     def candidate_sources(self) -> Int[torch.Tensor, "c k p"]:
         """``s(b, d, p) = G[(b - d) mod C, p]`` for every bucket, dib and probe."""
-        return self.lane_table[self.source_lanes()]
+        if self._candidate_sources_cache is None or self._candidate_sources_cache.device != self.lane_table.device:
+            self._candidate_sources_cache = self.lane_table[self.source_lanes()]
+        return self._candidate_sources_cache
 
     def source_lanes(self) -> Int[torch.Tensor, "c k"]:
-        buckets = torch.arange(self.bucket_count, device=self.lane_table.device)
-        dibs = torch.arange(self.k_max, device=self.lane_table.device)
-        return (buckets[:, None] - dibs[None, :]) % self.bucket_count
+        if self._source_lanes_cache is None or self._source_lanes_cache.device != self.lane_table.device:
+            buckets = torch.arange(self.bucket_count, device=self.lane_table.device)
+            dibs = torch.arange(self.k_max, device=self.lane_table.device)
+            self._source_lanes_cache = (buckets[:, None] - dibs[None, :]) % self.bucket_count
+        return self._source_lanes_cache
 
     def source_indices(
         self,

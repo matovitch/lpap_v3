@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>SoftLPAPSurrogate — Parameter-Free Differentiable LPAP</title>
+<title>SoftLPAPSurrogate — Differentiable LPAP Relaxation</title>
 <style>
   :root {
     --bg: #0f1218;
@@ -480,9 +480,9 @@
 <header>
   <div class="brand">
     <h1>SoftLPAPSurrogate</h1>
-    <span class="pill">0 learnable params</span>
+    <span class="pill">1 scalar τ / tier</span>
     <span class="pill accent">fp32 exact-relaxation</span>
-    <span class="pill amber">τ = 0.05 · grad_scale = 0.2</span>
+    <span class="pill amber">init τ = [0.05, 0.03, 0.02] · grad_scale = 0.2</span>
   </div>
   <nav>
     <a href="#overview">1. Motivation</a>
@@ -497,25 +497,27 @@
 <main>
   <!-- HERO -->
   <div class="hero" id="overview">
-    <h2>Differentiable Robin-Hood Hashing Without a Single Learned Parameter</h2>
+    <h2>Differentiable Robin-Hood Hashing With Just One Learnable Temperature per Tier</h2>
     <p>
       Exact LPAP (<code>lpap_tokens_torch</code> / <code>lpap_triton</code>) is a deterministic, piecewise-constant
       <strong>k<sub>max</sub>-step Robin-Hood hashing cascade</strong>: its forward selections are exact, so its true derivative
       with respect to the energy <code>e</code> is zero almost everywhere. Instead of training a 15M-parameter Transformer
       to approximate this discrete algorithm, <strong><code>SoftLPAPSurrogate</code></strong> directly relaxes the algorithm's
       two discrete gates — <em>probe argmax</em> and <em>incumbent swap</em> — with temperature-<code>τ</code>
-      <code>softmax</code> and <code>sigmoid</code> in <code>fp32</code>.
+      <code>softmax</code> and <code>sigmoid</code> in <code>fp32</code>. Each lossy tier learns a single positive
+      temperature scalar <code>τ = exp(log_tau)</code> via hard-LPAP CE on detached tokens (<code>surr_ce</code>), while
+      the STE reconstruction path freezes <code>τ</code> (see <code>FOUNDATION.md</code> §2.4).
     </p>
     <div class="kpi-row">
       <div class="kpi">
         <div class="k-label">Parameters</div>
-        <div class="k-val" style="color: var(--teal);">0</div>
-        <div class="k-sub">Replaces ~15M+ Transformer surrogates</div>
+        <div class="k-val" style="color: var(--teal);">3 scalars</div>
+        <div class="k-sub">1 learnable <code>τ</code>/tier (replaces ~15M+ Transformers)</div>
       </div>
       <div class="kpi">
         <div class="k-label">Auxiliary Loss</div>
-        <div class="k-val" style="color: var(--green);">None</div>
-        <div class="k-sub">No <code>surr_ce</code>, zero distribution lag</div>
+        <div class="k-val" style="color: var(--green);"><code>surr_ce</code> → τ only</div>
+        <div class="k-sub">Detached tokens; STE path freezes <code>τ</code></div>
       </div>
       <div class="kpi">
         <div class="k-label">Weighted Agreement</div>
@@ -978,9 +980,10 @@ logits = logits.detach() + <span class="hl-w">grad_scale</span> * (logits - logi
   <section id="results">
     <div class="sec-head">
       <div>
-        <h2><span class="sec-num">05</span> Empirical Impact (<code>phase3b-softlpap-r1b-ce01-3e5</code> + 30k Cooldown)</h2>
+        <h2><span class="sec-num">05</span> Historical Benchmark (archived <code>phase3b-softlpap-r1b-ce01-3e5</code> + 30k Cooldown)</h2>
         <p class="sec-sub">
-          Paired with the Reverse-Cascade Bayesian Resolver (<code>R1b</code>), replacing the learned Transformer surrogate with <code>SoftLPAPSurrogate</code> set a new validation record across every lossy tier while eliminating surrogate parameters and CE training entirely.
+          <em>Historical pre-τ-learning snapshot from the archived phased pipeline (<code>archive/phased-pipeline</code>):</em>
+          paired with the Reverse-Cascade Bayesian Resolver (originally nicknamed <code>R1b</code>), replacing the learned Transformer surrogate with fixed-<code>τ</code> <code>SoftLPAPSurrogate</code> set a validation record across every lossy tier while eliminating Transformer surrogate parameters. Current <code>main</code> runs single-stage scratch training with learnable per-tier <code>τ</code> trained via detached-token <code>surr_ce</code>.
         </p>
       </div>
     </div>

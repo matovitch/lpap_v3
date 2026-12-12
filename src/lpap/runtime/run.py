@@ -1,8 +1,10 @@
 """Foreground training loop: step target, wall-clock budget, interrupt = save (FOUNDATION §3).
 
-No threads, no subprocesses. The loop runs inside the notebook cell that
-called it. A kernel interrupt is caught: the checkpoint is saved and
-uploaded, then the call returns normally. Re-running the cell resumes.
+No background threads or daemons; the loop runs synchronously inside the
+notebook cell that called it (``gpu_stats()`` shells out briefly to
+``nvidia-smi`` when writing heartbeats). A kernel interrupt is caught: the
+checkpoint is saved and uploaded, then the call returns normally. Re-running
+the cell resumes.
 """
 
 from __future__ import annotations
@@ -12,6 +14,7 @@ import math
 import os
 import subprocess
 import time
+import warnings
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -46,6 +49,14 @@ class RunConfig:
             raise ConfigError(f"run.name: expected non-empty string, got {self.name!r}")
         if "/" in self.name or "\\" in self.name:
             raise ConfigError(f"run.name: path separators not allowed, got {self.name!r}")
+        if self.steps <= 0:
+            raise ConfigError(f"run.steps: expected positive int, got {self.steps!r}")
+        if not math.isfinite(self.budget_minutes) or self.budget_minutes <= 0.0:
+            raise ConfigError(f"run.budget_minutes: expected positive finite float, got {self.budget_minutes!r}")
+        for field_name in ("log_every", "validate_every", "checkpoint_every", "upload_every"):
+            value = getattr(self, field_name)
+            if value <= 0:
+                raise ConfigError(f"run.{field_name}: expected positive int, got {value!r}")
 
 
 class Task(Protocol):
@@ -81,6 +92,38 @@ class RunResult:
 ProgressFn = Callable[[dict[str, Any]], None]
 
 
+def load_freshest_checkpoint(
+    store: ArtifactStore,
+    run: str,
+    filename: str,
+) -> tuple[dict[str, Any], bool] | None:
+    """Load ``run/filename``, picking whichever of local or remote has the higher ``step``.
+
+    Returns ``(payload, from_remote)`` or ``None`` if absent locally and remotely.
+    Never overwrites a newer local file with an older remote one (e.g. after a failed upload),
+    while preventing stale local files from shadowing newer remote checkpoints.
+    """
+    local_path = store.local(run, filename)
+    if not local_path.is_file():
+        fetched = store.fetch(run, filename)
+        if fetched is None:
+            return None
+        return checkpoint.load(fetched), True
+    local_state = checkpoint.load(local_path)
+    if not store.remote:
+        return local_state, False
+    remote_copy = store.fetch_remote_copy(run, filename)
+    if remote_copy is None:
+        return local_state, False
+    remote_state = checkpoint.load(remote_copy)
+    local_step = int(local_state.get("step", -1))
+    remote_step = int(remote_state.get("step", -1))
+    if remote_step > local_step:
+        refreshed = store.fetch(run, filename, refresh=True)
+        return (checkpoint.load(refreshed) if refreshed is not None else remote_state), True
+    return local_state, False
+
+
 def run(
     task: Task,
     *,
@@ -93,14 +136,14 @@ def run(
     """Train ``task`` until the step target, the budget or an interrupt."""
     started = time.monotonic()
     step, best = 0, math.inf
-    last_path = store.fetch(run, LAST)
-    if last_path is not None:
-        state = checkpoint.load(last_path)
+    resumed = load_freshest_checkpoint(store, run, LAST)
+    if resumed is not None:
+        state, from_remote = resumed
         task.load_state_dict(state["task"])
         checkpoint.set_rng_state(state["rng"])
         step, best = state["step"], state["best"]
-        store.fetch(run, LOG)
-        store.fetch(run, GALLERY)
+        store.fetch(run, LOG, refresh=from_remote)
+        store.fetch(run, GALLERY, refresh=from_remote)
     log = MetricLog(store.local(run, LOG), start_step=step, config=config)
     val_history = log.series("validation", task.best_metric)
     best_step: int | None = min(val_history, key=lambda pair: pair[1])[0] if val_history else None
@@ -177,18 +220,34 @@ def run(
             if step % run_config.checkpoint_every == 0:
                 save_last()
             if step % run_config.upload_every == 0:
-                _upload(store, run, step, best_dirty)
-                best_dirty = False
+                try:
+                    _upload(store, run, step, best_dirty)
+                    best_dirty = False
+                except Exception as upload_error:
+                    warnings.warn(
+                        f"periodic upload at step {step} failed ({type(upload_error).__name__}: {upload_error}); "
+                        "continuing training and retrying on next upload interval",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
     except KeyboardInterrupt:
         reason = "interrupt"
     except BaseException as error:
+        # Intentionally do NOT overwrite last.pt on unexpected errors (e.g. non-finite metrics
+        # or OOM) so a corrupted state never clobbers the last known-good periodic checkpoint.
         log.close()
         status.write("failed", step, train_metrics)
         notify.send(f"lpap {run} failed", f"step {step}: {type(error).__name__}: {error}", priority=1)
         raise
-    save_last()
-    log.close()
-    _upload(store, run, step, best_dirty)
+    try:
+        save_last()
+        log.close()
+        _upload(store, run, step, best_dirty)
+    except BaseException as error:
+        log.close()
+        status.write("failed", step, train_metrics)
+        notify.send(f"lpap {run} finalize failed", f"step {step}: {type(error).__name__}: {error}", priority=1)
+        raise
     elapsed = (time.monotonic() - started) / 60.0
     status.write(reason, step, train_metrics)
     notify.send(f"lpap {run}: {reason}", f"step {step}/{run_config.steps}, best {best:.5g}, {elapsed:.0f} min")

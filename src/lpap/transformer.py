@@ -28,34 +28,55 @@ def apply_rope(tensor: torch.Tensor, cosines: torch.Tensor, sines: torch.Tensor)
 
 
 class CircularSelfAttention(nn.Module):
-    def __init__(self, hidden_dim: int, head_count: int) -> None:
+    _rope_cos: torch.Tensor | None
+    _rope_sin: torch.Tensor | None
+
+    def __init__(self, hidden_dim: int, head_count: int, *, token_count: int | None = None) -> None:
         super().__init__()
         if hidden_dim % head_count:
             raise ValueError("hidden_dim must be divisible by head_count")
         self.head_count = head_count
         self.head_dim = hidden_dim // head_count
+        self.rotary_dim = self.head_dim - self.head_dim % 2
         self.qkv = nn.Linear(hidden_dim, 3 * hidden_dim)
         self.output = nn.Linear(hidden_dim, hidden_dim)
+        if token_count is not None and self.rotary_dim:
+            cosines, sines = circular_rope_tables(token_count, self.rotary_dim, torch.device("cpu"), torch.float32)
+            self.register_buffer("_rope_cos", cosines, persistent=False)
+            self.register_buffer("_rope_sin", sines, persistent=False)
+        else:
+            self.register_buffer("_rope_cos", None, persistent=False)
+            self.register_buffer("_rope_sin", None, persistent=False)
 
-    def forward(self, tokens: torch.Tensor, attention_mask: torch.Tensor | None) -> torch.Tensor:
+    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
         batch, count, hidden = tokens.shape
         query, key, value = (
             part.reshape(batch, count, self.head_count, self.head_dim).transpose(1, 2)
             for part in self.qkv(tokens).chunk(3, dim=-1)
         )
-        rotary_dim = self.head_dim - self.head_dim % 2
-        if rotary_dim:
-            cosines, sines = circular_rope_tables(count, rotary_dim, tokens.device, query.dtype)
+        if self.rotary_dim:
+            if self._rope_cos is not None and self._rope_sin is not None and self._rope_cos.shape[0] == count:
+                cosines = self._rope_cos.to(dtype=query.dtype)
+                sines = self._rope_sin.to(dtype=query.dtype)
+            else:
+                cosines, sines = circular_rope_tables(count, self.rotary_dim, tokens.device, query.dtype)
             query, key = apply_rope(query, cosines, sines), apply_rope(key, cosines, sines)
-        attended = F.scaled_dot_product_attention(query, key, value, attn_mask=attention_mask)
+        attended = F.scaled_dot_product_attention(query, key, value)
         return self.output(attended.transpose(1, 2).reshape(batch, count, hidden))
 
 
 class TransformerBlock(nn.Module):
-    def __init__(self, hidden_dim: int, head_count: int, mlp_multiplier: int = 4) -> None:
+    def __init__(
+        self,
+        hidden_dim: int,
+        head_count: int,
+        mlp_multiplier: int = 4,
+        *,
+        token_count: int | None = None,
+    ) -> None:
         super().__init__()
         self.attention_norm = nn.LayerNorm(hidden_dim)
-        self.attention = CircularSelfAttention(hidden_dim, head_count)
+        self.attention = CircularSelfAttention(hidden_dim, head_count, token_count=token_count)
         self.mlp_norm = nn.LayerNorm(hidden_dim)
         self.mlp = nn.Sequential(
             nn.Linear(hidden_dim, mlp_multiplier * hidden_dim),
@@ -63,7 +84,6 @@ class TransformerBlock(nn.Module):
             nn.Linear(mlp_multiplier * hidden_dim, hidden_dim),
         )
 
-    def forward(self, tokens: torch.Tensor, attention_mask: torch.Tensor | None = None) -> torch.Tensor:
-        """``attention_mask``: bool ``(T, T)``, ``True`` = may attend."""
-        tokens = tokens + self.attention(self.attention_norm(tokens), attention_mask)
+    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+        tokens = tokens + self.attention(self.attention_norm(tokens))
         return tokens + self.mlp(self.mlp_norm(tokens))

@@ -1,6 +1,6 @@
 # LPAP v3
 
-Layout-agnostic, single-stage end-to-end LPAP (`energizer + resolvers + restorers + renderer`) using parameter-free `SoftLPAPSurrogate` and Reverse-Cascade Bayesian `Resolver`.
+Layout-agnostic, single-stage end-to-end LPAP (`energizer + SoftLPAP τ + resolvers + restorers + renderer`) using `SoftLPAPSurrogate` (learnable per-tier `τ`) and Reverse-Cascade Bayesian `Resolver`.
 
 - Foundational contracts: [`FOUNDATION.md`](FOUNDATION.md)
 - Terminology contract: [`GLOSSARY.md`](GLOSSARY.md)

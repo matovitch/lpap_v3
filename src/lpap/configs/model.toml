@@ -5,8 +5,8 @@ renderer_blocks = 4
 resmlp_d_ff = 2048
 
 [surrogate]
-# Per lossy pair (c128 / c256 / c512): sharper τ on finer rungs so SoftLPAP
-# routing matches the tier cutoff vs global RMS (see SoftLPAP τ audit).
+# Per lossy pair (c128 / c256 / c512): sharper initial τ on finer rungs so SoftLPAP
+# routing tracks the tier cutoff vs global RMS before τ adapts via surr_ce.
 tau = [0.05, 0.03, 0.02]
 grad_scale = 0.2
 

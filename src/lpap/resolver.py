@@ -181,7 +181,9 @@ class Resolver(nn.Module):
         nn.init.zeros_(self.bayes_proj.weight)
         nn.init.zeros_(self.bayes_proj.bias)
 
-        self.blocks = nn.ModuleList(TransformerBlock(hidden, config.head_count) for _ in range(config.layer_count))
+        self.blocks = nn.ModuleList(
+            TransformerBlock(hidden, config.head_count, token_count=bucket_count) for _ in range(config.layer_count)
+        )
         self.output_norm = nn.LayerNorm(hidden)
         self.probe_head = PerLaneProbeHead(geometry, hidden)
         self.log_temp = nn.Parameter(torch.zeros(1))
