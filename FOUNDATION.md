@@ -47,14 +47,13 @@ while keeping the **forward** pass strictly exact:
 
 ### §2.1 Exact forward, differentiable backward (`SoftLPAPSurrogate`, `resolver_through`)
 
-- **Surrogate (`SoftLPAPSurrogate`):** parameter-free differentiable relaxation
-  of exact LPAP. Maps folded tokens `T ∈ ℝ^{B×C×P}` to local-class
-  log-probabilities `ℓ_s ∈ ℝ^{B×C×(k_max·P)}` by unrolling `k_max` soft
-  displacement rolls in fp32 with per-lossy-pair temperature `tau` (default
-  `[0.05, 0.03, 0.02]` for `c128`/`c256`/`c512`, sharper on finer rungs) and
-  decoupled backward gradient scaling `grad_scale` (default `0.2`, applied as an
-  identity-forward STE scale so sharp decisions do not saturate the `rec`
-  gradient clip). Has zero learned parameters and requires no auxiliary CE loss.
+- **Surrogate (`SoftLPAPSurrogate`):** differentiable SoftLPAP with a learnable
+  positive temperature `tau` per lossy pair (init from config, default
+  `[0.05, 0.03, 0.02]` for `c128`/`c256`/`c512`). Maps folded tokens
+  `T ∈ ℝ^{B×C×P}` to local-class log-probabilities `ℓ_s ∈ ℝ^{B×C×(k_max·P)}` by
+  unrolling `k_max` soft displacement rolls in fp32. LPAP STE into the energizer
+  freezes `tau`; hard-LPAP class CE on detached tokens updates only `tau`.
+  `grad_scale` (default `0.2`) scales STE grads into tokens only.
 - **Resolver (`Resolver`):** Reverse-Cascade Bayesian probe inference mapping
   transmitted code `(a, w)` to fp32 probe log-probabilities `ℓ_p ∈ ℝ^{B×C×P}`
   derived strictly from `(a, w)`. Combines:

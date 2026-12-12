@@ -72,14 +72,15 @@ def header(mo):
 
 
 @app.cell
-def setup_data(Path, default_store, fit_or_load_pca_ref, list_available_runs, load_local_dataset, refresh_btn):
+def setup_data(Path, default_store, fit_or_load_pca_ref, list_available_runs, load_local_dataset):
+    # Intentionally independent of refresh_btn: re-listing runs would recreate the
+    # Run dropdown and reset the selection to the default.
     _root = Path("lpap_root")
     store = default_store(_root)
     dataset = load_local_dataset(_root)
     pca_ref = fit_or_load_pca_ref(dataset, cache_path=_root / "pca_ref.pt")
     available_runs = list_available_runs(store, include_remote=True)
-    refresh_requested = bool(refresh_btn.value)
-    return available_runs, dataset, pca_ref, refresh_requested, store
+    return available_runs, dataset, pca_ref, store
 
 
 @app.cell
@@ -145,7 +146,7 @@ def evaluate_runs(
     load_run,
     mo,
     pca_ref,
-    refresh_requested,
+    refresh_btn,
     run_dropdown,
     samples_slider,
     split_dropdown,
@@ -154,6 +155,8 @@ def evaluate_runs(
     bundle = None
     compare_bundle = None
     load_error = None
+    # Refresh only ETag-checks the selected run's files (hub.fetch); does not touch the Run dropdown.
+    _refresh = bool(refresh_btn.value)
 
     _dev = None if device_dropdown.value == "auto" else device_dropdown.value
     if not run_dropdown.value:
@@ -165,7 +168,7 @@ def evaluate_runs(
                 run_dropdown.value,
                 checkpoint_name=ckpt_dropdown.value,
                 device=_dev,
-                refresh=refresh_requested,
+                refresh=_refresh,
             )
             bundle = analyze_run(
                 _loaded,
@@ -189,7 +192,7 @@ def evaluate_runs(
                     compare_dropdown.value,
                     checkpoint_name=ckpt_dropdown.value,
                     device=_dev,
-                    refresh=refresh_requested,
+                    refresh=_refresh,
                 )
                 compare_bundle = analyze_run(
                     _cmp_loaded,

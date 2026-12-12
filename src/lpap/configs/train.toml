@@ -1,6 +1,5 @@
 batch_size = 192
-# Resumed from s3 mid-run: 3e-5 / 3 after grad/loss spikes.
-learning_rate = 1e-5
+learning_rate = 3e-5
 warmup_steps = 1000
 min_lr_ratio = 0.01
 schedule = "constant"
@@ -8,14 +7,13 @@ ema_decay = 0.999
 weight_decay = 0.01
 grad_clip = 0.2
 enc_res_ce_weight = 0.01
-dib_h_reg_weight = 0.002
 validation_batches = 3
 seed = 0
 compile = true
 gallery_samples = 8
 
 [run]
-name = "lpap-core-hreg-min-tau-s3"
+name = "lpap-core-surr-tau-s1"
 steps = 200000
 budget_minutes = 300.0
 log_every = 100

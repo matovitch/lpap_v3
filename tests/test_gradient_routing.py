@@ -77,7 +77,6 @@ def test_gradient_routing_and_enc_res_ce() -> None:
         weight_decay=0.0,
         grad_clip=0.0,
         enc_res_ce_weight=0.0,
-        dib_h_reg_weight=0.0,
         validation_batches=1,
         seed=0,
         compile=False,
@@ -85,7 +84,7 @@ def test_gradient_routing_and_enc_res_ce() -> None:
         run=_tiny_run(),
     )
     task_base = LPAPTask(model, cfg_base, dataset, device=torch.device("cpu"))
-    assert list(task_base.surrogates.parameters()) == []
+    assert list(task_base.surrogates.parameters())  # learnable τ
 
     task_enc = LPAPTask(
         model,
@@ -95,7 +94,7 @@ def test_gradient_routing_and_enc_res_ce() -> None:
         device=torch.device("cpu"),
     )
 
-    # 1. L_rec alone must not leak any gradient into resolvers.
+    # 1. L_rec alone must not leak any gradient into resolvers or SoftLPAP τ.
     energy = task_base.energizer(signals)
     spec = task_base.lossy_specs[0]
     out = lossy_tier_forward(
@@ -112,13 +111,21 @@ def test_gradient_routing_and_enc_res_ce() -> None:
     assert _has_nonzero_grad(task_base.restorers)
     assert _has_nonzero_grad(task_base.renderer)
     assert _has_zero_or_no_grad(task_base.resolvers)
+    assert _has_zero_or_no_grad(task_base.surrogates)
 
-    # 2. Full loss trains all 4 trainable families; enc_res_ce_weight > 0 changes only energizer grads.
+    # 2. Joint total trains all families; enc_res_ce_weight > 0 changes only energizer grads.
     task_base.optimizer.zero_grad(set_to_none=True)
     loss_base, m_base = task_base.compute_batch_loss(signals)
     loss_base.backward()
     assert "loss/enc_res_ce" not in m_base
-    for mod in (task_base.energizer, task_base.resolvers, task_base.restorers, task_base.renderer):
+    assert "loss/surr_ce" in m_base
+    for mod in (
+        task_base.energizer,
+        task_base.surrogates,
+        task_base.resolvers,
+        task_base.restorers,
+        task_base.renderer,
+    ):
         assert _has_nonzero_grad(mod)
         assert all(torch.isfinite(p.grad).all() for p in mod.parameters() if p.grad is not None)
 
@@ -169,19 +176,12 @@ def test_enc_res_ce_weight_validation() -> None:
         load(TrainConfig, "train", overrides={"enc_res_ce_weight": 0.05})
 
 
-def test_dib_h_reg_weight_validation() -> None:
-    with pytest.raises(ConfigError, match="dib_h_reg_weight"):
-        load(TrainConfig, "train", overrides={"dib_h_reg_weight": -0.001})
-    with pytest.warns(UserWarning, match="dib_h_reg_weight"):
-        load(TrainConfig, "train", overrides={"dib_h_reg_weight": 6.0})
-
-
-def test_dib_h_reg_pulls_energizer_only() -> None:
+def test_surr_ce_updates_tau_not_energizer() -> None:
     torch.manual_seed(5)
     model = _tiny_model()
     dataset = _tiny_dataset()
     signals = dataset.sample_train(8, torch.Generator().manual_seed(6))
-    cfg_base = TrainConfig(
+    cfg = TrainConfig(
         batch_size=8,
         learning_rate=1e-3,
         warmup_steps=0,
@@ -191,47 +191,28 @@ def test_dib_h_reg_pulls_energizer_only() -> None:
         weight_decay=0.0,
         grad_clip=0.0,
         enc_res_ce_weight=0.0,
-        dib_h_reg_weight=0.0,
         validation_batches=1,
         seed=0,
         compile=False,
         gallery_samples=4,
         run=_tiny_run(),
     )
-    task_base = LPAPTask(model, cfg_base, dataset, device=torch.device("cpu"))
-    task_reg = LPAPTask(
-        model,
-        TrainConfig(**{**cfg_base.__dict__, "dib_h_reg_weight": 0.05}),
-        dataset,
-        init_weights=copy.deepcopy(task_base.weights()),
-        device=torch.device("cpu"),
+    task = LPAPTask(model, cfg, dataset, device=torch.device("cpu"))
+    energy = task.energizer(signals)
+    spec = task.lossy_specs[0]
+    out = lossy_tier_forward(
+        energy,
+        task.geometries[spec.name],
+        surrogate=task.surrogates[spec.name],
+        resolver=task.resolvers[spec.name],
+        run_resolver=task.resolvers[spec.name],
+        run_restorer=task.restorers[spec.name],
+        run_renderer=task.renderer,
     )
-
-    task_base.optimizer.zero_grad(set_to_none=True)
-    loss_base, m_base = task_base.compute_batch_loss(signals)
-    loss_base.backward()
-    assert "loss/dib_h_reg" not in m_base
-
-    task_reg.optimizer.zero_grad(set_to_none=True)
-    loss_reg, m_reg = task_reg.compute_batch_loss(signals)
-    loss_reg.backward()
-    assert "loss/dib_h_reg" in m_reg
-    assert "dib_bits/soft_min" in m_reg
-    assert float(m_reg["loss/dib_h_reg_weighted"]) == pytest.approx(0.05 * float(m_reg["loss/dib_h_reg"]), rel=1e-5)
-    assert float(m_reg["loss/dib_h_reg"]) >= 0.0
-
-    enc_diff = sum(
-        (p1.grad - p2.grad).abs().sum().item()
-        for p1, p2 in zip(task_base.energizer.parameters(), task_reg.energizer.parameters(), strict=True)
-        if p1.grad is not None and p2.grad is not None
-    )
-    assert enc_diff > 0.0
-
-    for mod_base, mod_reg in (
-        (task_base.resolvers, task_reg.resolvers),
-        (task_base.restorers, task_reg.restorers),
-        (task_base.renderer, task_reg.renderer),
-    ):
-        for p1, p2 in zip(mod_base.parameters(), mod_reg.parameters(), strict=True):
-            assert p1.grad is not None and p2.grad is not None
-            assert torch.allclose(p1.grad, p2.grad, atol=1e-6, rtol=1e-5)
+    task.optimizer.zero_grad(set_to_none=True)
+    out.surr_ce.backward()
+    assert _has_nonzero_grad(task.surrogates)
+    assert _has_zero_or_no_grad(task.energizer)
+    assert _has_zero_or_no_grad(task.resolvers)
+    assert _has_zero_or_no_grad(task.restorers)
+    assert _has_zero_or_no_grad(task.renderer)

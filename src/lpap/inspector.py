@@ -239,6 +239,8 @@ def load_run(
 
     try:
         energizer.load_state_dict(weights["energizer"])
+        if "surrogates" in weights:
+            nn.ModuleDict(surrogates).load_state_dict(weights["surrogates"])
         nn.ModuleDict(resolvers).load_state_dict(weights["resolvers"])
         nn.ModuleDict(restorers).load_state_dict(weights["restorers"])
         renderer.load_state_dict(weights["renderer"])

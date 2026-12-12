@@ -1,7 +1,8 @@
-"""SoftLPAPSurrogate: parameter-free differentiable relaxation of exact LPAP (FOUNDATION §2.1)."""
+"""SoftLPAPSurrogate: differentiable relaxation of exact LPAP with learnable τ (FOUNDATION §2.1)."""
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -23,7 +24,7 @@ _COMPILED_ROLL_STEP: Callable[..., tuple[torch.Tensor, ...]] | None = None
 
 @dataclass(frozen=True)
 class SurrogateConfig:
-    """SoftLPAP knobs. ``tau`` is per lossy pair (or length-1 to broadcast)."""
+    """SoftLPAP knobs. ``tau`` is per lossy pair (or length-1 to broadcast) used as init for learnable τ."""
 
     tau: tuple[float, ...] = (0.05,)
     grad_scale: float = 0.2
@@ -37,7 +38,7 @@ class SurrogateConfig:
             raise ValueError(f"surrogate.grad_scale must be non-negative, got {self.grad_scale!r}")
 
     def tau_for(self, pair_index: int) -> float:
-        """Resolve SoftLPAP temperature for lossy pair ``pair_index`` (0-based)."""
+        """Resolve SoftLPAP temperature init for lossy pair ``pair_index`` (0-based)."""
         if len(self.tau) == 1:
             return self.tau[0]
         if not 0 <= pair_index < len(self.tau):
@@ -52,7 +53,7 @@ def _soft_lpap_roll_step(
     bucket_mag: torch.Tensor,
     bucket_valid: torch.Tensor,
     bucket_dist: torch.Tensor,
-    inv_tau: float,
+    inv_tau: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """One branchless triangular SoftLPAP roll step (width ``r`` → ``r + 1``)."""
     slot_exp = torch.softmax(lane_mag * inv_tau, dim=-1) * lane_valid
@@ -90,17 +91,20 @@ def _get_compiled_roll_step() -> Callable[..., tuple[torch.Tensor, ...]]:
 
 
 class SoftLPAPSurrogate(nn.Module):
-    """Parameter-free differentiable relaxation of exact LPAP.
+    """Differentiable SoftLPAP with a learnable positive temperature ``tau``.
 
     Maps folded tokens ``(B, C, P)`` → local-class log-probabilities
     ``(B, C, k_max·P)`` (class ``c = d·P + p``) by unrolling ``k_max`` soft
     displacement rolls in fp32 with triangular DIB width ``1 .. k_max``.
-    Per-pair ``config.tau[pair_index]`` (or the sole entry when length 1) controls
-    decision sharpness; ``config.grad_scale`` scales the backward gradient into
-    ``tokens`` without altering forward probabilities.
+
+    Call with ``train_tau=False`` (default) for LPAP STE into the energizer: ``tau``
+    is detached so reconstruction does not update it. Call with ``train_tau=True``
+    on detached tokens for hard-LPAP CE that updates only ``tau``.
+    ``grad_scale`` scales the backward gradient into ``tokens`` (STE path only).
     """
 
     _eye_p: torch.Tensor
+    log_tau: nn.Parameter
 
     def __init__(
         self,
@@ -115,10 +119,16 @@ class SoftLPAPSurrogate(nn.Module):
             raise ValueError("the lossless pair has no surrogate")
         self.k_max = geometry.k_max
         self.probe_count = geometry.probe_count
-        self.tau = config.tau_for(pair_index)
+        tau0 = float(config.tau_for(pair_index))
+        self.log_tau = nn.Parameter(torch.tensor(math.log(tau0), dtype=torch.float32))
         self.grad_scale = config.grad_scale
         self.compile_step = compile_step
         self.register_buffer("_eye_p", torch.eye(geometry.probe_count, dtype=torch.float32), persistent=False)
+
+    @property
+    def tau(self) -> torch.Tensor:
+        """Positive SoftLPAP temperature (0-dim)."""
+        return self.log_tau.exp()
 
     def _run_step(
         self,
@@ -128,7 +138,7 @@ class SoftLPAPSurrogate(nn.Module):
         bucket_mag: torch.Tensor,
         bucket_valid: torch.Tensor,
         bucket_dist: torch.Tensor,
-        inv_tau: float,
+        inv_tau: torch.Tensor,
         use_compiled: bool,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         lm = torch.roll(work_mag, shifts=1, dims=1)
@@ -145,10 +155,18 @@ class SoftLPAPSurrogate(nn.Module):
             step_fn = _soft_lpap_roll_step
         return step_fn(lm, lv, ld, bucket_mag, bucket_valid, bucket_dist, inv_tau)
 
-    def forward(self, tokens: Float[torch.Tensor, "batch c p"]) -> Float[torch.Tensor, "batch c classes"]:
+    def forward(
+        self,
+        tokens: Float[torch.Tensor, "batch c p"],
+        *,
+        train_tau: bool = False,
+    ) -> Float[torch.Tensor, "batch c classes"]:
         batch, buckets, probes = tokens.shape
-        inv_tau = 1.0 / self.tau
-        use_compiled = self.compile_step and tokens.is_cuda
+        tau = self.tau if train_tau else self.tau.detach()
+        inv_tau = 1.0 / tau
+        # CE path keeps a separate autograd graph through tau — stay eager to avoid a
+        # second TorchInductor compile (host RAM / OOM risk alongside the STE graph).
+        use_compiled = self.compile_step and tokens.is_cuda and not train_tau
 
         with torch.amp.autocast(device_type=tokens.device.type, enabled=False):
             tokens_f = tokens.float()
@@ -176,6 +194,7 @@ class SoftLPAPSurrogate(nn.Module):
                 )
 
             logits = bucket_dist.flatten(-2).clamp_min(PROB_EPS).log()
-            if self.grad_scale != 1.0 and torch.is_grad_enabled() and logits.requires_grad:
+            # Scale only the token STE path; do not shrink CE grads into tau.
+            if not train_tau and self.grad_scale != 1.0 and torch.is_grad_enabled() and logits.requires_grad:
                 logits = logits.detach() + self.grad_scale * (logits - logits.detach())
             return logits

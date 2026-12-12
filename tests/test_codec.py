@@ -31,8 +31,8 @@ def test_frontend_exact_forward_and_ste_gradient() -> None:
     code = exact_code(energy, geom, use_triton=False)
 
     surrogate = SoftLPAPSurrogate(geom, SurrogateConfig())
-    assert list(surrogate.parameters()) == []
-    logits = surrogate(tokens)
+    assert len(list(surrogate.parameters())) == 1  # learnable log_tau
+    logits = surrogate(tokens, train_tau=False)
     inputs = frontend(tokens, code, geom, logits)
 
     assert torch.equal(inputs.amplitudes.detach(), code.amplitudes)
@@ -42,6 +42,7 @@ def test_frontend_exact_forward_and_ste_gradient() -> None:
     loss = inputs.amplitudes.square().sum() + inputs.dib_weights.square().sum()
     loss.backward()
     assert energy.grad is not None and energy.grad.abs().sum() > 0
+    assert surrogate.log_tau.grad is None  # STE freezes tau
 
 
 def test_soft_lpap_surrogate_exact_limit_invariance_and_grad_scale() -> None:
@@ -98,7 +99,9 @@ def test_soft_lpap_surrogate_exact_limit_invariance_and_grad_scale() -> None:
     lossless = PairGeometry(PairSpec("lossless", bucket_count=32, k_max=1), value_count=32)
     with pytest.raises(ValueError, match="lossless"):
         SoftLPAPSurrogate(lossless, SurrogateConfig())
-    assert SoftLPAPSurrogate(geom, SurrogateConfig(tau=(0.05, 0.03, 0.02)), pair_index=2).tau == 0.02
+    assert SoftLPAPSurrogate(geom, SurrogateConfig(tau=(0.05, 0.03, 0.02)), pair_index=2).tau.detach().item() == (
+        pytest.approx(0.02)
+    )
 
 
 def test_resolver_through_detaches_resolver_params() -> None:

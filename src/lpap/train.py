@@ -16,7 +16,15 @@ from lpap.codec import decoded_energy, frontend, resolver_through
 from lpap.data import ImageSet, ensure_images, load_images
 from lpap.gallery import grid, signal_tiles, write_png
 from lpap.geometry import PairGeometry
-from lpap.losses import accuracies, dib_entropy_bits, normalized_entropy, probe_ce, signal_l2, soft_dib_entropy_bits
+from lpap.losses import (
+    accuracies,
+    dib_entropy_bits,
+    normalized_entropy,
+    probe_ce,
+    signal_l2,
+    soft_dib_entropy_bits,
+    soft_lpap_ce,
+)
 from lpap.lpap import ExactCode, exact_code
 from lpap.resmlp import ResMLP, tie_orthogonal_init
 from lpap.resolver import Resolver
@@ -40,7 +48,6 @@ class TrainConfig:
     weight_decay: float
     grad_clip: float
     enc_res_ce_weight: float
-    dib_h_reg_weight: float
     validation_batches: int
     seed: int
     compile: bool
@@ -58,15 +65,6 @@ class TrainConfig:
                 UserWarning,
                 stacklevel=2,
             )
-        if self.dib_h_reg_weight < 0.0:
-            raise ConfigError(f"train.dib_h_reg_weight: expected non-negative float, got {self.dib_h_reg_weight!r}")
-        if self.dib_h_reg_weight > 5.0:
-            warnings.warn(
-                f"train.dib_h_reg_weight={self.dib_h_reg_weight!r} is large (> 5.0): "
-                "soft H(dib) min-pull can drown reconstruction even after H gaps shrink.",
-                UserWarning,
-                stacklevel=2,
-            )
         if self.schedule not in VALID_SCHEDULES:
             raise ConfigError(f"train.schedule: expected one of {VALID_SCHEDULES}, got {self.schedule!r}")
         if not (0.0 <= self.ema_decay < 1.0):
@@ -79,6 +77,7 @@ class TierTrainOutputs:
     code: ExactCode
     surr_logits: torch.Tensor
     soft_dib_bits: torch.Tensor
+    surr_ce: torch.Tensor
     res_logits_det: torch.Tensor
     res_logits_through: torch.Tensor
 
@@ -132,7 +131,7 @@ def lossy_tier_forward(
     energy: torch.Tensor,
     geometry: PairGeometry,
     *,
-    surrogate: nn.Module,
+    surrogate: SoftLPAPSurrogate,
     resolver: nn.Module,
     run_resolver: nn.Module,
     run_restorer: nn.Module,
@@ -141,8 +140,11 @@ def lossy_tier_forward(
     """One lossy pair's FOUNDATION §2 forward (exact LPAP + SoftLPAP STE) and detached resolver CE head."""
     tokens = geometry.fold(energy)
     code = exact_code(energy, geometry)
-    s_logits = surrogate(tokens)
-    soft_h = soft_dib_entropy_bits(s_logits, geometry.k_max, geometry.probe_count)
+    # STE into energizer: freeze tau so reconstruction does not train SoftLPAP.
+    s_logits = surrogate(tokens, train_tau=False)
+    soft_h = soft_dib_entropy_bits(s_logits.detach(), geometry.k_max, geometry.probe_count)
+    # Hard-LPAP CE into tau only: freeze tokens so the energizer is untouched.
+    surr_ce = soft_lpap_ce(surrogate(tokens.detach(), train_tau=True), code)
     inputs = frontend(tokens, code, geometry, s_logits)
     p_logits_through = resolver_through(resolver, inputs)
     dec_e = decoded_energy(inputs, p_logits_through, geometry)
@@ -153,6 +155,7 @@ def lossy_tier_forward(
         code=code,
         surr_logits=s_logits.detach(),
         soft_dib_bits=soft_h,
+        surr_ce=surr_ce,
         res_logits_det=p_logits_det,
         res_logits_through=p_logits_through,
     )
@@ -252,7 +255,7 @@ def _extract_task_field(payload: dict[str, Any], key: str) -> dict[str, Any] | N
 
 
 class LPAPTask:
-    """End-to-end raw signal L2 training on all pairs (equal MSE) plus optional soft H(dib) min pull."""
+    """End-to-end training: joint ``rec + res_ce + surr_ce`` (+ optional enc feedback)."""
 
     best_metric = "rec/mean"
 
@@ -321,12 +324,14 @@ class LPAPTask:
 
         self.trainable_modules: tuple[nn.Module, ...] = (
             self.energizer,
+            self.surrogates,
             self.resolvers,
             self.restorers,
             self.renderer,
         )
         self._clip_groups: dict[str, list[nn.Parameter]] = {
             "rec": [p for m in (self.energizer, self.restorers, self.renderer) for p in m.parameters()],
+            "surr": list(self.surrogates.parameters()),
             "res": list(self.resolvers.parameters()),
         }
         self.all_params = [p for m in self.trainable_modules for p in m.parameters()]
@@ -362,7 +367,7 @@ class LPAPTask:
         }
 
         rec_losses: list[torch.Tensor] = []
-        soft_hs: list[torch.Tensor] = []
+        surr_ces: list[torch.Tensor] = []
         enc_res_ces: list[torch.Tensor] = []
         res_ce_total = signals.new_zeros((), dtype=torch.float32)
 
@@ -384,9 +389,11 @@ class LPAPTask:
                 rec_losses.append(mse)
                 metrics[f"rec/{name}"] = mse.detach()
 
-                soft_hs.append(out.soft_dib_bits)
+                surr_ces.append(out.surr_ce)
                 metrics[f"dib_bits/{name}"] = dib_entropy_bits(out.code, spec.k_max)
                 metrics[f"soft_dib_bits/{name}"] = out.soft_dib_bits.detach()
+                metrics[f"surr_ce/{name}"] = out.surr_ce.detach()
+                metrics[f"surr_tau/{name}"] = self.surrogates[name].tau.detach()
 
                 r_ce = probe_ce(out.res_logits_det, out.code)
                 res_ce_total = res_ce_total + r_ce
@@ -409,7 +416,9 @@ class LPAPTask:
             metrics[f"rec/{self.lossless_spec.name}"] = mse_ll.detach()
 
             rec_mean = torch.stack(rec_losses).sum() / rung_count
-            total = rec_mean + res_ce_total
+            surr_ce = torch.stack(surr_ces).mean()
+            # Unweighted sum: detach/freeze isolate which modules each term updates.
+            total = rec_mean + res_ce_total + surr_ce
             if enc_res_ces:
                 enc_res_ce = torch.stack(enc_res_ces).mean()
                 enc_res_ce_weighted = self.config.enc_res_ce_weight * enc_res_ce
@@ -419,18 +428,7 @@ class LPAPTask:
                 metrics["loss/enc_res_ce_weighted"] = enc_ce_w_det
                 metrics["loss/enc_res_ce_share"] = enc_ce_w_det / (rec_mean.detach() + enc_ce_w_det).clamp_min(1e-12)
 
-            if self.config.dib_h_reg_weight > 0.0 and soft_hs:
-                h_stack = torch.stack(soft_hs)
-                # Detached floor: only above-min pairs get pressure to drop; the min is not lifted.
-                h_min = h_stack.min().detach()
-                dib_h_reg = (h_stack - h_min).square().sum()
-                dib_h_reg_weighted = self.config.dib_h_reg_weight * dib_h_reg
-                total = total + dib_h_reg_weighted
-                dib_h_w_det = dib_h_reg_weighted.detach()
-                metrics["loss/dib_h_reg"] = dib_h_reg.detach()
-                metrics["loss/dib_h_reg_weighted"] = dib_h_w_det
-                metrics["loss/dib_h_reg_share"] = dib_h_w_det / (rec_mean.detach() + dib_h_w_det).clamp_min(1e-12)
-                metrics["dib_bits/soft_min"] = h_min
+            metrics["loss/surr_ce"] = surr_ce.detach()
 
         metrics["loss/total"] = total.detach()
         metrics["loss/rec"] = rec_mean.detach()
@@ -442,6 +440,7 @@ class LPAPTask:
         return {
             "model": to_dict(self.model),
             "energizer": {k: v.detach().cpu().clone() for k, v in self.energizer.state_dict().items()},
+            "surrogates": {k: v.detach().cpu().clone() for k, v in self.surrogates.state_dict().items()},
             "resolvers": {k: v.detach().cpu().clone() for k, v in self.resolvers.state_dict().items()},
             "restorers": {k: v.detach().cpu().clone() for k, v in self.restorers.state_dict().items()},
             "renderer": {k: v.detach().cpu().clone() for k, v in self.renderer.state_dict().items()},
@@ -449,6 +448,8 @@ class LPAPTask:
 
     def _load_module_weights(self, w: dict[str, Any]) -> None:
         self.energizer.load_state_dict(w["energizer"])
+        if "surrogates" in w:
+            self.surrogates.load_state_dict(w["surrogates"])
         self.resolvers.load_state_dict(w["resolvers"])
         self.restorers.load_state_dict(w["restorers"])
         self.renderer.load_state_dict(w["renderer"])
