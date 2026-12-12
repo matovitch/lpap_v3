@@ -7,14 +7,14 @@ ema_decay = 0.999
 weight_decay = 0.01
 grad_clip = 0.2
 enc_res_ce_weight = 0.01
-dib_h_reg_weight = 0.1
+dib_h_reg_weight = 0.01
 validation_batches = 3
 seed = 0
 compile = true
 gallery_samples = 8
 
 [run]
-name = "lpap-core-hreg-min-tau-s1"
+name = "lpap-core-hreg-min-tau-s2"
 steps = 200000
 budget_minutes = 300.0
 log_every = 100
