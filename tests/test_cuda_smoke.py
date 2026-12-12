@@ -76,6 +76,8 @@ def test_cuda_bf16_compile_train_smoke():
         weight_decay=0.01,
         grad_clip=1.0,
         enc_res_ce_weight=0.01,
+        dib_weight_ema_decay=0.99,
+        dib_weight_temp=1.0,
         validation_batches=2,
         seed=0,
         compile=True,

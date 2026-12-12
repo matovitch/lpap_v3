@@ -69,6 +69,8 @@ def test_gradient_routing_and_enc_res_ce() -> None:
         weight_decay=0.0,
         grad_clip=0.0,
         enc_res_ce_weight=0.0,
+        dib_weight_ema_decay=0.99,
+        dib_weight_temp=1.0,
         validation_batches=1,
         seed=0,
         compile=False,
@@ -158,3 +160,57 @@ def test_enc_res_ce_weight_validation() -> None:
         load(TrainConfig, "train", overrides={"enc_res_ce_weight": -0.001})
     with pytest.warns(UserWarning, match="enc_res_ce_weight"):
         load(TrainConfig, "train", overrides={"enc_res_ce_weight": 0.05})
+
+
+def test_dib_weight_config_validation() -> None:
+    with pytest.raises(ConfigError, match="dib_weight_ema_decay"):
+        load(TrainConfig, "train", overrides={"dib_weight_ema_decay": 1.0})
+    with pytest.raises(ConfigError, match="dib_weight_ema_decay"):
+        load(TrainConfig, "train", overrides={"dib_weight_ema_decay": -0.1})
+    with pytest.raises(ConfigError, match="dib_weight_temp"):
+        load(TrainConfig, "train", overrides={"dib_weight_temp": 0.0})
+    with pytest.raises(ConfigError, match="dib_weight_temp"):
+        load(TrainConfig, "train", overrides={"dib_weight_temp": -1.0})
+
+
+def test_dib_weight_formula() -> None:
+    torch.manual_seed(3)
+    model = _tiny_model()
+    dataset = _tiny_dataset()
+    signals = dataset.sample_train(8, torch.Generator().manual_seed(4))
+    cfg = TrainConfig(
+        batch_size=8,
+        learning_rate=1e-3,
+        warmup_steps=0,
+        min_lr_ratio=0.1,
+        schedule="constant",
+        ema_decay=0.0,
+        weight_decay=0.0,
+        grad_clip=0.0,
+        enc_res_ce_weight=0.0,
+        dib_weight_ema_decay=0.999999,
+        dib_weight_temp=1.0,
+        validation_batches=1,
+        seed=0,
+        compile=False,
+        gallery_samples=4,
+        run=_tiny_run(),
+    )
+    task = LPAPTask(model, cfg, dataset, device=torch.device("cpu"))
+    names = [spec.name for spec in task.lossy_specs]
+    lossy_count = len(names)
+
+    for name in names:
+        task._dib_bits_ema[name].fill_(2.0)
+    _, metrics_eq = task.compute_batch_loss(signals)
+    weights_eq = [float(metrics_eq[f"rec_w/{name}"]) for name in names]
+    assert weights_eq == pytest.approx([1.0] * lossy_count, abs=1e-5)
+    assert sum(weights_eq) == pytest.approx(lossy_count, abs=1e-5)
+
+    task._dib_bits_ema[names[0]].fill_(0.0)
+    task._dib_bits_ema[names[1]].fill_(4.0)
+    _, metrics_ord = task.compute_batch_loss(signals)
+    w0 = float(metrics_ord[f"rec_w/{names[0]}"])
+    w1 = float(metrics_ord[f"rec_w/{names[1]}"])
+    assert w0 > w1
+    assert sum(float(metrics_ord[f"rec_w/{name}"]) for name in names) == pytest.approx(lossy_count, abs=1e-5)
