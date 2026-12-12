@@ -276,7 +276,9 @@ def test_ema_and_load_optimizer_branch(tmp_path: Path) -> None:
         device=device,
     )
     assert cool_task.optimizer.param_groups[0]["weight_decay"] == pytest.approx(0.02)
+    assert cool_task.optimizer.param_groups[1]["weight_decay"] == pytest.approx(0.0)
     assert cool_task.optimizer.param_groups[0]["lr"] == pytest.approx(5e-4)
+    assert cool_task.optimizer.param_groups[1]["lr"] == pytest.approx(5e-4)
     first_param = cool_task.all_params[0]
     assert cool_task.optimizer.state[first_param]["step"] == 4
     assert torch.equal(cool_task.weights()["energizer"][key], ema_w["energizer"][key])
@@ -505,3 +507,59 @@ def test_periodic_upload_failure_warns_and_retries(tmp_path: Path) -> None:
     assert len(pushes) == 3
     assert "best.pt" in pushes[0][0]
     assert "best.pt" in pushes[1][0]
+
+
+def test_optimizer_decay_split_and_legacy_1group_migration() -> None:
+    from lpap.runtime.optim import make_optimizer
+
+    device = torch.device("cpu")
+    model = _base_model(d_ff=64)
+    raw = torch.randint(0, 256, (48, 1, 8, 8), dtype=torch.uint8, generator=torch.Generator().manual_seed(9))
+    cfg = load(TrainConfig, "train", {"batch_size": 8, "compile": False, "weight_decay": 0.01, "seed": 3})
+    task = LPAPTask(model, cfg, ImageSet(raw, device), device=device)
+
+    assert len(task.optimizer.param_groups) == 2
+    decay_ids = {id(p) for p in task.optimizer.param_groups[0]["params"]}
+    no_decay_ids = {id(p) for p in task.optimizer.param_groups[1]["params"]}
+    assert task.optimizer.param_groups[0]["weight_decay"] == pytest.approx(0.01)
+    assert task.optimizer.param_groups[1]["weight_decay"] == pytest.approx(0.0)
+    assert decay_ids.isdisjoint(no_decay_ids)
+    assert decay_ids | no_decay_ids == {id(p) for p in task.all_params}
+
+    # Scalars, biases (including 2-D probe_head.bias), norms, and priors must have zero decay.
+    for surr in task.surrogates.values():
+        assert id(surr.log_tau) in no_decay_ids
+    for res in task.resolvers.values():
+        assert id(res.mu0) in no_decay_ids
+        assert id(res.log_sig0) in no_decay_ids
+        assert id(res.evict_scale) in no_decay_ids
+        assert id(res.log_temp) in no_decay_ids
+        assert id(res.probe_head.bias) in no_decay_ids
+        assert id(res.probe_head.weight) in decay_ids
+    assert id(task.energizer.in_proj.weight) in decay_ids
+    assert id(task.energizer.in_proj.bias) in no_decay_ids
+
+    # Simulate loading a legacy 1-group AdamW state dict into a fresh 2-group task.
+    legacy_opt = make_optimizer(task.all_params, lr=cfg.learning_rate, weight_decay=cfg.weight_decay)
+    loss, _ = task.compute_batch_loss(task.dataset.batch(task.dataset.train[:8]))
+    loss.backward()
+    legacy_opt.step()
+    legacy_state = legacy_opt.state_dict()
+    assert len(legacy_state["param_groups"]) == 1
+
+    # Capture per-parameter exp_avg from the legacy optimizer for verification.
+    expected_exp_avg = {id(p): legacy_opt.state[p]["exp_avg"].clone() for p in task.all_params}
+    migrated = LPAPTask(
+        model,
+        cfg,
+        task.dataset,
+        init_weights=task.weights(),
+        init_optimizer=legacy_state,
+        device=device,
+    )
+    assert len(migrated.optimizer.param_groups) == 2
+    assert migrated.optimizer.param_groups[0]["weight_decay"] == pytest.approx(0.01)
+    assert migrated.optimizer.param_groups[1]["weight_decay"] == pytest.approx(0.0)
+    for orig_p, new_p in zip(task.all_params, migrated.all_params, strict=True):
+        assert migrated.optimizer.state[new_p]["step"] == 1
+        assert torch.equal(migrated.optimizer.state[new_p]["exp_avg"], expected_exp_avg[id(orig_p)])

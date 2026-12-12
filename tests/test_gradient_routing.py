@@ -146,6 +146,7 @@ def test_gradient_routing_and_enc_res_ce() -> None:
     assert enc_diff > 0.0
 
     for mod_base, mod_enc in (
+        (task_base.surrogates, task_enc.surrogates),
         (task_base.resolvers, task_enc.resolvers),
         (task_base.restorers, task_enc.restorers),
         (task_base.renderer, task_enc.renderer),
@@ -216,3 +217,38 @@ def test_surr_ce_updates_tau_not_energizer() -> None:
     assert _has_zero_or_no_grad(task.resolvers)
     assert _has_zero_or_no_grad(task.restorers)
     assert _has_zero_or_no_grad(task.renderer)
+
+
+def test_forward_split_matches_two_pass_surrogate_bitwise() -> None:
+    torch.manual_seed(11)
+    from lpap.geometry import PairGeometry
+    from lpap.losses import soft_lpap_ce
+    from lpap.lpap import exact_code
+    from lpap.surrogate import SoftLPAPSurrogate
+
+    geom = PairGeometry(PairSpec("c8_k4", 8, 4, 11), 64)
+    surr = SoftLPAPSurrogate(geom, SurrogateConfig(tau=(0.05,), grad_scale=0.2), compile_step=False)
+    energy = torch.randn(6, 64)
+    tokens0 = geom.fold(energy)
+    code = exact_code(energy, geom)
+    w_rec = torch.randn(6, geom.bucket_count, geom.class_count)
+
+    # Reference two-pass forward + backward.
+    t_ref = tokens0.clone().requires_grad_(True)
+    surr.zero_grad(set_to_none=True)
+    s_ste_ref = surr(t_ref, train_tau=False)
+    s_tau_ref = surr(t_ref.detach(), train_tau=True)
+    ((s_ste_ref * w_rec).sum() + soft_lpap_ce(s_tau_ref, code)).backward()
+    g_tok_ref = t_ref.grad.clone()
+    g_tau_ref = surr.log_tau.grad.clone()
+
+    # Single-pass forward_split + backward.
+    t_split = tokens0.clone().requires_grad_(True)
+    surr.zero_grad(set_to_none=True)
+    s_ste, s_tau = surr.forward_split(t_split)
+    assert torch.equal(s_ste, s_ste_ref)
+    assert torch.equal(s_tau, s_tau_ref)
+    ((s_ste * w_rec).sum() + soft_lpap_ce(s_tau, code)).backward()
+    assert t_split.grad is not None and surr.log_tau.grad is not None
+    assert torch.equal(t_split.grad, g_tok_ref)
+    assert torch.equal(surr.log_tau.grad, g_tau_ref)

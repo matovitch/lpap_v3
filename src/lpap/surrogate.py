@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -90,6 +91,75 @@ def _get_compiled_roll_step() -> Callable[..., tuple[torch.Tensor, ...]]:
     return _COMPILED_ROLL_STEP
 
 
+def _no_donated_buffer() -> contextlib.AbstractContextManager[Any]:
+    """Disable AOTAutograd buffer donation so a single forward can serve two isolated backward passes."""
+    try:
+        import torch._functorch.config as functorch_config
+    except ImportError:
+        return contextlib.nullcontext()
+    if hasattr(functorch_config, "patch") and hasattr(functorch_config, "donated_buffer"):
+        return functorch_config.patch(donated_buffer=False)
+    return contextlib.nullcontext()
+
+
+class _SplitSoftLPAP(torch.autograd.Function):
+    """Single-forward SoftLPAP with exact gradient isolation between ``tokens`` (STE) and ``log_tau`` (CE).
+
+    Produces ``(logits_ste, logits_tau)`` with identical forward values from one unrolled SoftLPAP pass:
+    - ``logits_ste`` routes gradients exclusively into ``tokens`` (scaled by ``grad_scale``).
+    - ``logits_tau`` routes gradients exclusively into ``log_tau`` (unscaled).
+    """
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        tokens: torch.Tensor,
+        log_tau: torch.Tensor,
+        surrogate: SoftLPAPSurrogate,
+        use_compiled: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        ctx.set_materialize_grads(False)
+        with torch.enable_grad():
+            t_in = tokens.detach().requires_grad_(tokens.requires_grad)
+            lt_in = log_tau.detach().requires_grad_(log_tau.requires_grad)
+            logits = surrogate._forward_logits(t_in, lt_in, use_compiled=use_compiled)
+        ctx.t_in = t_in
+        ctx.lt_in = lt_in
+        ctx.logits = logits
+        ctx.grad_scale = surrogate.grad_scale
+        out = logits.detach()
+        return out.clone(), out.clone()
+
+    @staticmethod
+    def backward(
+        ctx: Any,
+        grad_ste: torch.Tensor | None,
+        grad_tau: torch.Tensor | None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, None, None]:
+        g_tokens: torch.Tensor | None = None
+        g_log_tau: torch.Tensor | None = None
+        has_ste = grad_ste is not None and ctx.t_in.requires_grad
+        has_tau = grad_tau is not None and ctx.lt_in.requires_grad
+        with _no_donated_buffer():
+            if has_ste:
+                scaled = grad_ste * ctx.grad_scale if ctx.grad_scale != 1.0 else grad_ste
+                (g_tokens,) = torch.autograd.grad(
+                    ctx.logits,
+                    (ctx.t_in,),
+                    grad_outputs=(scaled,),
+                    retain_graph=has_tau,
+                )
+            if has_tau:
+                (g_log_tau,) = torch.autograd.grad(
+                    ctx.logits,
+                    (ctx.lt_in,),
+                    grad_outputs=(grad_tau,),
+                    retain_graph=False,
+                )
+        ctx.t_in = ctx.lt_in = ctx.logits = None
+        return g_tokens, g_log_tau, None, None
+
+
 class SoftLPAPSurrogate(nn.Module):
     """Differentiable SoftLPAP with a learnable positive temperature ``tau``.
 
@@ -97,10 +167,10 @@ class SoftLPAPSurrogate(nn.Module):
     ``(B, C, k_max·P)`` (class ``c = d·P + p``) by unrolling ``k_max`` soft
     displacement rolls in fp32 with triangular DIB width ``1 .. k_max``.
 
-    Call with ``train_tau=False`` (default) for LPAP STE into the energizer: ``tau``
-    is detached so reconstruction does not update it. Call with ``train_tau=True``
-    on detached tokens for hard-LPAP CE that updates only ``tau``.
-    ``grad_scale`` scales the backward gradient into ``tokens`` (STE path only).
+    Use :meth:`forward_split` during training to run ONE forward pass and get
+    ``(logits_ste, logits_tau)`` with exact gradient isolation between ``tokens``
+    (scaled by ``grad_scale``) and ``log_tau`` (unscaled). Single-path
+    :meth:`forward` remains available for validation, inspection, and direct calls.
     """
 
     _eye_p: torch.Tensor
@@ -151,23 +221,19 @@ class SoftLPAPSurrogate(nn.Module):
             torch._dynamo.mark_dynamic(ld, 3)
             torch._dynamo.mark_dynamic(bucket_dist, 2)
             step_fn: Any = _get_compiled_roll_step()
-        else:
-            step_fn = _soft_lpap_roll_step
-        return step_fn(lm, lv, ld, bucket_mag, bucket_valid, bucket_dist, inv_tau)
+            with _no_donated_buffer():
+                return step_fn(lm, lv, ld, bucket_mag, bucket_valid, bucket_dist, inv_tau)
+        return _soft_lpap_roll_step(lm, lv, ld, bucket_mag, bucket_valid, bucket_dist, inv_tau)
 
-    def forward(
+    def _forward_logits(
         self,
         tokens: Float[torch.Tensor, "batch c p"],
+        log_tau: torch.Tensor,
         *,
-        train_tau: bool = False,
+        use_compiled: bool,
     ) -> Float[torch.Tensor, "batch c classes"]:
         batch, buckets, probes = tokens.shape
-        tau = self.tau if train_tau else self.tau.detach()
-        inv_tau = 1.0 / tau
-        # CE path keeps a separate autograd graph through tau — stay eager to avoid a
-        # second TorchInductor compile (host RAM / OOM risk alongside the STE graph).
-        use_compiled = self.compile_step and tokens.is_cuda and not train_tau
-
+        inv_tau = 1.0 / log_tau.exp()
         with torch.amp.autocast(device_type=tokens.device.type, enabled=False):
             tokens_f = tokens.float()
             rms = tokens_f.square().mean(dim=(-2, -1), keepdim=True).add(RMS_EPS).sqrt()
@@ -193,8 +259,30 @@ class SoftLPAPSurrogate(nn.Module):
                     use_compiled,
                 )
 
-            logits = bucket_dist.flatten(-2).clamp_min(PROB_EPS).log()
-            # Scale only the token STE path; do not shrink CE grads into tau.
-            if not train_tau and self.grad_scale != 1.0 and torch.is_grad_enabled() and logits.requires_grad:
-                logits = logits.detach() + self.grad_scale * (logits - logits.detach())
-            return logits
+            return bucket_dist.flatten(-2).clamp_min(PROB_EPS).log()
+
+    def forward_split(
+        self,
+        tokens: Float[torch.Tensor, "batch c p"],
+    ) -> tuple[Float[torch.Tensor, "batch c classes"], Float[torch.Tensor, "batch c classes"]]:
+        """Single forward returning ``(logits_ste, logits_tau)`` with isolated gradients."""
+        use_compiled = self.compile_step and tokens.is_cuda
+        if not torch.is_grad_enabled() or (not tokens.requires_grad and not self.log_tau.requires_grad):
+            logits = self._forward_logits(tokens, self.log_tau.detach(), use_compiled=use_compiled)
+            return logits, logits
+        logits_ste, logits_tau = _SplitSoftLPAP.apply(tokens, self.log_tau, self, use_compiled)
+        return logits_ste, logits_tau
+
+    def forward(
+        self,
+        tokens: Float[torch.Tensor, "batch c p"],
+        *,
+        train_tau: bool = False,
+    ) -> Float[torch.Tensor, "batch c classes"]:
+        log_tau = self.log_tau if train_tau else self.log_tau.detach()
+        use_compiled = self.compile_step and tokens.is_cuda and not train_tau
+        logits = self._forward_logits(tokens, log_tau, use_compiled=use_compiled)
+        # Scale only the token STE path; do not shrink CE grads into tau.
+        if not train_tau and self.grad_scale != 1.0 and torch.is_grad_enabled() and logits.requires_grad:
+            logits = logits.detach() + self.grad_scale * (logits - logits.detach())
+        return logits

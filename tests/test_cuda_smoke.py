@@ -132,6 +132,21 @@ def test_soft_lpap_compiled_matches_eager_under_bf16_autocast():
         assert torch.isfinite(t_comp.grad).all()
         assert torch.allclose(t_comp.grad, t_eager.grad, atol=1e-4, rtol=1e-3)
 
+        # Also verify single-forward forward_split (STE + tau CE) under bf16 autocast.
+        t_se = tokens.clone().requires_grad_(True)
+        t_sc = tokens.clone().requires_grad_(True)
+        eager.zero_grad(set_to_none=True)
+        compiled.zero_grad(set_to_none=True)
+        with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
+            se_ste, se_tau = eager.forward_split(t_se)
+            sc_ste, sc_tau = compiled.forward_split(t_sc)
+        ((torch.softmax(se_ste, dim=-1) * weight).sum() + (se_tau * weight).mean()).backward()
+        ((torch.softmax(sc_ste, dim=-1) * weight).sum() + (sc_tau * weight).mean()).backward()
+        assert t_sc.grad is not None and compiled.log_tau.grad is not None
+        assert torch.isfinite(t_sc.grad).all() and torch.isfinite(compiled.log_tau.grad).all()
+        assert torch.allclose(t_sc.grad, t_se.grad, atol=1e-4, rtol=1e-3)
+        assert torch.allclose(compiled.log_tau.grad, eager.log_tau.grad, atol=1e-4, rtol=1e-3)
+
     torch._dynamo.reset()
     gc.collect()
     torch.cuda.empty_cache()

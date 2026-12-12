@@ -27,12 +27,17 @@ from lpap.losses import (
     soft_lpap_ce,
 )
 from lpap.lpap import ExactCode, exact_code
-from lpap.resmlp import ResMLP, tie_orthogonal_init
-from lpap.resolver import Resolver
+from lpap.model import build_modules, extract_model_weights
+from lpap.resmlp import tie_orthogonal_init
 from lpap.runtime import checkpoint
 from lpap.runtime.config import ConfigError, ModelConfig, from_dict, load, load_model, load_storage, to_dict
 from lpap.runtime.hub import ArtifactStore, load_hf_token
-from lpap.runtime.optim import VALID_SCHEDULES, learning_rate, make_optimizer
+from lpap.runtime.optim import (
+    VALID_SCHEDULES,
+    learning_rate,
+    load_optimizer_state,
+    make_grouped_optimizer,
+)
 from lpap.runtime.run import BEST, LAST, ProgressFn, RunConfig, RunResult, load_freshest_checkpoint
 from lpap.runtime.run import run as run_loop
 from lpap.surrogate import SoftLPAPSurrogate
@@ -157,13 +162,13 @@ def lossy_tier_forward(
     """One lossy pair's FOUNDATION §2 forward (exact LPAP + SoftLPAP STE) and detached resolver CE head."""
     tokens = geometry.fold(energy)
     code = exact_code(energy, geometry)
-    # STE into energizer: freeze tau so reconstruction does not train SoftLPAP.
-    s_logits = surrogate(tokens, train_tau=False)
+    # Single SoftLPAP forward with exact gradient isolation:
+    # s_logits_ste -> tokens only (scaled by grad_scale); s_logits_tau -> log_tau only (unscaled).
+    s_logits_ste, s_logits_tau = surrogate.forward_split(tokens)
     # Diagnostic metric only since 32ec734 (no H(dib) regularizer in total loss).
-    soft_h = soft_dib_entropy_bits(s_logits.detach(), geometry.k_max, geometry.probe_count)
-    # Hard-LPAP CE into tau only: freeze tokens so the energizer is untouched.
-    surr_ce = soft_lpap_ce(surrogate(tokens.detach(), train_tau=True), code)
-    inputs = frontend(tokens, code, geometry, s_logits)
+    soft_h = soft_dib_entropy_bits(s_logits_ste.detach(), geometry.k_max, geometry.probe_count)
+    surr_ce = soft_lpap_ce(s_logits_tau, code)
+    inputs = frontend(tokens, code, geometry, s_logits_ste)
     p_logits_through = resolver_through(resolver, inputs)
     dec_e = decoded_energy(inputs, p_logits_through, geometry)
     recon = run_renderer(run_restorer(dec_e))
@@ -171,7 +176,7 @@ def lossy_tier_forward(
     return TierTrainOutputs(
         recon=recon,
         code=code,
-        surr_logits=s_logits.detach(),
+        surr_logits=s_logits_ste.detach(),
         soft_dib_bits=soft_h,
         surr_ce=surr_ce,
         res_logits_det=p_logits_det,
@@ -264,12 +269,7 @@ def _fetch_checkpoint(store: ArtifactStore, source: str | Path, default_file: st
 
 
 def _extract_weights(payload: dict[str, Any]) -> dict[str, Any]:
-    if "weights" in payload:
-        return payload["weights"]
-    task = payload.get("task")
-    if isinstance(task, dict) and "weights" in task:
-        return task["weights"]
-    return payload
+    return extract_model_weights(payload, prefer_ema=False)[0]
 
 
 def _extract_task_field(payload: dict[str, Any], key: str) -> dict[str, Any] | None:
@@ -313,31 +313,14 @@ class LPAPTask:
 
         self.lossy_specs = model.lossy_pairs
         self.lossless_spec = model.lossless_pair
-        self.geometries = {spec.name: PairGeometry(spec, model.value_count).to(device) for spec in self.lossy_specs}
-
-        self.energizer = ResMLP(model.value_count, model.energizer_blocks, model.resmlp_d_ff, projected=True).to(device)
         use_compile = config.compile and device.type == "cuda"
-        self.surrogates = nn.ModuleDict(
-            {
-                spec.name: SoftLPAPSurrogate(
-                    self.geometries[spec.name],
-                    model.surrogate,
-                    pair_index=i,
-                    compile_step=use_compile,
-                ).to(device)
-                for i, spec in enumerate(self.lossy_specs)
-            }
-        )
-        self.resolvers = nn.ModuleDict(
-            {name: Resolver(geom, model.resolver).to(device) for name, geom in self.geometries.items()}
-        )
-        self.restorers = nn.ModuleDict(
-            {
-                spec.name: ResMLP(model.value_count, blocks, model.resmlp_d_ff).to(device)
-                for spec, blocks in zip(self.lossy_specs, model.restorer_blocks, strict=True)
-            }
-        )
-        self.renderer = ResMLP(model.value_count, model.renderer_blocks, model.resmlp_d_ff, projected=True).to(device)
+        self.modules = build_modules(model, device=device, compile_surrogate_step=use_compile)
+        self.geometries = self.modules.geometries
+        self.energizer = self.modules.energizer
+        self.surrogates = self.modules.surrogates
+        self.resolvers = self.modules.resolvers
+        self.restorers = self.modules.restorers
+        self.renderer = self.modules.renderer
 
         if init_weights is not None:
             self._load_module_weights(init_weights)
@@ -366,16 +349,19 @@ class LPAPTask:
             "res": list(self.resolvers.parameters()),
         }
         self.all_params = [p for m in self.trainable_modules for p in m.parameters()]
-        self.optimizer = make_optimizer(
-            self.all_params,
+        self.optimizer = make_grouped_optimizer(
+            self.trainable_modules,
             lr=config.learning_rate,
             weight_decay=config.weight_decay,
         )
         if init_optimizer is not None:
-            self.optimizer.load_state_dict(init_optimizer)
-            for group in self.optimizer.param_groups:
-                group["lr"] = config.learning_rate
-                group["weight_decay"] = config.weight_decay
+            load_optimizer_state(
+                self.optimizer,
+                init_optimizer,
+                legacy_param_order=self.all_params,
+                lr=config.learning_rate,
+                weight_decay=config.weight_decay,
+            )
 
         self._ema_params: list[torch.Tensor] | None = None
         if config.ema_decay > 0.0:
@@ -470,23 +456,10 @@ class LPAPTask:
         return total, metrics
 
     def _module_weights(self) -> dict[str, Any]:
-        return {
-            "model": to_dict(self.model),
-            "lane_hashes": {name: geom.lane_table_hash() for name, geom in self.geometries.items()},
-            "energizer": {k: v.detach().cpu().clone() for k, v in self.energizer.state_dict().items()},
-            "surrogates": {k: v.detach().cpu().clone() for k, v in self.surrogates.state_dict().items()},
-            "resolvers": {k: v.detach().cpu().clone() for k, v in self.resolvers.state_dict().items()},
-            "restorers": {k: v.detach().cpu().clone() for k, v in self.restorers.state_dict().items()},
-            "renderer": {k: v.detach().cpu().clone() for k, v in self.renderer.state_dict().items()},
-        }
+        return self.modules.state_weights(self.model)
 
     def _load_module_weights(self, w: dict[str, Any]) -> None:
-        self.energizer.load_state_dict(w["energizer"])
-        if "surrogates" in w:
-            self.surrogates.load_state_dict(w["surrogates"])
-        self.resolvers.load_state_dict(w["resolvers"])
-        self.restorers.load_state_dict(w["restorers"])
-        self.renderer.load_state_dict(w["renderer"])
+        self.modules.load_weights(w)
 
     def _load_ema_params(self, ema_w: dict[str, Any]) -> list[torch.Tensor]:
         verify_model_match(ema_w, self.model, label="EMA checkpoint")
@@ -625,9 +598,12 @@ class LPAPTask:
         w = state["weights"]
         verify_model_match(w, self.model, label="resume checkpoint")
         self._load_module_weights(w)
-        self.optimizer.load_state_dict(state["optimizer"])
-        for group in self.optimizer.param_groups:
-            group["weight_decay"] = self.config.weight_decay
+        load_optimizer_state(
+            self.optimizer,
+            state["optimizer"],
+            legacy_param_order=self.all_params,
+            weight_decay=self.config.weight_decay,
+        )
         if self._ema_params is not None:
             ema_state = state.get("ema")
             if ema_state is not None:

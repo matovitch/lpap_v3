@@ -174,3 +174,54 @@ def test_load_run_rejects_legacy_checkpoint(tmp_path: Path) -> None:
 
     with pytest.raises(IncompatibleCheckpointError, match="archive/phased-pipeline"):
         load_run(store, "legacy-phase1", checkpoint_name="best.pt", device="cpu")
+
+
+def test_vectorized_inspector_helpers_match_reference() -> None:
+    from lpap.inspector.analyze import _lane_occupancy_and_duplicates, _per_sample_dib_bits
+
+    rng = np.random.default_rng(7)
+    bsz, c_count, k_max, p_count = 12, 16, 4, 4
+    dibs_np = rng.integers(0, k_max, size=(bsz, c_count), dtype=np.int64)
+    pred_p = rng.integers(0, p_count, size=(bsz, c_count), dtype=np.int64)
+    wrong = rng.random((bsz, c_count)) < 0.25
+    lanes = (np.arange(c_count, dtype=np.int64)[None, :] - dibs_np) % c_count
+
+    # Reference per-sample DIB entropy.
+    ref_bits = []
+    for row in dibs_np:
+        cnts = np.bincount(row, minlength=k_max).astype(np.float64)
+        probs = cnts / cnts.sum()
+        m = probs > 0
+        ref_bits.append(float(-(probs[m] * np.log2(probs[m])).sum()))
+    got_bits = _per_sample_dib_bits(torch.from_numpy(dibs_np), k_max)
+    assert np.allclose(got_bits, ref_bits, atol=1e-6)
+
+    # Reference lane occupancy + same-lane duplicate probe pairs.
+    ref_occ_hist = np.zeros(p_count + 1, dtype=np.int64)
+    ref_occ_err = np.zeros(p_count + 1, dtype=np.int64)
+    ref_total = 0
+    ref_hit = 0
+    for b_i in range(bsz):
+        lane_counts = np.bincount(lanes[b_i], minlength=c_count)
+        occ_per_bucket = np.minimum(lane_counts[lanes[b_i]], p_count)
+        for occ_val in range(1, p_count + 1):
+            m = occ_per_bucket == occ_val
+            ref_occ_hist[occ_val] += int(m.sum())
+            ref_occ_err[occ_val] += int((m & wrong[b_i]).sum())
+        for lane_id in np.flatnonzero(lane_counts >= 2):
+            idx = np.flatnonzero(lanes[b_i] == lane_id)
+            m_l = len(idx)
+            ref_total += m_l * (m_l - 1) // 2
+            ps = pred_p[b_i, idx]
+            for u in range(m_l):
+                for v in range(u + 1, m_l):
+                    if ps[u] == ps[v]:
+                        ref_hit += 1
+
+    got_occ_hist, got_occ_err, got_total, got_hit = _lane_occupancy_and_duplicates(
+        lanes, pred_p, wrong, c_count, p_count
+    )
+    assert np.array_equal(got_occ_hist, ref_occ_hist)
+    assert np.array_equal(got_occ_err, ref_occ_err)
+    assert got_total == ref_total
+    assert got_hit == ref_hit

@@ -28,6 +28,7 @@ cuda-driver-dev = ">=12.9,<13"
 cuda-cudart-dev = ">=12.9,<13"
 cuda-nvcc = ">=12.9,<13"
 matplotlib = ">=3.11.2,<4"
+numpy = ">=2.0,<3"
 
 [pypi-dependencies]
 lpap = { path = ".", editable = true }

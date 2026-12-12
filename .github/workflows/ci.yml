@@ -24,5 +24,7 @@ jobs:
           ruff format --check src tests notebooks
       - name: Marimo notebook check
         run: marimo check notebooks/molab.py notebooks/inspector.py
+      - name: Shell script syntax check
+        run: bash -n scripts/molab/*.sh
       - name: Test suite (CPU)
-        run: pytest -q
+        run: pytest -q --ignore=tests/test_cuda_smoke.py

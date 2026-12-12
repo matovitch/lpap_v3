@@ -67,11 +67,13 @@ while keeping the **forward** pass strictly exact:
   3. a per-lane batched-GEMM `PerLaneProbeHead` adding contextual residuals, and
   4. differentiable Slack-0 Partial-Matching Sinkhorn enforcing per-lane mutual
      exclusion while accounting for evicted probes.
-- When computing the reconstruction path `L_rec`, `SoftLPAPSurrogate` is called
-  with `train_tau=False` (freezing `tau` on the reconstruction path) and
-  `resolver` is evaluated via `torch.func.functional_call` with **detached
-  parameters** (`resolver_through`): gradients flow *through* `resolver` into
-  `e` (via `T`), never *into* its weights.
+- When computing a training step, `SoftLPAPSurrogate.forward_split(T)` runs a
+  **single** unrolled fp32 forward pass returning `(ℓ_s_ste, ℓ_s_tau)` with
+  exact gradient isolation (`ℓ_s_ste` routes gradients exclusively into `T`
+  scaled by `grad_scale`; `ℓ_s_tau` routes gradients exclusively into `log_tau`
+  unscaled), and `resolver` is evaluated via `torch.func.functional_call` with
+  **detached parameters** (`resolver_through`): gradients flow *through*
+  `resolver` into `e` (via `T`), never *into* its weights.
 
 ### §2.2 Frontend straight-through (`frontend`)
 
@@ -114,12 +116,16 @@ When `enc_res_ce_weight > 0`, an additional `enc_res_ce_weight · probe_ce(resol
 term routes gentle resolver-readability feedback into `energizer` without touching `resolver` parameters.
 
 `SoftLPAPSurrogate` has one learnable positive scalar `tau` per lossy pair
-(`log_tau` parameter). It trains **exclusively** on unweighted hard-LPAP
-local-class cross-entropy evaluated on **detached** tokens:
+(`log_tau` parameter). Training uses `surrogate.forward_split(tokens)` to run a
+single SoftLPAP forward pass while keeping gradients strictly isolated:
 
-- `soft_lpap_ce(surrogate(tokens.detach(), train_tau=True), code)` updates `tau` only.
-- On the reconstruction path, `surrogate(tokens, train_tau=False)` freezes `tau`
-  so reconstruction gradients flow only into `tokens` (and never update `tau`).
+- `soft_lpap_ce(s_logits_tau, code)` updates `log_tau` only (unscaled; tokens receive zero CE gradient).
+- `frontend(..., s_logits_ste)` updates `tokens` only (scaled by `grad_scale`; `log_tau` receives zero reconstruction gradient).
+
+AdamW applies `weight_decay` only to multi-dimensional weight matrices and
+embeddings; scalars, 1-D norms/biases, 2-D `probe_head.bias`, and Gaussian
+prior parameters (`mu0`, `log_sig0`, `log_tau`, `evict_scale`, `log_temp`)
+use zero weight decay.
 
 The joint training objective `total = rec_mean + res_ce_total + surr_ce` (+ optional
 `enc_res_ce_weight · enc_res_ce`) sums these graph-isolated terms without extra
