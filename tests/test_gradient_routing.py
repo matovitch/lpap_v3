@@ -216,6 +216,7 @@ def test_dib_h_reg_pulls_energizer_only() -> None:
     loss_reg, m_reg = task_reg.compute_batch_loss(signals)
     loss_reg.backward()
     assert "loss/dib_h_reg" in m_reg
+    assert "dib_bits/soft_min" in m_reg
     assert float(m_reg["loss/dib_h_reg_weighted"]) == pytest.approx(0.05 * float(m_reg["loss/dib_h_reg"]), rel=1e-5)
     assert float(m_reg["loss/dib_h_reg"]) >= 0.0
 

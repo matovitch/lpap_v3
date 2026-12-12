@@ -107,7 +107,7 @@ def test_soft_lpap_compiled_matches_eager_under_bf16_autocast():
     device = torch.device("cuda")
     torch.manual_seed(0)
     geom = PairGeometry(PairSpec("c16_k4", 16, 4, 11), 64).to(device)
-    cfg = SurrogateConfig(tau=0.05, grad_scale=0.2)
+    cfg = SurrogateConfig(tau=(0.05,), grad_scale=0.2)
     eager = SoftLPAPSurrogate(geom, cfg, compile_step=False).to(device)
     compiled = SoftLPAPSurrogate(geom, cfg, compile_step=True).to(device)
 

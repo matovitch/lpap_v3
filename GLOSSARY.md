@@ -23,7 +23,7 @@ docs. Foundational contracts live in [`FOUNDATION.md`](FOUNDATION.md).
 | **energizer** | Pre-Norm ResMLP (6 blks, projected orthogonal init): raw signal `x` → energy `e` (`1024 → 1024`, layout-agnostic) |
 | **renderer** | shared Pre-Norm ResMLP (4 blks, matched orthogonal inverse init): restored energy → signal `x̂` (`1024 → 1024`, layout-agnostic) |
 | **LPAP** | exact Robin Hood compression operator per pair, no params (`lpap_triton`) |
-| **surrogate** (`SoftLPAPSurrogate`) | per lossy pair parameter-free differentiable relaxation of exact LPAP (`k_max` soft displacement rolls in fp32 with `(tau, grad_scale)`): tokens `e[..., G]` → local-class log-probs for LPAP backward STE |
+| **surrogate** (`SoftLPAPSurrogate`) | per lossy pair parameter-free differentiable relaxation of exact LPAP (`k_max` soft displacement rolls in fp32 with per-pair `tau` + shared `grad_scale`): tokens `e[..., G]` → local-class log-probs for LPAP backward STE |
 | **frontend** | per lossy pair, no params: exact LPAP forward + SoftLPAPSurrogate backward STE → `(a, w)` |
 | **resolver** | per lossy pair Reverse-Cascade Bayesian probe inference (eviction-ceiling prior + 4L/128d bucket Transformer + `PerLaneProbeHead` + Slack-0 Sinkhorn): code `(a, w)` → probe log-probs |
 | **restorer** | per lossy pair tapered Pre-Norm ResMLP (`3/2/1` blks, identity skip): scattered decoded energy `ê` → restored energy before shared `renderer` |

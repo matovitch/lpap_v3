@@ -23,14 +23,26 @@ _COMPILED_ROLL_STEP: Callable[..., tuple[torch.Tensor, ...]] | None = None
 
 @dataclass(frozen=True)
 class SurrogateConfig:
-    tau: float = 0.05
+    """SoftLPAP knobs. ``tau`` is per lossy pair (or length-1 to broadcast)."""
+
+    tau: tuple[float, ...] = (0.05,)
     grad_scale: float = 0.2
 
     def __post_init__(self) -> None:
-        if self.tau <= 0.0:
-            raise ValueError(f"surrogate.tau must be positive, got {self.tau!r}")
+        if not self.tau:
+            raise ValueError("surrogate.tau must be a non-empty list")
+        if any(t <= 0.0 for t in self.tau):
+            raise ValueError(f"surrogate.tau entries must be positive, got {self.tau!r}")
         if self.grad_scale < 0.0:
             raise ValueError(f"surrogate.grad_scale must be non-negative, got {self.grad_scale!r}")
+
+    def tau_for(self, pair_index: int) -> float:
+        """Resolve SoftLPAP temperature for lossy pair ``pair_index`` (0-based)."""
+        if len(self.tau) == 1:
+            return self.tau[0]
+        if not 0 <= pair_index < len(self.tau):
+            raise ValueError(f"pair_index {pair_index} out of range for surrogate.tau (len {len(self.tau)})")
+        return self.tau[pair_index]
 
 
 def _soft_lpap_roll_step(
@@ -83,8 +95,9 @@ class SoftLPAPSurrogate(nn.Module):
     Maps folded tokens ``(B, C, P)`` → local-class log-probabilities
     ``(B, C, k_max·P)`` (class ``c = d·P + p``) by unrolling ``k_max`` soft
     displacement rolls in fp32 with triangular DIB width ``1 .. k_max``.
-    ``config.tau`` controls decision sharpness; ``config.grad_scale`` scales the
-    backward gradient into ``tokens`` without altering forward probabilities.
+    Per-pair ``config.tau[pair_index]`` (or the sole entry when length 1) controls
+    decision sharpness; ``config.grad_scale`` scales the backward gradient into
+    ``tokens`` without altering forward probabilities.
     """
 
     _eye_p: torch.Tensor
@@ -94,6 +107,7 @@ class SoftLPAPSurrogate(nn.Module):
         geometry: PairGeometry,
         config: SurrogateConfig,
         *,
+        pair_index: int = 0,
         compile_step: bool = False,
     ) -> None:
         super().__init__()
@@ -101,7 +115,7 @@ class SoftLPAPSurrogate(nn.Module):
             raise ValueError("the lossless pair has no surrogate")
         self.k_max = geometry.k_max
         self.probe_count = geometry.probe_count
-        self.tau = config.tau
+        self.tau = config.tau_for(pair_index)
         self.grad_scale = config.grad_scale
         self.compile_step = compile_step
         self.register_buffer("_eye_p", torch.eye(geometry.probe_count, dtype=torch.float32), persistent=False)

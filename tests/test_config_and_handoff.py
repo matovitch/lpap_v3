@@ -74,6 +74,13 @@ def test_model_config_rejects_bad_pair_order_and_restorer_count() -> None:
             restorer_blocks=(1, 1),
         )
 
+    with pytest.raises(ConfigError, match="surrogate.tau"):
+        ModelConfig(
+            **{**common, "surrogate": SurrogateConfig(tau=(0.05, 0.03))},
+            pairs=(PairSpec("c8_k4", 8, 4, 11), PairSpec("lossless", 64, 1)),
+            restorer_blocks=(1,),
+        )
+
 
 def test_notify_missing_tocsin_is_silent_noop(monkeypatch: pytest.MonkeyPatch) -> None:
     import sys

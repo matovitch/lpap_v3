@@ -52,13 +52,13 @@ def test_soft_lpap_surrogate_exact_limit_invariance_and_grad_scale() -> None:
     tokens = geom.fold(energy)
 
     # Exact LPAP limit at small tau.
-    sharp = SoftLPAPSurrogate(geom, SurrogateConfig(tau=1e-4, grad_scale=1.0))
+    sharp = SoftLPAPSurrogate(geom, SurrogateConfig(tau=(1e-4,), grad_scale=1.0))
     sharp_logits = sharp(tokens)
     assert sharp_logits.shape == (8, geom.bucket_count, geom.class_count)
     assert sharp_logits.argmax(-1).eq(code.local_classes).float().mean().item() > 0.99
 
     # Probability mass conservation, scale invariance, and sign-flip invariance.
-    surr = SoftLPAPSurrogate(geom, SurrogateConfig(tau=0.05, grad_scale=1.0))
+    surr = SoftLPAPSurrogate(geom, SurrogateConfig(tau=(0.05,), grad_scale=1.0))
     logits = surr(tokens)
     probs = logits.exp()
     assert torch.allclose(probs.sum(dim=-1), torch.ones_like(probs.sum(dim=-1)), atol=1e-5)
@@ -69,9 +69,9 @@ def test_soft_lpap_surrogate_exact_limit_invariance_and_grad_scale() -> None:
     t_full = tokens.detach().clone().requires_grad_(True)
     t_scaled = tokens.detach().clone().requires_grad_(True)
     t_zero = tokens.detach().clone().requires_grad_(True)
-    l_full = SoftLPAPSurrogate(geom, SurrogateConfig(tau=0.05, grad_scale=1.0))(t_full)
-    l_scaled = SoftLPAPSurrogate(geom, SurrogateConfig(tau=0.05, grad_scale=0.2))(t_scaled)
-    l_zero = SoftLPAPSurrogate(geom, SurrogateConfig(tau=0.05, grad_scale=0.0))(t_zero)
+    l_full = SoftLPAPSurrogate(geom, SurrogateConfig(tau=(0.05,), grad_scale=1.0))(t_full)
+    l_scaled = SoftLPAPSurrogate(geom, SurrogateConfig(tau=(0.05,), grad_scale=0.2))(t_scaled)
+    l_zero = SoftLPAPSurrogate(geom, SurrogateConfig(tau=(0.05,), grad_scale=0.0))(t_zero)
     assert torch.equal(l_full.detach(), l_scaled.detach())
     assert torch.equal(l_full.detach(), l_zero.detach())
 
@@ -92,12 +92,13 @@ def test_soft_lpap_surrogate_exact_limit_invariance_and_grad_scale() -> None:
 
     # Config and lossless validation.
     with pytest.raises(ValueError, match="tau"):
-        SurrogateConfig(tau=0.0)
+        SurrogateConfig(tau=(0.0,))
     with pytest.raises(ValueError, match="grad_scale"):
         SurrogateConfig(grad_scale=-0.1)
     lossless = PairGeometry(PairSpec("lossless", bucket_count=32, k_max=1), value_count=32)
     with pytest.raises(ValueError, match="lossless"):
         SoftLPAPSurrogate(lossless, SurrogateConfig())
+    assert SoftLPAPSurrogate(geom, SurrogateConfig(tau=(0.05, 0.03, 0.02)), pair_index=2).tau == 0.02
 
 
 def test_resolver_through_detaches_resolver_params() -> None:

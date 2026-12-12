@@ -50,7 +50,8 @@ while keeping the **forward** pass strictly exact:
 - **Surrogate (`SoftLPAPSurrogate`):** parameter-free differentiable relaxation
   of exact LPAP. Maps folded tokens `T ∈ ℝ^{B×C×P}` to local-class
   log-probabilities `ℓ_s ∈ ℝ^{B×C×(k_max·P)}` by unrolling `k_max` soft
-  displacement rolls in fp32 with temperature `tau` (default `0.05`) and
+  displacement rolls in fp32 with per-lossy-pair temperature `tau` (default
+  `[0.05, 0.03, 0.02]` for `c128`/`c256`/`c512`, sharper on finer rungs) and
   decoupled backward gradient scaling `grad_scale` (default `0.2`, applied as an
   identity-forward STE scale so sharp decisions do not saturate the `rec`
   gradient clip). Has zero learned parameters and requires no auxiliary CE loss.

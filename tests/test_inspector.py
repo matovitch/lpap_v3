@@ -51,7 +51,7 @@ def _tiny_model() -> ModelConfig:
         restorer_blocks=(1, 1),
         renderer_blocks=1,
         resmlp_d_ff=32,
-        surrogate=SurrogateConfig(tau=0.05),
+        surrogate=SurrogateConfig(tau=(0.05,)),
         resolver=ResolverConfig(hidden_dim=16, layer_count=1, head_count=2, sinkhorn_iters=4),
     )
 

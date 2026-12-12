@@ -217,8 +217,13 @@ def load_run(
         projected=True,
     ).to(dev)
     surrogates = {
-        name: SoftLPAPSurrogate(geom, model_cfg.surrogate, compile_step=False).to(dev)
-        for name, geom in geometries.items()
+        spec.name: SoftLPAPSurrogate(
+            geometries[spec.name],
+            model_cfg.surrogate,
+            pair_index=i,
+            compile_step=False,
+        ).to(dev)
+        for i, spec in enumerate(model_cfg.lossy_pairs)
     }
     resolvers = {name: Resolver(geom, model_cfg.resolver).to(dev) for name, geom in geometries.items()}
     restorers = {

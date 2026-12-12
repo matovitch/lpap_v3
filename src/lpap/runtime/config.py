@@ -1,7 +1,7 @@
 """Strict TOML → frozen dataclass loader.
 
 Every field is required, except ``Optional`` fields, which default to ``None``.
-Unknown keys are errors. Overrides use dotted keys, e.g. ``{"surrogate.tau": 0.1}``.
+Unknown keys are errors. Overrides use dotted keys, e.g. ``{"surrogate.tau": [0.05, 0.03, 0.02]}``.
 """
 
 from __future__ import annotations
@@ -51,8 +51,12 @@ class ModelConfig:
         bucket_counts = [spec.bucket_count for spec in self.pairs]
         if any(a >= b for a, b in zip(bucket_counts, bucket_counts[1:], strict=False)):
             raise ConfigError(f"pairs must have strictly increasing bucket_count, got {bucket_counts}")
-        if len(self.restorer_blocks) != len(self.pairs) - 1:
+        n_lossy = len(self.pairs) - 1
+        if len(self.restorer_blocks) != n_lossy:
             raise ConfigError("restorer_blocks length must match number of lossy pairs")
+        n_tau = len(self.surrogate.tau)
+        if n_tau not in (1, n_lossy):
+            raise ConfigError(f"surrogate.tau length must be 1 (broadcast) or {n_lossy} (per lossy pair), got {n_tau}")
         if self.resmlp_d_ff <= 0:
             raise ConfigError(f"resmlp_d_ff must be positive, got {self.resmlp_d_ff}")
 

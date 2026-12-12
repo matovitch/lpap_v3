@@ -63,7 +63,7 @@ class TrainConfig:
         if self.dib_h_reg_weight > 5.0:
             warnings.warn(
                 f"train.dib_h_reg_weight={self.dib_h_reg_weight!r} is large (> 5.0): "
-                "soft H(dib) mean-pull can drown reconstruction even after H gaps shrink.",
+                "soft H(dib) min-pull can drown reconstruction even after H gaps shrink.",
                 UserWarning,
                 stacklevel=2,
             )
@@ -252,7 +252,7 @@ def _extract_task_field(payload: dict[str, Any], key: str) -> dict[str, Any] | N
 
 
 class LPAPTask:
-    """End-to-end raw signal L2 training on all pairs (equal MSE) plus optional soft H(dib) mean pull."""
+    """End-to-end raw signal L2 training on all pairs (equal MSE) plus optional soft H(dib) min pull."""
 
     best_metric = "rec/mean"
 
@@ -285,8 +285,13 @@ class LPAPTask:
         use_compile = config.compile and device.type == "cuda"
         self.surrogates = nn.ModuleDict(
             {
-                name: SoftLPAPSurrogate(geom, model.surrogate, compile_step=use_compile).to(device)
-                for name, geom in self.geometries.items()
+                spec.name: SoftLPAPSurrogate(
+                    self.geometries[spec.name],
+                    model.surrogate,
+                    pair_index=i,
+                    compile_step=use_compile,
+                ).to(device)
+                for i, spec in enumerate(self.lossy_specs)
             }
         )
         self.resolvers = nn.ModuleDict(
@@ -416,15 +421,16 @@ class LPAPTask:
 
             if self.config.dib_h_reg_weight > 0.0 and soft_hs:
                 h_stack = torch.stack(soft_hs)
-                h_mean = h_stack.mean()
-                dib_h_reg = (h_stack - h_mean).square().sum()
+                # Detached floor: only above-min pairs get pressure to drop; the min is not lifted.
+                h_min = h_stack.min().detach()
+                dib_h_reg = (h_stack - h_min).square().sum()
                 dib_h_reg_weighted = self.config.dib_h_reg_weight * dib_h_reg
                 total = total + dib_h_reg_weighted
                 dib_h_w_det = dib_h_reg_weighted.detach()
                 metrics["loss/dib_h_reg"] = dib_h_reg.detach()
                 metrics["loss/dib_h_reg_weighted"] = dib_h_w_det
                 metrics["loss/dib_h_reg_share"] = dib_h_w_det / (rec_mean.detach() + dib_h_w_det).clamp_min(1e-12)
-                metrics["dib_bits/soft_mean"] = h_mean.detach()
+                metrics["dib_bits/soft_min"] = h_min
 
         metrics["loss/total"] = total.detach()
         metrics["loss/rec"] = rec_mean.detach()
