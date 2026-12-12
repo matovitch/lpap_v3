@@ -1,0 +1,169 @@
+"""Focused tests for the clean-core LPAP inspector backend."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+from matplotlib.figure import Figure
+
+from lpap.data import ImageSet
+from lpap.geometry import PairSpec
+from lpap.inspector import (
+    IncompatibleCheckpointError,
+    analyze_run,
+    compute_renderer_atoms,
+    fit_or_load_pca_ref,
+    inspect_single_image,
+    list_available_runs,
+    load_run,
+    plot_energy_spectrum,
+    plot_rd_curve,
+    plot_reconstruction_panel,
+    plot_renderer_atoms,
+    plot_resolver_diagnostics,
+    plot_single_image_deep_dive,
+    plot_training_curves,
+    rank_samples,
+    summary_rows,
+)
+from lpap.resolver import ResolverConfig
+from lpap.runtime import checkpoint
+from lpap.runtime.config import ModelConfig
+from lpap.runtime.hub import ArtifactStore
+from lpap.runtime.run import RunConfig
+from lpap.runtime.run import run as run_loop
+from lpap.surrogate import SurrogateConfig
+from lpap.train import LPAPTask, TrainConfig
+
+
+def _tiny_model() -> ModelConfig:
+    return ModelConfig(
+        value_count=64,
+        pairs=(
+            PairSpec("c8_k4", 8, 4),
+            PairSpec("c16_k4", 16, 4),
+            PairSpec("lossless", 64, 1),
+        ),
+        energizer_blocks=1,
+        restorer_blocks=(1, 1),
+        renderer_blocks=1,
+        resmlp_d_ff=32,
+        surrogate=SurrogateConfig(tau=0.05),
+        resolver=ResolverConfig(hidden_dim=16, layer_count=1, head_count=2, sinkhorn_iters=4),
+    )
+
+
+def _tiny_dataset() -> ImageSet:
+    gen = torch.Generator().manual_seed(42)
+    imgs = torch.randint(0, 256, (64, 1, 8, 8), dtype=torch.uint8, generator=gen)
+    return ImageSet(imgs, device="cpu")
+
+
+def _tiny_train_config() -> TrainConfig:
+    return TrainConfig(
+        batch_size=8,
+        learning_rate=1e-3,
+        warmup_steps=1,
+        min_lr_ratio=0.1,
+        schedule="constant",
+        ema_decay=0.9,
+        weight_decay=0.0,
+        grad_clip=1.0,
+        enc_res_ce_weight=0.01,
+        validation_batches=1,
+        seed=0,
+        compile=False,
+        gallery_samples=2,
+        run=RunConfig(
+            steps=2,
+            budget_minutes=5.0,
+            log_every=1,
+            validate_every=2,
+            checkpoint_every=2,
+            upload_every=100,
+        ),
+    )
+
+
+def test_pca_ref_fit_cache_and_monotonic_curve(tmp_path: Path) -> None:
+    dataset = _tiny_dataset()
+    cache = tmp_path / "pca_ref.pt"
+    ref1 = fit_or_load_pca_ref(dataset, cache_path=cache)
+    assert cache.is_file()
+    ref2 = fit_or_load_pca_ref(dataset, cache_path=cache)
+    assert torch.allclose(ref1.components, ref2.components)
+
+    val_signals = dataset.batch(dataset.validation)
+    curve = ref1.mse_curve(val_signals)
+    assert curve.shape == (64,)
+    assert np.all(np.diff(curve) <= 1e-6)
+    assert curve[-1] < 1e-5
+
+    recon_16 = ref1.reconstruct(val_signals, 16)
+    mse_16 = float((recon_16 - val_signals).square().mean())
+    assert abs(mse_16 - float(curve[15])) < 1e-5
+
+
+def test_inspector_end_to_end_analysis_and_plots(tmp_path: Path) -> None:
+    dataset = _tiny_dataset()
+    model = _tiny_model()
+    cfg = _tiny_train_config()
+    store = ArtifactStore(tmp_path, repo_id=None)
+
+    task = LPAPTask(model, cfg, dataset, device=torch.device("cpu"))
+    run_loop(task, run="tiny-core", config={}, run_config=cfg.run, store=store)
+
+    runs = list_available_runs(store, include_remote=False)
+    assert "tiny-core" in runs
+    assert "best.pt" in runs["tiny-core"]
+    assert "log.sqlite" in runs["tiny-core"]
+
+    loaded = load_run(store, "tiny-core", checkpoint_name="best.pt", device="cpu")
+    assert loaded.step == 2
+    assert set(loaded.tiers if hasattr(loaded, "tiers") else loaded.geometries) == {"c8_k4", "c16_k4"}
+
+    pca_ref = fit_or_load_pca_ref(dataset)
+    bundle = analyze_run(loaded, dataset, pca_ref, split="train", n_samples=16, batch_size=8)
+
+    rows = summary_rows(bundle)
+    assert [r["Tier"] for r in rows] == ["c8_k4", "c16_k4", "lossless"]
+    assert bundle.energy_eff_dim > 0.0
+    assert len(rank_samples(bundle, "c8_k4", "lpap_wins")) == 16
+    assert len(rank_samples(bundle, "c8_k4", "pca_wins")) == 16
+    assert len(rank_samples(bundle, "c8_k4", "worst_resolver")) == 16
+
+    atoms, meta = compute_renderer_atoms(bundle, start_rank=0, count=8)
+    assert atoms.shape == (8, 8, 8)
+    assert len(meta) == 8
+
+    dd = inspect_single_image(bundle, 0, "c8_k4")
+    assert dd.signal.shape == (8, 8)
+    assert dd.lpap_recon.shape == (8, 8)
+    assert 0.0 <= dd.res_acc <= 1.0
+
+    figs = [
+        plot_rd_curve(bundle, compare=bundle),
+        plot_training_curves(
+            bundle.log_data, run_label="tiny", compare_log=bundle.log_data, tier_names=["c8_k4", "c16_k4"]
+        ),
+        plot_reconstruction_panel(bundle, 0),
+        plot_energy_spectrum(bundle),
+        plot_renderer_atoms(bundle, start_rank=0, count=8),
+        plot_resolver_diagnostics(bundle, "c8_k4"),
+        plot_single_image_deep_dive(dd),
+    ]
+    for fig in figs:
+        assert isinstance(fig, Figure)
+        assert len(fig.axes) >= 1
+
+
+def test_load_run_rejects_legacy_checkpoint(tmp_path: Path) -> None:
+    store = ArtifactStore(tmp_path, repo_id=None)
+    legacy_path = store.local("legacy-phase1", "best.pt")
+    checkpoint.save({"step": 100, "stage": "phase1_pca", "weights": {"basis": torch.zeros(4, 4)}}, legacy_path)
+
+    with pytest.raises(IncompatibleCheckpointError, match="archive/phased-pipeline"):
+        load_run(store, "legacy-phase1", checkpoint_name="best.pt", device="cpu")

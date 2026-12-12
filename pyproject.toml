@@ -14,6 +14,12 @@ dependencies = [
   "tocsin @ git+https://github.com/matovitch/tocsin@810a899f06c6ddca17b7757de41ce8439e616aa9",
 ]
 
+[project.optional-dependencies]
+inspect = [
+  "matplotlib>=3.9",
+  "numpy>=2.0",
+]
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

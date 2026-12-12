@@ -12,4 +12,5 @@ Layout-agnostic, single-stage end-to-end LPAP (`energizer + resolvers + restorer
 pixi run test
 pixi run lint
 pixi run notebook
+pixi run inspect
 ```
