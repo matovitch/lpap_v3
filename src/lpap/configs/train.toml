@@ -1,5 +1,6 @@
 batch_size = 192
-learning_rate = 3e-5
+# Resumed from s3 mid-run: 3e-5 / 3 after grad/loss spikes.
+learning_rate = 1e-5
 warmup_steps = 1000
 min_lr_ratio = 0.01
 schedule = "constant"
