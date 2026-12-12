@@ -44,7 +44,7 @@ def test_frontend_exact_forward_and_ste_gradient() -> None:
     assert energy.grad is not None and energy.grad.abs().sum() > 0
 
 
-def test_soft_lpap_surrogate_exact_limit_invariance_grad_scale_and_ckpt() -> None:
+def test_soft_lpap_surrogate_exact_limit_invariance_and_grad_scale() -> None:
     torch.manual_seed(0)
     geom = _tiny_pair()
     energy = torch.randn(8, 32)
@@ -83,14 +83,6 @@ def test_soft_lpap_surrogate_exact_limit_invariance_grad_scale_and_ckpt() -> Non
     assert torch.allclose(t_scaled.grad, t_full.grad * 0.2, atol=1e-5, rtol=1e-4)
     assert torch.allclose(t_zero.grad, torch.zeros_like(t_zero.grad), atol=1e-7)
 
-    # Activation checkpointing matches uncheckpointed forward and backward.
-    t_ckpt = tokens.detach().clone().requires_grad_(True)
-    l_ckpt = SoftLPAPSurrogate(geom, SurrogateConfig(tau=0.05, grad_scale=0.2, ckpt_chunk=2))(t_ckpt)
-    assert torch.allclose(l_ckpt, l_scaled, atol=1e-6)
-    (l_ckpt * w).sum().backward()
-    assert t_ckpt.grad is not None
-    assert torch.allclose(t_ckpt.grad, t_scaled.grad, atol=1e-5, rtol=1e-4)
-
     # Zero input stays finite with finite gradients.
     zeros = torch.zeros(2, geom.bucket_count, geom.probe_count, requires_grad=True)
     z_out = surr(zeros)
@@ -103,8 +95,6 @@ def test_soft_lpap_surrogate_exact_limit_invariance_grad_scale_and_ckpt() -> Non
         SurrogateConfig(tau=0.0)
     with pytest.raises(ValueError, match="grad_scale"):
         SurrogateConfig(grad_scale=-0.1)
-    with pytest.raises(ValueError, match="ckpt_chunk"):
-        SurrogateConfig(ckpt_chunk=-1)
     lossless = PairGeometry(PairSpec("lossless", bucket_count=32, k_max=1), value_count=32)
     with pytest.raises(ValueError, match="lossless"):
         SoftLPAPSurrogate(lossless, SurrogateConfig())
@@ -253,7 +243,7 @@ def test_resolver_features_gradients_zero_safe_and_config_validation() -> None:
     # probe_ce trains every parameter in Resolver; once mu0/log_sig0 differ across probes, evict_scale gets grad too.
     fresh = Resolver(geom, ResolverConfig(hidden_dim=16, layer_count=1, head_count=2, sinkhorn_iters=8))
     fresh_logits = fresh(inputs_hard.amplitudes, inputs_hard.dib_weights)
-    probe_ce(fresh_logits, code, power=1.0).backward()
+    probe_ce(fresh_logits, code).backward()
     for name, p in fresh.named_parameters():
         assert p.grad is not None and torch.isfinite(p.grad).all(), f"missing/non-finite grad for {name}"
     for name in ("mu0", "log_sig0", "log_temp", "probe_head.weight", "bucket.weight"):
@@ -263,7 +253,7 @@ def test_resolver_features_gradients_zero_safe_and_config_validation() -> None:
         fresh.mu0.normal_(std=0.1)
         fresh.log_sig0.add_(torch.randn_like(fresh.log_sig0) * 0.1)
     fresh.zero_grad(set_to_none=True)
-    probe_ce(fresh(inputs_hard.amplitudes, inputs_hard.dib_weights), code, power=1.0).backward()
+    probe_ce(fresh(inputs_hard.amplitudes, inputs_hard.dib_weights), code).backward()
     assert fresh.evict_scale.grad is not None and fresh.evict_scale.grad.abs().sum() > 0
 
     # Zero amplitudes stay finite with finite gradients.

@@ -1,18 +1,16 @@
 # LPAP v3 — Foundational Contracts
 
 This document specifies the mathematical, gradient-routing, precision, and runtime
-invariants that `lpap_v3` modules obey. Architecture and phase details live in
-[`DESIGN.md`](DESIGN.md); terminology lives in [`GLOSSARY.md`](GLOSSARY.md).
+invariants that `lpap_v3` modules obey. Terminology lives in [`GLOSSARY.md`](GLOSSARY.md).
 
 ---
 
 ## §1. Problem, Notation, and Exact LPAP Invariants
 
 A signal `x ∈ ℝ^N` (`N = 1024`) is mapped to an unconstrained energy vector
-`e ∈ ℝ^N` (via the Phase 2 additive lifter stack or the Phase 3 direct
-`energizer`). Each lossy compression **pair** `(C, k_max, seed)` divides the
-`N` coordinates into `C` buckets of `P = N / C` probes via a fixed permutation
-`π`:
+`e ∈ ℝ^N` by the layout-agnostic `energizer`. Each lossy compression **pair**
+`(C, k_max, seed)` divides the `N` coordinates into `C` buckets of `P = N / C`
+probes via a fixed permutation `π`:
 
 - **Lane table `G ∈ {0,…,N-1}^{C×P}`:** `G[b, p] = π(b · P + p)`.
 - **Tokens `T = e[..., G] ∈ ℝ^{B×C×P}`:** energy folded into buckets × probes.
@@ -31,8 +29,7 @@ A signal `x ∈ ℝ^N` (`N = 1024`) is mapped to an unconstrained energy vector
   3. Emitted non-zero amplitudes plus remaining values form an exact multiset partition of `e`.
   4. `0 <= d*_b < k_max` and `c*_b == d*_b · P + p*_b`.
   5. For the lossless pair `(C = N, k_max = 1)`, LPAP is the identity (`a = e`).
-- **Precision invariant:** The energy producers (`LifterStack` in Phase 2 / 3a
-  and `energizer` in Phase 3a / 3b) always run in **fp32 outside autocast**, and
+- **Precision invariant:** `energizer` always runs in **fp32 outside autocast**, and
   `exact_code`, `SoftLPAPSurrogate`, `frontend`, and `decoded_energy` always
   operate in **fp32**. This guarantees bit-consistent energies and discrete LPAP
   bucket selections between CUDA training, validation, and fp32 inference (no
@@ -107,10 +104,13 @@ is plain autograd through `a`, `w`, and `ℓ_p`.
 
 ### §2.4 Decoupled auxiliary CE loss
 
-`resolver` weights train **exclusively** on amplitude-weighted cross-entropy
+`resolver` weights train **exclusively** on `|a|`-weighted cross-entropy
 evaluated on **detached** inputs:
 
 - `probe_ce(resolver(a.detach(), w.detach()), code)` updates `resolver` only.
+
+When `enc_res_ce_weight > 0`, an additional `enc_res_ce_weight · probe_ce(resolver_through(resolver, inputs), code)`
+term routes gentle resolver-readability feedback into `energizer` without touching `resolver` parameters.
 
 `SoftLPAPSurrogate` has zero learnable parameters and requires no surrogate CE
 loss (its `surr_acc` / `surr_wacc` agreement with exact LPAP is still tracked as

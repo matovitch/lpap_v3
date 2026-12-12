@@ -1,17 +1,12 @@
 value_count = 1024
-
-# Cumulative bit-matched PCA rung widths (C_eff) and tapered ResMLP depths.
-rung_widths = [148, 296, 584, 1024]
-lifter_blocks = [4, 3, 2, 1]
+energizer_blocks = 6
 restorer_blocks = [3, 2, 1]
 renderer_blocks = 4
-energizer_blocks = 6
 resmlp_d_ff = 2048
 
 [surrogate]
 tau = 0.05
 grad_scale = 0.2
-ckpt_chunk = 0
 
 [resolver]
 hidden_dim = 128

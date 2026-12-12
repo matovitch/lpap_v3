@@ -10,7 +10,6 @@ import torch
 from jaxtyping import Float
 from torch import nn
 from torch.nn import functional as F
-from torch.utils.checkpoint import checkpoint as activation_checkpoint
 
 from lpap.geometry import PairGeometry
 
@@ -26,15 +25,12 @@ _COMPILED_ROLL_STEP: Callable[..., tuple[torch.Tensor, ...]] | None = None
 class SurrogateConfig:
     tau: float = 0.05
     grad_scale: float = 0.2
-    ckpt_chunk: int = 0
 
     def __post_init__(self) -> None:
         if self.tau <= 0.0:
             raise ValueError(f"surrogate.tau must be positive, got {self.tau!r}")
         if self.grad_scale < 0.0:
             raise ValueError(f"surrogate.grad_scale must be non-negative, got {self.grad_scale!r}")
-        if self.ckpt_chunk < 0:
-            raise ValueError(f"surrogate.ckpt_chunk must be non-negative, got {self.ckpt_chunk!r}")
 
 
 def _soft_lpap_roll_step(
@@ -107,7 +103,6 @@ class SoftLPAPSurrogate(nn.Module):
         self.probe_count = geometry.probe_count
         self.tau = config.tau
         self.grad_scale = config.grad_scale
-        self.ckpt_chunk = config.ckpt_chunk
         self.compile_step = compile_step
         self.register_buffer("_eye_p", torch.eye(geometry.probe_count, dtype=torch.float32), persistent=False)
 
@@ -136,31 +131,6 @@ class SoftLPAPSurrogate(nn.Module):
             step_fn = _soft_lpap_roll_step
         return step_fn(lm, lv, ld, bucket_mag, bucket_valid, bucket_dist, inv_tau)
 
-    def _run_chunk(
-        self,
-        work_mag: torch.Tensor,
-        work_valid: torch.Tensor,
-        work_dist: torch.Tensor,
-        bucket_mag: torch.Tensor,
-        bucket_valid: torch.Tensor,
-        bucket_dist: torch.Tensor,
-        steps: int,
-        inv_tau: float,
-        use_compiled: bool,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        for _ in range(steps):
-            work_mag, work_valid, work_dist, bucket_mag, bucket_valid, bucket_dist = self._run_step(
-                work_mag,
-                work_valid,
-                work_dist,
-                bucket_mag,
-                bucket_valid,
-                bucket_dist,
-                inv_tau,
-                use_compiled,
-            )
-        return work_mag, work_valid, work_dist, bucket_mag, bucket_valid, bucket_dist
-
     def forward(self, tokens: Float[torch.Tensor, "batch c p"]) -> Float[torch.Tensor, "batch c classes"]:
         batch, buckets, probes = tokens.shape
         inv_tau = 1.0 / self.tau
@@ -179,34 +149,14 @@ class SoftLPAPSurrogate(nn.Module):
             work_mag = work_valid * mag
             work_dist = self._eye_p.view(1, 1, probes, 1, probes).expand(batch, buckets, probes, 1, probes)
 
-            remaining = self.k_max - 1
-            if self.ckpt_chunk > 0 and torch.is_grad_enabled() and tokens_f.requires_grad:
-                pos = 0
-                while pos < remaining:
-                    steps = min(self.ckpt_chunk, remaining - pos)
-                    work_mag, work_valid, work_dist, bucket_mag, bucket_valid, bucket_dist = activation_checkpoint(
-                        self._run_chunk,
-                        work_mag,
-                        work_valid,
-                        work_dist,
-                        bucket_mag,
-                        bucket_valid,
-                        bucket_dist,
-                        steps,
-                        inv_tau,
-                        use_compiled,
-                        use_reentrant=False,
-                    )
-                    pos += steps
-            else:
-                work_mag, work_valid, work_dist, bucket_mag, bucket_valid, bucket_dist = self._run_chunk(
+            for _ in range(self.k_max - 1):
+                work_mag, work_valid, work_dist, bucket_mag, bucket_valid, bucket_dist = self._run_step(
                     work_mag,
                     work_valid,
                     work_dist,
                     bucket_mag,
                     bucket_valid,
                     bucket_dist,
-                    remaining,
                     inv_tau,
                     use_compiled,
                 )

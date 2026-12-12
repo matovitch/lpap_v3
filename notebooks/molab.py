@@ -16,12 +16,10 @@ def _(mo):
     mo.md("""
     # LPAP v3
 
-    Progressive PCA-bootstrapped, layout-agnostic LPAP. One foreground cell per
-    phase: **Phase 1** (exact PCA teacher) → **Phase 2** (additive lifter stack
-    + LPAP joint training) → **Phase 3a** (energizer distillation) → **Phase 3b**
-    (raw end-to-end fine-tune).
+    Layout-agnostic, end-to-end LPAP training (`energizer + resolvers + restorers + renderer`)
+    using parameter-free `SoftLPAPSurrogate` and Reverse-Cascade Bayesian `Resolver`.
 
-    Interrupting a training cell saves and uploads; re-running the cell resumes.
+    Interrupting the training cell saves and uploads; re-running the cell resumes.
 
     ## Setup
     """)
@@ -75,7 +73,6 @@ def session(os):
         "artifacts": storage.artifacts_repo if store.remote else "local only (no HF_TOKEN)",
         "tocsin": notify_enabled(),
         "pairs": list(geometries),
-        "rung_widths": model_config.rung_widths,
     }
     environment
     return device, geometries, model_config, root, storage, store, torch
@@ -216,125 +213,29 @@ def _(mo):
 @app.cell
 def _(mo):
     mo.md("""
-    ## Phase 1 — Exact PCA Teacher
+    ## Train
     """)
-    phase1_button = mo.ui.run_button(label="Fit Phase 1 PCA")
-    phase1_button
-    return (phase1_button,)
+    train_button = mo.ui.run_button(label="Run Training")
+    train_button
+    return (train_button,)
 
 
 @app.cell
-def run_phase1(device, images_path, mo, phase1_button, root, store):
-    mo.stop(not phase1_button.value, mo.md("_Press **Fit Phase 1 PCA**._"))
-    from lpap.stages import phase1
+def run_train(device, images_path, mo, progress_view, root, store, train_button):
+    mo.stop(not train_button.value, mo.md("_Press **Run Training**._"))
+    from lpap.train import train
 
-    p1_result = phase1.fit(
+    run_name = "lpap-core-s1"
+    train_result = train(
         root,
-        run="phase1-pca-half",
-        model_overrides={"rung_widths": [74, 148, 296, 1024]},
+        run=run_name,
         upload=store.remote,
         images_path=images_path,
+        progress=progress_view(run_name),
         device=device,
     )
-    p1_result
-    return (p1_result,)
-
-
-@app.cell
-def _(mo):
-    mo.md("""
-    ## Phase 2 — Additive Lifters + LPAP Joint Training
-    """)
-    phase2_button = mo.ui.run_button(label="Run Phase 2")
-    phase2_button
-    return (phase2_button,)
-
-
-@app.cell
-def run_phase2(device, images_path, mo, phase2_button, progress_view, root, store):
-    mo.stop(not phase2_button.value, mo.md("_Press **Run Phase 2**._"))
-    from lpap.stages import phase2
-
-    p2_result = phase2.train(
-        root,
-        run="phase2-res-l1",
-        teacher_source="phase1-pca-half",
-        model_overrides={"rung_widths": [74, 148, 296, 1024]},
-        upload=store.remote,
-        images_path=images_path,
-        progress=progress_view("phase2-res-l1"),
-        device=device,
-    )
-    p2_result
-    return (p2_result,)
-
-
-@app.cell
-def _(mo):
-    mo.md("""
-    ## Phase 3a — Energizer Distillation
-    """)
-    phase3a_button = mo.ui.run_button(label="Run Phase 3a")
-    phase3a_button
-    return (phase3a_button,)
-
-
-@app.cell
-def run_phase3a(device, images_path, mo, phase3a_button, progress_view, root, store):
-    mo.stop(not phase3a_button.value, mo.md("_Press **Run Phase 3a**._"))
-    from lpap.stages import phase3a
-
-    p3a_result = phase3a.train(
-        root,
-        run="phase3a-res-l1",
-        phase2_source="phase2-res-l1",
-        model_overrides={"rung_widths": [74, 148, 296, 1024]},
-        upload=store.remote,
-        images_path=images_path,
-        progress=progress_view("phase3a-res-l1"),
-        device=device,
-    )
-    p3a_result
-    return (p3a_result,)
-
-
-@app.cell
-def _(mo):
-    mo.md("""
-    ## Phase 3b — Raw End-to-End Fine-Tune
-    """)
-    phase3b_button = mo.ui.run_button(label="Run Phase 3b")
-    phase3b_button
-    return (phase3b_button,)
-
-
-@app.cell
-def run_phase3b(device, images_path, mo, phase3b_button, progress_view, root, store):
-    mo.stop(not phase3b_button.value, mo.md("_Press **Run Phase 3b**._"))
-    from lpap.stages import phase3b
-
-    p3b_result = phase3b.train(
-        root,
-        run="phase3b-softlpap-r1b-ce01-3e5-cd",
-        phase3b_source="phase3b-softlpap-r1b-ce01-3e5",
-        load_optimizer=True,
-        overrides={
-            "learning_rate": 3e-5,
-            "warmup_steps": 0,
-            "min_lr_ratio": 0.01,
-            "schedule": "linear",
-            "enc_res_ce_weight": 0.01,
-            "run.steps": 30000,
-            "run.budget_minutes": 120.0,
-            "run.validate_every": 500,
-        },
-        upload=store.remote,
-        images_path=images_path,
-        progress=progress_view("phase3b-softlpap-r1b-ce01-3e5-cd"),
-        device=device,
-    )
-    p3b_result
-    return (p3b_result,)
+    train_result
+    return (train_result,)
 
 
 if __name__ == "__main__":

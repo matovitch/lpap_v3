@@ -28,11 +28,9 @@ class ConfigError(ValueError):
 @dataclass(frozen=True)
 class ModelConfig:
     value_count: int
-    rung_widths: tuple[int, ...]
-    lifter_blocks: tuple[int, ...]
+    energizer_blocks: int
     restorer_blocks: tuple[int, ...]
     renderer_blocks: int
-    energizer_blocks: int
     resmlp_d_ff: int
     surrogate: SurrogateConfig
     resolver: ResolverConfig
@@ -41,12 +39,6 @@ class ModelConfig:
     def __post_init__(self) -> None:
         if not self.pairs:
             raise ConfigError("pairs must not be empty")
-        if len(self.rung_widths) != len(self.pairs):
-            raise ConfigError("rung_widths length must match pairs length")
-        if self.rung_widths[-1] != self.value_count:
-            raise ConfigError(f"rung_widths[-1] must equal value_count={self.value_count}, got {self.rung_widths[-1]}")
-        if any(a <= 0 or a >= b for a, b in zip(self.rung_widths, self.rung_widths[1:], strict=False)):
-            raise ConfigError(f"rung_widths must be strictly increasing positive integers, got {self.rung_widths}")
         if self.pairs[-1].bucket_count != self.value_count or self.pairs[-1].k_max != 1:
             raise ConfigError(
                 f"last pair must be lossless (bucket_count={self.value_count}, k_max=1), got {self.pairs[-1]}"
@@ -59,12 +51,18 @@ class ModelConfig:
         bucket_counts = [spec.bucket_count for spec in self.pairs]
         if any(a >= b for a, b in zip(bucket_counts, bucket_counts[1:], strict=False)):
             raise ConfigError(f"pairs must have strictly increasing bucket_count, got {bucket_counts}")
-        if len(self.lifter_blocks) != len(self.pairs):
-            raise ConfigError("lifter_blocks length must match pairs length")
         if len(self.restorer_blocks) != len(self.pairs) - 1:
             raise ConfigError("restorer_blocks length must match number of lossy pairs")
         if self.resmlp_d_ff <= 0:
             raise ConfigError(f"resmlp_d_ff must be positive, got {self.resmlp_d_ff}")
+
+    @property
+    def lossy_pairs(self) -> tuple[PairSpec, ...]:
+        return self.pairs[:-1]
+
+    @property
+    def lossless_pair(self) -> PairSpec:
+        return self.pairs[-1]
 
     def pair(self, name: str) -> PairSpec:
         for spec in self.pairs:

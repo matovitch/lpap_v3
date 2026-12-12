@@ -1,4 +1,4 @@
-"""Stage B end-to-end smoke test: Phase 1 → Phase 2 → Phase 3a → Phase 3b on tiny images."""
+"""End-to-end smoke test: scratch training + cooldown continuation on tiny synthetic images."""
 
 from __future__ import annotations
 
@@ -6,17 +6,15 @@ from pathlib import Path
 
 import torch
 
-from lpap.stages import phase1, phase2, phase3a, phase3b
+from lpap.train import train
 
 
 def _tiny_model_overrides() -> dict[str, object]:
     return {
         "value_count": 64,
-        "rung_widths": [16, 32, 48, 64],
-        "lifter_blocks": [2, 1, 1, 1],
+        "energizer_blocks": 2,
         "restorer_blocks": [1, 1, 1],
         "renderer_blocks": 1,
-        "energizer_blocks": 2,
         "resmlp_d_ff": 128,
         "resolver.hidden_dim": 16,
         "resolver.layer_count": 1,
@@ -31,7 +29,6 @@ def _tiny_model_overrides() -> dict[str, object]:
 
 
 def _make_synthetic_archive(path: Path) -> Path:
-    # Low-rank smooth 8x8 images so a tiny 1-batch overfit converges sharply in a few steps.
     gen = torch.Generator().manual_seed(42)
     ys = torch.linspace(-1.0, 1.0, 8).view(1, 1, 8, 1)
     xs = torch.linspace(-1.0, 1.0, 8).view(1, 1, 1, 8)
@@ -45,112 +42,65 @@ def _make_synthetic_archive(path: Path) -> Path:
     return path
 
 
-def test_full_v3_pipeline_phase1_through_phase3b(tmp_path: Path) -> None:
+def test_end_to_end_scratch_and_cooldown_smoke(tmp_path: Path) -> None:
     images_path = _make_synthetic_archive(tmp_path / "tiny_images.pt")
     root = tmp_path / "root"
     model_ov = _tiny_model_overrides()
     cpu = torch.device("cpu")
 
-    # Phase 1: exact PCA teacher.
-    p1 = phase1.fit(
+    stable = train(
         root,
-        run="p1",
-        batch_size=16,
-        upload=False,
-        images_path=images_path,
-        model_overrides=model_ov,
-        device=cpu,
-    )
-    assert p1.path.is_file()
-    assert p1.metrics["pca_mse/c8_k4"] > p1.metrics["pca_mse/c16_k4"] > p1.metrics["pca_mse/c32_k4"]
-    assert p1.metrics["pca_mse/lossless"] == 0.0
-
-    # Phase 2: additive lifter stack + LPAP.
-    p2 = phase2.train(
-        root,
-        run="p2",
-        teacher_source="p1",
+        run="core-s1",
         overrides={
             "batch_size": 8,
             "learning_rate": 3e-3,
             "warmup_steps": 2,
+            "schedule": "constant",
             "validation_batches": 1,
             "compile": False,
             "gallery_samples": 4,
-            "run.steps": 20,
-            "run.log_every": 10,
-            "run.validate_every": 10,
-            "run.checkpoint_every": 20,
-            "run.upload_every": 20,
+            "run.steps": 16,
+            "run.log_every": 8,
+            "run.validate_every": 8,
+            "run.checkpoint_every": 16,
+            "run.upload_every": 16,
         },
         model_overrides=model_ov,
         upload=False,
         images_path=images_path,
         device=cpu,
     )
-    assert p2.step == 20
-    assert (root / "runs" / "p2" / "best.pt").is_file()
-    assert (root / "runs" / "p2" / "gallery.png").is_file()
-    assert "energy_std/lossless" in p2.last_validation
-    assert "dib_bits/c8_k4" in p2.last_validation
-    assert "c_eff/c8_k4" in p2.last_validation
+    assert stable.step == 16
+    assert (root / "runs" / "core-s1" / "best.pt").is_file()
+    assert (root / "runs" / "core-s1" / "gallery.png").is_file()
+    assert "dib_bits/c8_k4" in stable.last_validation
+    assert "c_eff/c8_k4" in stable.last_validation
 
-    # Phase 3a: energizer distillation against frozen Phase 2 e_ll.
-    p3a = phase3a.train(
+    cooldown = train(
         root,
-        run="p3a",
-        phase2_source="p2",
+        run="core-s1-cd",
+        source="core-s1",
+        load_optimizer=True,
         overrides={
             "batch_size": 8,
             "learning_rate": 3e-3,
-            "warmup_steps": 2,
-            "validation_batches": 1,
-            "compile": False,
-            "run.steps": 20,
-            "run.log_every": 10,
-            "run.validate_every": 10,
-            "run.checkpoint_every": 20,
-            "run.upload_every": 20,
-        },
-        model_overrides=model_ov,
-        upload=False,
-        images_path=images_path,
-        device=cpu,
-    )
-    assert p3a.step == 20
-    assert phase3a.Phase3aTask.best_metric == "rec_vs_x/mean"
-    assert (root / "runs" / "p3a" / "best.pt").is_file()
-    assert "rec_vs_x/mean" in p3a.last_validation
-    assert p3a.best <= p3a.last_validation["rec_vs_x/mean"]
-    assert "dib_bits/c8_k4" in p3a.last_validation
-    assert "c_eff/c8_k4" in p3a.last_validation
-
-    # Phase 3b: raw end-to-end fine-tune.
-    p3b = phase3b.train(
-        root,
-        run="p3b",
-        phase2_source="p2",
-        phase3a_source="p3a",
-        overrides={
-            "batch_size": 8,
-            "learning_rate": 1e-3,
-            "warmup_steps": 2,
+            "warmup_steps": 0,
+            "schedule": "linear",
+            "min_lr_ratio": 0.01,
             "validation_batches": 1,
             "compile": False,
             "gallery_samples": 4,
-            "run.steps": 10,
-            "run.log_every": 5,
-            "run.validate_every": 5,
-            "run.checkpoint_every": 10,
-            "run.upload_every": 10,
+            "run.steps": 8,
+            "run.log_every": 4,
+            "run.validate_every": 4,
+            "run.checkpoint_every": 8,
+            "run.upload_every": 8,
         },
         model_overrides=model_ov,
         upload=False,
         images_path=images_path,
         device=cpu,
     )
-    assert p3b.step == 10
-    assert (root / "runs" / "p3b" / "best.pt").is_file()
-    assert (root / "runs" / "p3b" / "gallery.png").is_file()
-    assert "dib_bits/c8_k4" in p3b.last_validation
-    assert "c_eff/c8_k4" in p3b.last_validation
+    assert cooldown.step == 8
+    assert (root / "runs" / "core-s1-cd" / "best.pt").is_file()
+    assert (root / "runs" / "core-s1-cd" / "gallery.png").is_file()

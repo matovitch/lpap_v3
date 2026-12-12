@@ -31,17 +31,9 @@ def accuracies(logits: torch.Tensor, labels: torch.Tensor, weights: torch.Tensor
     return hit.mean(), (weights * hit).sum() / weights.sum().clamp_min(WEIGHT_EPS)
 
 
-def amplitude_weights(code: ExactCode, *, power: float = 2.0) -> torch.Tensor:
-    """Per-bucket CE weights ``|a|^power`` (``a²`` when ``power=2``, ``|a|`` when ``power=1``)."""
-    if power == 2.0:
-        return code.amplitudes.square()
-    if power == 1.0:
-        return code.amplitudes.abs()
-    return code.amplitudes.abs().pow(power)
-
-
-def probe_ce(probe_logits: torch.Tensor, code: ExactCode, *, power: float = 2.0) -> torch.Tensor:
-    return weighted_ce(probe_logits, code.probes, amplitude_weights(code, power=power))
+def probe_ce(probe_logits: torch.Tensor, code: ExactCode) -> torch.Tensor:
+    """Amplitude-weighted (``|a|``) cross-entropy for resolver probe prediction."""
+    return weighted_ce(probe_logits, code.probes, code.amplitudes.abs())
 
 
 def signal_l2(reconstruction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:

@@ -15,14 +15,12 @@ import torch
 from lpap.data import ImageSet
 from lpap.geometry import PairGeometry, PairSpec
 from lpap.lpap import exact_code
-from lpap.pca import PCATeacher
-from lpap.resmlp import LifterStack, ResMLP
+from lpap.resmlp import ResMLP
 from lpap.resolver import Resolver, ResolverConfig
 from lpap.runtime.config import ModelConfig
 from lpap.runtime.run import RunConfig
-from lpap.stages.phase2 import Phase2Config, Phase2Task
-from lpap.stages.phase3b import Phase3bConfig, Phase3bTask
 from lpap.surrogate import SoftLPAPSurrogate, SurrogateConfig
+from lpap.train import LPAPTask, TrainConfig
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for bf16 + compile smoke tests")
 
@@ -35,11 +33,9 @@ def _small_cuda_model() -> ModelConfig:
             PairSpec("c32_k4", 32, 4, 22),
             PairSpec("lossless", 64, 1),
         ),
-        rung_widths=(16, 32, 64),
-        lifter_blocks=(2, 1, 1),
+        energizer_blocks=2,
         restorer_blocks=(1, 1),
         renderer_blocks=1,
-        energizer_blocks=2,
         resmlp_d_ff=128,
         surrogate=SurrogateConfig(),
         resolver=ResolverConfig(hidden_dim=32, layer_count=1, head_count=2),
@@ -50,24 +46,13 @@ def test_resmlp_fp32_energy_matches_exact_lpap_codes():
     device = torch.device("cuda")
     torch.manual_seed(0)
     energizer = ResMLP(64, 2, 128, projected=True).to(device).eval()
-    lifters = LifterStack(("c16", "c32", "ll"), (2, 1, 1), 64, 128).to(device).eval()
     geometry = PairGeometry(PairSpec("c16_k4", 16, 4, 11), 64).to(device)
-
     x = torch.randn(16, 64, device=device)
-    residuals = (
-        torch.randn(16, 64, device=device),
-        torch.randn(16, 64, device=device),
-        torch.randn(16, 64, device=device),
-    )
 
     with torch.no_grad():
-        # Energy producers run in fp32 outside autocast (FOUNDATION §1).
         e_out = energizer(x)
-        prefixes = lifters(residuals)
         assert e_out.dtype == torch.float32
-        assert all(p.dtype == torch.float32 for p in prefixes)
 
-        # Exact LPAP produces identical codes whether called directly or inside an autocast region.
         code_fp32 = exact_code(e_out, geometry)
         with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
             code_in_autocast = exact_code(e_out, geometry)
@@ -75,68 +60,42 @@ def test_resmlp_fp32_energy_matches_exact_lpap_codes():
         assert torch.equal(code_fp32.amplitudes, code_in_autocast.amplitudes)
 
 
-def test_cuda_bf16_compile_phase2_and_phase3b_smoke():
+def test_cuda_bf16_compile_train_smoke():
     torch._inductor.config.compile_threads = 1
     device = torch.device("cuda")
     model = _small_cuda_model()
     raw = torch.randint(0, 256, (64, 1, 8, 8), dtype=torch.uint8, generator=torch.Generator().manual_seed(0))
     dataset = ImageSet(raw, device)
-    pca = PCATeacher.fit(dataset.iter_train(32), model.rung_widths).to(device)
-    run_cfg = RunConfig(
-        steps=3,
-        budget_minutes=5.0,
-        log_every=1,
-        validate_every=3,
-        checkpoint_every=3,
-        upload_every=0,
-    )
-
-    p2_cfg = Phase2Config(
+    cfg = TrainConfig(
         batch_size=16,
         learning_rate=3e-4,
         warmup_steps=1,
         min_lr_ratio=0.1,
+        schedule="constant",
+        ema_decay=0.99,
         weight_decay=0.01,
         grad_clip=1.0,
+        enc_res_ce_weight=0.01,
         validation_batches=2,
         seed=0,
         compile=True,
         gallery_samples=4,
-        run=run_cfg,
+        run=RunConfig(
+            steps=3,
+            budget_minutes=5.0,
+            log_every=1,
+            validate_every=3,
+            checkpoint_every=3,
+            upload_every=0,
+        ),
     )
-    p2_task = Phase2Task(model, p2_cfg, dataset, pca, device=device)
+    task = LPAPTask(model, cfg, dataset, device=device)
     for _ in range(3):
-        m = p2_task.train_step()
+        m = task.train_step()
         assert math.isfinite(float(m["loss/total"]))
-    val2 = p2_task.validate()
-    assert math.isfinite(val2["rec/mean"])
-
-    # Release Phase 2 compiled graphs & inductor caches before compiling Phase 3b on tight-RAM hosts.
-    del p2_task
-    torch._dynamo.reset()
-    gc.collect()
-    torch.cuda.empty_cache()
-
-    p3b_cfg = Phase3bConfig(
-        batch_size=16,
-        learning_rate=3e-4,
-        warmup_steps=1,
-        min_lr_ratio=0.1,
-        weight_decay=0.01,
-        grad_clip=1.0,
-        validation_batches=2,
-        seed=0,
-        compile=True,
-        gallery_samples=4,
-        run=run_cfg,
-    )
-    p3b_task = Phase3bTask(model, p3b_cfg, dataset, from_scratch=True, device=device)
-    for _ in range(3):
-        m = p3b_task.train_step()
-        assert math.isfinite(float(m["loss/total"]))
-    val3b = p3b_task.validate()
-    assert math.isfinite(val3b["rec/mean"])
-    del p3b_task
+    val = task.validate()
+    assert math.isfinite(val["rec/mean"])
+    del task
     torch._dynamo.reset()
     gc.collect()
     torch.cuda.empty_cache()

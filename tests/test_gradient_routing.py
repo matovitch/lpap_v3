@@ -1,4 +1,4 @@
-"""Stage A tests for end-to-end gradient routing across Phases 2 and 3b."""
+"""Tests for end-to-end gradient routing, per-group clipping, and enc_res_ce_weight."""
 
 from __future__ import annotations
 
@@ -10,24 +10,19 @@ import torch
 from lpap.data import ImageSet
 from lpap.geometry import PairSpec
 from lpap.losses import signal_l2
-from lpap.pca import PCATeacher
 from lpap.resolver import ResolverConfig
 from lpap.runtime.config import ConfigError, ModelConfig, load
 from lpap.runtime.run import RunConfig
-from lpap.stages._common import clip_param_groups, lossy_tier_train_forward
-from lpap.stages.phase2 import Phase2Config, Phase2Task
-from lpap.stages.phase3b import Phase3bConfig, Phase3bTask
 from lpap.surrogate import SurrogateConfig
+from lpap.train import LPAPTask, TrainConfig, clip_param_groups, lossy_tier_forward
 
 
 def _tiny_model() -> ModelConfig:
     return ModelConfig(
         value_count=64,
-        rung_widths=(16, 32, 48, 64),
-        lifter_blocks=(2, 1, 1, 1),
+        energizer_blocks=2,
         restorer_blocks=(1, 1, 1),
         renderer_blocks=1,
-        energizer_blocks=2,
         resmlp_d_ff=128,
         surrogate=SurrogateConfig(),
         resolver=ResolverConfig(hidden_dim=16, layer_count=1, head_count=2),
@@ -58,92 +53,43 @@ def _has_zero_or_no_grad(module: torch.nn.Module) -> bool:
     return all(p.grad is None or p.grad.abs().sum().item() == 0 for p in module.parameters())
 
 
-def test_phase2_gradient_routing_isolates_resolver() -> None:
-    torch.manual_seed(0)
-    model = _tiny_model()
-    dataset = _tiny_dataset()
-    pca = PCATeacher.fit(dataset.iter_train(32), model.rung_widths)
-    signals = dataset.sample_train(8, torch.Generator().manual_seed(1))
-
-    cfg = Phase2Config(
-        batch_size=8,
-        learning_rate=1e-3,
-        warmup_steps=0,
-        min_lr_ratio=0.1,
-        weight_decay=0.0,
-        grad_clip=0.0,
-        validation_batches=1,
-        seed=0,
-        compile=False,
-        gallery_samples=4,
-        run=_tiny_run(),
-    )
-    task = Phase2Task(model, cfg, dataset, pca, device=torch.device("cpu"))
-    assert list(task.surrogates.parameters()) == []
-
-    # L_rec alone through lossy_tier_train_forward must NOT leak any gradient into resolvers.
-    residuals, targets = task.teacher.residuals_and_targets(signals)
-    prefixes = task.lifters(residuals)
-    spec = task.lossy_specs[0]
-    out = lossy_tier_train_forward(
-        prefixes[-1],
-        task.geometries[spec.name],
-        surrogate=task.surrogates[spec.name],
-        resolver=task.resolvers[spec.name],
-        run_resolver=task.resolvers[spec.name],
-        run_restorer=task.restorers[spec.name],
-        run_renderer=task.renderer,
-    )
-    signal_l2(out.recon, targets[0]).backward()
-
-    assert _has_nonzero_grad(task.lifters)
-    assert _has_nonzero_grad(task.restorers)
-    assert _has_nonzero_grad(task.renderer)
-    assert _has_zero_or_no_grad(task.resolvers)
-
-    # Full Phase 2 loss gives nonzero finite gradients to all 4 trainable module families.
-    task.optimizer.zero_grad(set_to_none=True)
-    loss_full, _ = task.compute_batch_loss(signals)
-    loss_full.backward()
-
-    for mod in (task.lifters, task.resolvers, task.restorers, task.renderer):
-        assert _has_nonzero_grad(mod)
-        assert all(torch.isfinite(p.grad).all() for p in mod.parameters() if p.grad is not None)
-
-
-def test_phase3b_gradient_routing_and_enc_res_ce() -> None:
+def test_gradient_routing_and_enc_res_ce() -> None:
     torch.manual_seed(1)
     model = _tiny_model()
     dataset = _tiny_dataset()
     signals = dataset.sample_train(8, torch.Generator().manual_seed(2))
 
-    cfg_base = Phase3bConfig(
+    cfg_base = TrainConfig(
         batch_size=8,
         learning_rate=1e-3,
         warmup_steps=0,
         min_lr_ratio=0.1,
+        schedule="constant",
+        ema_decay=0.0,
         weight_decay=0.0,
         grad_clip=0.0,
+        enc_res_ce_weight=0.0,
         validation_batches=1,
         seed=0,
         compile=False,
         gallery_samples=4,
         run=_tiny_run(),
-        enc_res_ce_weight=0.0,
     )
-    task_base = Phase3bTask(model, cfg_base, dataset, from_scratch=True, device=torch.device("cpu"))
-    task_enc = Phase3bTask(
+    task_base = LPAPTask(model, cfg_base, dataset, device=torch.device("cpu"))
+    assert list(task_base.surrogates.parameters()) == []
+
+    task_enc = LPAPTask(
         model,
-        Phase3bConfig(**{**cfg_base.__dict__, "enc_res_ce_weight": 0.01}),
+        TrainConfig(**{**cfg_base.__dict__, "enc_res_ce_weight": 0.01}),
         dataset,
-        phase3b_weights=copy.deepcopy(task_base.weights()),
+        init_weights=copy.deepcopy(task_base.weights()),
         device=torch.device("cpu"),
     )
 
-    # 1. L_rec alone must not touch resolvers.
+    # 1. L_rec alone must not leak any gradient into resolvers.
     energy = task_base.energizer(signals)
     spec = task_base.lossy_specs[0]
-    out = lossy_tier_train_forward(
+    out = lossy_tier_forward(
         energy,
         task_base.geometries[spec.name],
         surrogate=task_base.surrogates[spec.name],
@@ -158,11 +104,14 @@ def test_phase3b_gradient_routing_and_enc_res_ce() -> None:
     assert _has_nonzero_grad(task_base.renderer)
     assert _has_zero_or_no_grad(task_base.resolvers)
 
-    # 2. enc_res_ce_weight > 0 changes energizer grads without touching resolver/restorer/renderer grads.
+    # 2. Full loss trains all 4 trainable families; enc_res_ce_weight > 0 changes only energizer grads.
     task_base.optimizer.zero_grad(set_to_none=True)
     loss_base, m_base = task_base.compute_batch_loss(signals)
     loss_base.backward()
     assert "loss/enc_res_ce" not in m_base
+    for mod in (task_base.energizer, task_base.resolvers, task_base.restorers, task_base.renderer):
+        assert _has_nonzero_grad(mod)
+        assert all(torch.isfinite(p.grad).all() for p in mod.parameters() if p.grad is not None)
 
     loss_enc, m_enc = task_enc.compute_batch_loss(signals)
     loss_enc.backward()
@@ -204,12 +153,8 @@ def test_per_group_grad_clip_isolates_groups() -> None:
     assert float(metrics["grad_norm"]) == pytest.approx((0.1**2 + 10.0**2) ** 0.5)
 
 
-def test_removed_ce_loss_weight_rejected_and_large_enc_res_ce_warns() -> None:
-    with pytest.raises(ConfigError, match="ce_loss_weight"):
-        load(Phase3bConfig, "phase3b", overrides={"ce_loss_weight": 0.05})
-    with pytest.raises(ConfigError, match="ce_loss_weight"):
-        load(Phase2Config, "phase2", overrides={"ce_loss_weight": 0.05})
+def test_enc_res_ce_weight_validation() -> None:
     with pytest.raises(ConfigError, match="enc_res_ce_weight"):
-        load(Phase3bConfig, "phase3b", overrides={"enc_res_ce_weight": -0.001})
+        load(TrainConfig, "train", overrides={"enc_res_ce_weight": -0.001})
     with pytest.warns(UserWarning, match="enc_res_ce_weight"):
-        load(Phase3bConfig, "phase3b", overrides={"enc_res_ce_weight": 0.05})
+        load(TrainConfig, "train", overrides={"enc_res_ce_weight": 0.05})

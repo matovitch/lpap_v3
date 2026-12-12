@@ -1,1 +1,1 @@
-"""LPAP v3: progressive PCA-guided, layout-agnostic LPAP."""
+"""LPAP v3: layout-agnostic, end-to-end LPAP."""
