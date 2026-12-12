@@ -173,7 +173,7 @@ def test_dib_h_reg_weight_validation() -> None:
     with pytest.raises(ConfigError, match="dib_h_reg_weight"):
         load(TrainConfig, "train", overrides={"dib_h_reg_weight": -0.001})
     with pytest.warns(UserWarning, match="dib_h_reg_weight"):
-        load(TrainConfig, "train", overrides={"dib_h_reg_weight": 0.2})
+        load(TrainConfig, "train", overrides={"dib_h_reg_weight": 6.0})
 
 
 def test_dib_h_reg_pulls_energizer_only() -> None:

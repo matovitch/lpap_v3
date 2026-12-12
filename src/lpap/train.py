@@ -60,10 +60,10 @@ class TrainConfig:
             )
         if self.dib_h_reg_weight < 0.0:
             raise ConfigError(f"train.dib_h_reg_weight: expected non-negative float, got {self.dib_h_reg_weight!r}")
-        if self.dib_h_reg_weight > 0.1:
+        if self.dib_h_reg_weight > 5.0:
             warnings.warn(
-                f"train.dib_h_reg_weight={self.dib_h_reg_weight!r} is large (> 0.1): "
-                "soft H(dib) mean-pull can dominate reconstruction and distort the energizer.",
+                f"train.dib_h_reg_weight={self.dib_h_reg_weight!r} is large (> 5.0): "
+                "soft H(dib) mean-pull can drown reconstruction even after H gaps shrink.",
                 UserWarning,
                 stacklevel=2,
             )
