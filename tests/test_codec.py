@@ -7,7 +7,7 @@ import torch
 
 from lpap.codec import decoded_energy, frontend, resolver_through
 from lpap.geometry import PairGeometry, PairSpec
-from lpap.losses import dib_entropy_bits, probe_ce
+from lpap.losses import dib_entropy_bits, probe_ce, soft_dib_entropy_bits
 from lpap.lpap import ExactCode, exact_code
 from lpap.resolver import (
     PerLaneProbeHead,
@@ -138,6 +138,33 @@ def test_dib_entropy_bits_bounds() -> None:
     unif_code = ExactCode(amplitudes=dummy, dibs=uniform, probes=zeros, sources=zeros, local_classes=zeros)
     assert float(dib_entropy_bits(const_code, k_max=8)) == pytest.approx(0.0, abs=1e-6)
     assert float(dib_entropy_bits(unif_code, k_max=8)) == pytest.approx(3.0, abs=1e-5)
+
+
+def test_soft_dib_entropy_bits_matches_hard_one_hot_and_grads() -> None:
+    k_max, probe_count = 4, 2
+    # Peaked non-uniform: all mass on dib=0 → H≈0 and matches hard histogram.
+    dibs = torch.zeros((2, 4), dtype=torch.long)
+    probes = torch.zeros_like(dibs)
+    local = dibs * probe_count + probes
+    logits = torch.full((*local.shape, k_max * probe_count), -50.0)
+    logits.scatter_(-1, local.unsqueeze(-1), 0.0)
+    hard = ExactCode(
+        amplitudes=torch.zeros_like(dibs, dtype=torch.float32),
+        dibs=dibs,
+        probes=probes,
+        sources=dibs,
+        local_classes=local,
+    )
+    assert float(soft_dib_entropy_bits(logits, k_max, probe_count)) == pytest.approx(
+        float(dib_entropy_bits(hard, k_max)), abs=1e-5
+    )
+
+    # Soft non-uniform mass so ∂H/∂logits is nonzero (uniform H is a critical point).
+    soft_logits = torch.randn(2, 4, k_max * probe_count, requires_grad=True)
+    soft_h = soft_dib_entropy_bits(soft_logits, k_max, probe_count)
+    soft_h.backward()
+    assert soft_logits.grad is not None and torch.isfinite(soft_logits.grad).all()
+    assert soft_logits.grad.abs().sum().item() > 0.0
 
 
 def test_log_evict_prob_accuracy_and_tail_gradients() -> None:

@@ -40,3 +40,19 @@ def dib_entropy_bits(code: ExactCode, k_max: int) -> torch.Tensor:
     counts = torch.bincount(code.dibs.detach().flatten(), minlength=k_max).float()
     share = counts / counts.sum().clamp_min(WEIGHT_EPS)
     return -(share * share.clamp_min(WEIGHT_EPS).log2()).sum()
+
+
+def soft_dib_entropy_bits(
+    class_logits: Float[torch.Tensor, "batch c classes"],
+    k_max: int,
+    probe_count: int,
+) -> torch.Tensor:
+    """Differentiable ``H(dib)`` from SoftLPAP class log-probs (``0 .. log2(k_max)``).
+
+    Softmaxes over local classes, marginalizes probes into a soft dib distribution
+    per bucket, then averages over the batch to match ``dib_entropy_bits``.
+    """
+    soft = torch.softmax(class_logits.float(), dim=-1)
+    soft_dib = soft.unflatten(-1, (k_max, probe_count)).sum(-1)
+    share = soft_dib.flatten(0, 1).mean(0)
+    return -(share * share.clamp_min(WEIGHT_EPS).log2()).sum()

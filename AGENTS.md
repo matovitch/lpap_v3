@@ -11,7 +11,7 @@
 ## Training overview
 
 Single-stage end-to-end training (`lpap.train.train`):
-- Trains `energizer + resolvers + restorers + renderer` jointly on raw signal L2 across all compression pairs (`c128_k16`, `c256_k24`, `c512_k32`, `lossless`) using parameter-free `SoftLPAPSurrogate` for LPAP STE and Reverse-Cascade Bayesian `Resolver` (trained via unweighted L0 `probe_ce` on detached inputs, plus optional `enc_res_ce_weight` feedback into `energizer`).
+- Trains `energizer + resolvers + restorers + renderer` jointly on raw signal L2 across all compression pairs (`c128_k16`, `c256_k24`, `c512_k32`, `lossless`) with equal MSE weights, using parameter-free `SoftLPAPSurrogate` for LPAP STE and Reverse-Cascade Bayesian `Resolver` (trained via unweighted L0 `probe_ce` on detached inputs, plus optional `enc_res_ce_weight` feedback into `energizer` and optional `dib_h_reg_weight` soft-\(H(\mathrm{dib})\) pull toward the cross-pair mean).
 - Run identity lives in `train.toml` `[run].name` (molab reads it; `train(run=...)` overrides when passed).
 - Scratch runs initialize `energizer` and `renderer` via matched orthogonal projections (`tie_orthogonal_init`).
 - Continuation / WSD cooldown runs pass `source=<run_name>` (and `load_optimizer=True` to preserve AdamW moments and EMA from `last.pt`).

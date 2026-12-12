@@ -73,6 +73,7 @@ def _tiny_train_config() -> TrainConfig:
         weight_decay=0.0,
         grad_clip=1.0,
         enc_res_ce_weight=0.01,
+        dib_h_reg_weight=0.0,
         validation_batches=1,
         seed=0,
         compile=False,

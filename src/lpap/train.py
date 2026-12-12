@@ -16,7 +16,7 @@ from lpap.codec import decoded_energy, frontend, resolver_through
 from lpap.data import ImageSet, ensure_images, load_images
 from lpap.gallery import grid, signal_tiles, write_png
 from lpap.geometry import PairGeometry
-from lpap.losses import accuracies, dib_entropy_bits, normalized_entropy, probe_ce, signal_l2
+from lpap.losses import accuracies, dib_entropy_bits, normalized_entropy, probe_ce, signal_l2, soft_dib_entropy_bits
 from lpap.lpap import ExactCode, exact_code
 from lpap.resmlp import ResMLP, tie_orthogonal_init
 from lpap.resolver import Resolver
@@ -40,6 +40,7 @@ class TrainConfig:
     weight_decay: float
     grad_clip: float
     enc_res_ce_weight: float
+    dib_h_reg_weight: float
     validation_batches: int
     seed: int
     compile: bool
@@ -57,6 +58,15 @@ class TrainConfig:
                 UserWarning,
                 stacklevel=2,
             )
+        if self.dib_h_reg_weight < 0.0:
+            raise ConfigError(f"train.dib_h_reg_weight: expected non-negative float, got {self.dib_h_reg_weight!r}")
+        if self.dib_h_reg_weight > 0.1:
+            warnings.warn(
+                f"train.dib_h_reg_weight={self.dib_h_reg_weight!r} is large (> 0.1): "
+                "soft H(dib) mean-pull can dominate reconstruction and distort the energizer.",
+                UserWarning,
+                stacklevel=2,
+            )
         if self.schedule not in VALID_SCHEDULES:
             raise ConfigError(f"train.schedule: expected one of {VALID_SCHEDULES}, got {self.schedule!r}")
         if not (0.0 <= self.ema_decay < 1.0):
@@ -68,6 +78,7 @@ class TierTrainOutputs:
     recon: torch.Tensor
     code: ExactCode
     surr_logits: torch.Tensor
+    soft_dib_bits: torch.Tensor
     res_logits_det: torch.Tensor
     res_logits_through: torch.Tensor
 
@@ -131,6 +142,7 @@ def lossy_tier_forward(
     tokens = geometry.fold(energy)
     code = exact_code(energy, geometry)
     s_logits = surrogate(tokens)
+    soft_h = soft_dib_entropy_bits(s_logits, geometry.k_max, geometry.probe_count)
     inputs = frontend(tokens, code, geometry, s_logits)
     p_logits_through = resolver_through(resolver, inputs)
     dec_e = decoded_energy(inputs, p_logits_through, geometry)
@@ -140,6 +152,7 @@ def lossy_tier_forward(
         recon=recon,
         code=code,
         surr_logits=s_logits.detach(),
+        soft_dib_bits=soft_h,
         res_logits_det=p_logits_det,
         res_logits_through=p_logits_through,
     )
@@ -239,7 +252,7 @@ def _extract_task_field(payload: dict[str, Any], key: str) -> dict[str, Any] | N
 
 
 class LPAPTask:
-    """End-to-end raw signal L2 training on all pairs (equal ``1 / len(pairs)`` weights)."""
+    """End-to-end raw signal L2 training on all pairs (equal MSE) plus optional soft H(dib) mean pull."""
 
     best_metric = "rec/mean"
 
@@ -344,15 +357,17 @@ class LPAPTask:
         }
 
         rec_losses: list[torch.Tensor] = []
+        soft_hs: list[torch.Tensor] = []
         enc_res_ces: list[torch.Tensor] = []
         res_ce_total = signals.new_zeros((), dtype=torch.float32)
 
         with _autocast(self.device):
             for spec in self.lossy_specs:
                 name = spec.name
+                geom = self.geometries[name]
                 out = lossy_tier_forward(
                     energy,
-                    self.geometries[name],
+                    geom,
                     surrogate=self.surrogates[name],
                     resolver=self.resolvers[name],
                     run_resolver=self._run_resolvers[name],
@@ -363,6 +378,10 @@ class LPAPTask:
                 mse = signal_l2(out.recon, signals)
                 rec_losses.append(mse)
                 metrics[f"rec/{name}"] = mse.detach()
+
+                soft_hs.append(out.soft_dib_bits)
+                metrics[f"dib_bits/{name}"] = dib_entropy_bits(out.code, spec.k_max)
+                metrics[f"soft_dib_bits/{name}"] = out.soft_dib_bits.detach()
 
                 r_ce = probe_ce(out.res_logits_det, out.code)
                 res_ce_total = res_ce_total + r_ce
@@ -394,6 +413,18 @@ class LPAPTask:
                 metrics["loss/enc_res_ce"] = enc_res_ce.detach()
                 metrics["loss/enc_res_ce_weighted"] = enc_ce_w_det
                 metrics["loss/enc_res_ce_share"] = enc_ce_w_det / (rec_mean.detach() + enc_ce_w_det).clamp_min(1e-12)
+
+            if self.config.dib_h_reg_weight > 0.0 and soft_hs:
+                h_stack = torch.stack(soft_hs)
+                h_mean = h_stack.mean()
+                dib_h_reg = (h_stack - h_mean).square().sum()
+                dib_h_reg_weighted = self.config.dib_h_reg_weight * dib_h_reg
+                total = total + dib_h_reg_weighted
+                dib_h_w_det = dib_h_reg_weighted.detach()
+                metrics["loss/dib_h_reg"] = dib_h_reg.detach()
+                metrics["loss/dib_h_reg_weighted"] = dib_h_w_det
+                metrics["loss/dib_h_reg_share"] = dib_h_w_det / (rec_mean.detach() + dib_h_w_det).clamp_min(1e-12)
+                metrics["dib_bits/soft_mean"] = h_mean.detach()
 
         metrics["loss/total"] = total.detach()
         metrics["loss/rec"] = rec_mean.detach()
