@@ -1,0 +1,1474 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>SoftLPAPSurrogate — Parameter-Free Differentiable LPAP</title>
+<style>
+  :root {
+    --bg: #0f1218;
+    --surface: #171c26;
+    --surface-2: #1f2634;
+    --border: #2c364a;
+    --text: #e6ecf5;
+    --muted: #93a1b8;
+    --accent: #58a6ff;
+    --teal: #2dd4bf;
+    --amber: #f59e0b;
+    --coral: #fb7185;
+    --purple: #a78bfa;
+    --green: #4ade80;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    line-height: 1.55;
+    font-size: 14px;
+  }
+
+  header {
+    position: sticky;
+    top: 0;
+    z-index: 50;
+    background: rgba(15, 18, 24, 0.92);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+    padding: 12px 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .brand h1 {
+    font-size: 16px;
+    margin: 0;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+  .pill {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: rgba(45, 212, 191, 0.14);
+    color: var(--teal);
+    border: 1px solid rgba(45, 212, 191, 0.35);
+  }
+  .pill.accent {
+    background: rgba(88, 166, 255, 0.14);
+    color: var(--accent);
+    border-color: rgba(88, 166, 255, 0.35);
+  }
+  .pill.amber {
+    background: rgba(245, 158, 11, 0.14);
+    color: var(--amber);
+    border-color: rgba(245, 158, 11, 0.35);
+  }
+  .pill.purple {
+    background: rgba(167, 139, 250, 0.14);
+    color: var(--purple);
+    border-color: rgba(167, 139, 250, 0.35);
+  }
+  nav {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  nav a {
+    color: var(--muted);
+    text-decoration: none;
+    font-size: 12px;
+    padding: 5px 10px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    transition: all 0.15s;
+  }
+  nav a:hover {
+    color: var(--text);
+    background: var(--surface);
+    border-color: var(--border);
+  }
+
+  main {
+    max-width: 1180px;
+    margin: 0 auto;
+    padding: 24px 24px 68px;
+    display: flex;
+    flex-direction: column;
+    gap: 26px;
+  }
+
+  .hero {
+    background: linear-gradient(135deg, rgba(45, 212, 191, 0.08), rgba(88, 166, 255, 0.06) 55%, rgba(167, 139, 250, 0.06));
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 24px 26px;
+  }
+  .hero h2 {
+    margin: 0 0 8px;
+    font-size: 22px;
+    letter-spacing: -0.02em;
+  }
+  .hero p {
+    margin: 0 0 16px;
+    color: var(--muted);
+    max-width: 860px;
+    font-size: 14.5px;
+  }
+  .hero strong { color: var(--text); }
+
+  .kpi-row {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 12px;
+  }
+  .kpi {
+    background: rgba(18, 22, 31, 0.85);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+  }
+  .kpi .k-label {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+  }
+  .kpi .k-val {
+    font-family: var(--mono);
+    font-size: 19px;
+    font-weight: 700;
+    margin-top: 3px;
+  }
+  .kpi .k-sub {
+    font-size: 11.5px;
+    color: var(--muted);
+    margin-top: 2px;
+  }
+
+  section {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 22px 24px;
+  }
+  .sec-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 16px;
+  }
+  .sec-head h2 {
+    margin: 0;
+    font-size: 17px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .sec-num {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--teal);
+    background: rgba(45, 212, 191, 0.12);
+    border: 1px solid rgba(45, 212, 191, 0.3);
+    padding: 2px 7px;
+    border-radius: 6px;
+  }
+  .sec-sub {
+    color: var(--muted);
+    font-size: 13px;
+    margin: 4px 0 0;
+  }
+
+  .svg-wrap {
+    width: 100%;
+    overflow-x: auto;
+    background: #12161f;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px;
+  }
+  svg { display: block; margin: 0 auto; }
+
+  .grid-2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 18px;
+    align-items: start;
+  }
+  .grid-2-wide {
+    display: grid;
+    grid-template-columns: 1.25fr 1fr;
+    gap: 18px;
+    align-items: start;
+  }
+  @media (max-width: 900px) {
+    .grid-2, .grid-2-wide { grid-template-columns: 1fr; }
+  }
+
+  .card {
+    background: #12161f;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px;
+  }
+  .card h3 {
+    margin: 0 0 10px;
+    font-size: 14px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .card h3 .pill { margin-left: auto; }
+
+  .eq-box {
+    font-family: var(--mono);
+    font-size: 12.2px;
+    line-height: 1.75;
+    background: #0d1017;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 14px;
+    overflow-x: auto;
+    color: #dbe6f7;
+  }
+  .eq-box .cm { color: #6e7e98; }
+  .eq-box .hl-t { color: var(--teal); font-weight: 600; }
+  .eq-box .hl-a { color: var(--accent); font-weight: 600; }
+  .eq-box .hl-w { color: var(--amber); font-weight: 600; }
+  .eq-box .hl-c { color: var(--coral); font-weight: 600; }
+  .eq-box .hl-p { color: var(--purple); font-weight: 600; }
+  .eq-box .hl-g { color: var(--green); font-weight: 600; }
+
+  table.spec {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+  }
+  table.spec th, table.spec td {
+    text-align: left;
+    padding: 9px 11px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+  table.spec th {
+    color: var(--muted);
+    font-size: 11.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    background: #12161f;
+  }
+  table.spec tr:last-child td { border-bottom: none; }
+  code {
+    font-family: var(--mono);
+    font-size: 12px;
+    background: rgba(88, 166, 255, 0.09);
+    border: 1px solid rgba(88, 166, 255, 0.2);
+    padding: 1px 5px;
+    border-radius: 4px;
+    color: #cde3ff;
+  }
+
+  .callout {
+    border-left: 3px solid var(--teal);
+    background: rgba(45, 212, 191, 0.07);
+    border-radius: 0 8px 8px 0;
+    padding: 12px 14px;
+    font-size: 13px;
+    margin-top: 14px;
+  }
+  .callout.amber {
+    border-left-color: var(--amber);
+    background: rgba(245, 158, 11, 0.08);
+  }
+  .callout.accent {
+    border-left-color: var(--accent);
+    background: rgba(88, 166, 255, 0.08);
+  }
+  .callout strong { color: var(--text); }
+
+  /* Interactive simulator styles */
+  .sim-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 14px;
+    background: #12161f;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 16px;
+    margin-bottom: 14px;
+  }
+  .ctrl-group {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12.5px;
+  }
+  .ctrl-group label { color: var(--muted); white-space: nowrap; }
+  .ctrl-val {
+    font-family: var(--mono);
+    font-size: 12.5px;
+    color: var(--teal);
+    min-width: 44px;
+  }
+  button.btn {
+    background: var(--surface-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 6px 11px;
+    font-size: 12px;
+    font-family: var(--sans);
+    cursor: pointer;
+    transition: all 0.15s;
+  }
+  button.btn:hover { border-color: var(--accent); background: #263145; }
+  button.btn.active {
+    background: rgba(45, 212, 191, 0.16);
+    border-color: var(--teal);
+    color: var(--teal);
+  }
+  input[type="range"] {
+    accent-color: var(--teal);
+    cursor: pointer;
+  }
+
+  .bucket-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 10px;
+    padding-bottom: 4px;
+  }
+  .bucket-card {
+    background: #12161f;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .bucket-card.match { border-color: rgba(74, 222, 128, 0.45); }
+  .bucket-card.soft-split { border-color: rgba(245, 158, 11, 0.55); }
+  .b-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 700;
+  }
+  .b-badge {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    padding: 1px 6px;
+    border-radius: 5px;
+    background: rgba(88, 166, 255, 0.14);
+    color: var(--accent);
+  }
+  .b-stat {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    display: flex;
+    justify-content: space-between;
+  }
+  .bar-track {
+    height: 6px;
+    background: #1d2433;
+    border-radius: 4px;
+    overflow: hidden;
+  }
+  .bar-fill {
+    height: 100%;
+    border-radius: 4px;
+    transition: width 0.2s;
+  }
+
+  .hm-table {
+    width: 100%;
+    border-collapse: separate;
+    border-spacing: 2px;
+    font-family: var(--mono);
+    font-size: 10px;
+  }
+  .hm-table th {
+    color: var(--muted);
+    font-weight: 500;
+    text-align: center;
+    padding: 1px;
+  }
+  .hm-table td {
+    text-align: center;
+    padding: 3px 2px;
+    border-radius: 4px;
+    color: #e6ecf5;
+    border: 1px solid transparent;
+  }
+  .hm-table td.exact-win {
+    border: 1.5px solid var(--green);
+    box-shadow: 0 0 0 1px rgba(74, 222, 128, 0.25) inset;
+  }
+
+  .work-strip {
+    display: flex;
+    gap: 4px;
+    margin-top: 2px;
+  }
+  .work-slot {
+    flex: 1;
+    background: #0d1017;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 3px 4px;
+    font-family: var(--mono);
+    font-size: 10px;
+    text-align: center;
+  }
+  .sim-footer {
+    margin-top: 10px;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+  .legend span { display: inline-flex; align-items: center; gap: 5px; }
+  .dot {
+    width: 9px; height: 9px; border-radius: 3px; display: inline-block;
+  }
+  footer {
+    text-align: center;
+    color: var(--muted);
+    font-size: 12px;
+    padding: 12px;
+    border-top: 1px solid var(--border);
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <h1>SoftLPAPSurrogate</h1>
+    <span class="pill">0 learnable params</span>
+    <span class="pill accent">fp32 exact-relaxation</span>
+    <span class="pill amber">τ = 0.05 · grad_scale = 0.2</span>
+  </div>
+  <nav>
+    <a href="#overview">1. Motivation</a>
+    <a href="#algorithm">2. Soft Roll Step</a>
+    <a href="#simulator">3. Interactive Cascade</a>
+    <a href="#triangular">4. Triangular DIBs</a>
+    <a href="#gradients">5. STE &amp; grad_scale</a>
+    <a href="#results">6. Results</a>
+  </nav>
+</header>
+
+<main>
+  <!-- HERO -->
+  <div class="hero" id="overview">
+    <h2>Differentiable Robin-Hood Hashing Without a Single Learned Parameter</h2>
+    <p>
+      Exact LPAP (<code>lpap_tokens_torch</code> / <code>lpap_triton</code>) is a deterministic, piecewise-constant
+      <strong>k<sub>max</sub>-step Robin-Hood hashing cascade</strong>: its forward selections are exact, so its true derivative
+      with respect to the energy <code>e</code> is zero almost everywhere. Instead of training a 15M-parameter Transformer
+      to approximate this discrete algorithm, <strong><code>SoftLPAPSurrogate</code></strong> directly relaxes the algorithm's
+      two discrete gates — <em>probe argmax</em> and <em>incumbent swap</em> — with temperature-<code>τ</code>
+      <code>softmax</code> and <code>sigmoid</code> in <code>fp32</code>.
+    </p>
+    <div class="kpi-row">
+      <div class="kpi">
+        <div class="k-label">Parameters</div>
+        <div class="k-val" style="color: var(--teal);">0</div>
+        <div class="k-sub">Replaces ~15M+ Transformer surrogates</div>
+      </div>
+      <div class="kpi">
+        <div class="k-label">Auxiliary Loss</div>
+        <div class="k-val" style="color: var(--green);">None</div>
+        <div class="k-sub">No <code>surr_ce</code>, zero distribution lag</div>
+      </div>
+      <div class="kpi">
+        <div class="k-label">Weighted Agreement</div>
+        <div class="k-val" style="color: var(--accent);">99.3–99.5%</div>
+        <div class="k-sub"><code>surr_wacc</code> across c128 / c256 / c512</div>
+      </div>
+      <div class="kpi">
+        <div class="k-label">Precision &amp; Scale</div>
+        <div class="k-val" style="color: var(--amber);">fp32 · RMS</div>
+        <div class="k-sub">Scale-invariant; <code>grad_scale = 0.2</code></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- SECTION 1: EXACT vs SOFT -->
+  <section id="algorithm">
+    <div class="sec-head">
+      <div>
+        <h2><span class="sec-num">01</span> Exact LPAP vs. SoftLPAP: One-to-One Relaxation</h2>
+        <p class="sec-sub">
+          Folded energy tokens <code>T ∈ ℝ^{B × C × P}</code> sit on a circular ring of <code>C</code> buckets, each owning <code>P = N / C</code> probes.
+          Every roll advances remaining work lanes by <code>+1</code> bucket around the ring (increasing their Distance-from-Initial-Bucket, <code>DIB</code>, by <code>+1</code>).
+        </p>
+      </div>
+    </div>
+
+    <!-- Ring & Roll SVG -->
+    <div class="svg-wrap" style="margin-bottom: 18px;">
+      <svg viewBox="0 0 1040 315" width="100%" style="max-width: 1040px;" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <marker id="arr-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#2dd4bf"/>
+          </marker>
+          <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#f59e0b"/>
+          </marker>
+          <marker id="arr-accent" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#58a6ff"/>
+          </marker>
+          <marker id="arr-coral" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#fb7185"/>
+          </marker>
+        </defs>
+
+        <!-- Title labels -->
+        <text x="20" y="24" fill="#93a1b8" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">ONE BRANCHLESS ROLL STEP  r → r + 1   (width grows 1 → k_max)</text>
+
+        <!-- Step A: Circular Shift -->
+        <rect x="20" y="42" width="215" height="250" rx="10" fill="#171c26" stroke="#2c364a"/>
+        <text x="34" y="65" fill="#58a6ff" font-family="ui-monospace, monospace" font-size="12" font-weight="700">1. Circular Shift (+1)</text>
+        <text x="34" y="83" fill="#93a1b8" font-family="sans-serif" font-size="11">work_lane rolls clockwise:</text>
+        <text x="34" y="98" fill="#cde3ff" font-family="ui-monospace, monospace" font-size="11">lane[b] ← work[b - 1]</text>
+
+        <!-- Mini ring visual inside box 1 -->
+        <rect x="38" y="114" width="46" height="32" rx="6" fill="#1f2634" stroke="#3c4b66"/>
+        <text x="61" y="134" text-anchor="middle" fill="#93a1b8" font-family="ui-monospace, monospace" font-size="11">b−1</text>
+        <line x1="88" y1="130" x2="112" y2="130" stroke="#58a6ff" stroke-width="2" marker-end="url(#arr-accent)"/>
+        <rect x="118" y="114" width="46" height="32" rx="6" fill="rgba(88,166,255,0.16)" stroke="#58a6ff" stroke-width="1.5"/>
+        <text x="141" y="134" text-anchor="middle" fill="#e6ecf5" font-family="ui-monospace, monospace" font-size="11" font-weight="700">b</text>
+        <line x1="168" y1="130" x2="192" y2="130" stroke="#58a6ff" stroke-width="1.5" stroke-dasharray="3 3" marker-end="url(#arr-accent)"/>
+        <text x="205" y="134" text-anchor="middle" fill="#6e7e98" font-family="ui-monospace, monospace" font-size="11">…</text>
+
+        <text x="34" y="172" fill="#93a1b8" font-family="sans-serif" font-size="11">Carries P slots per lane:</text>
+        <rect x="34" y="182" width="186" height="94" rx="6" fill="#0d1017" stroke="#2c364a"/>
+        <text x="44" y="201" fill="#2dd4bf" font-family="ui-monospace, monospace" font-size="11">lane_mag   (B, C, P)</text>
+        <text x="44" y="220" fill="#a78bfa" font-family="ui-monospace, monospace" font-size="11">lane_valid (B, C, P)</text>
+        <text x="44" y="239" fill="#f59e0b" font-family="ui-monospace, monospace" font-size="11">lane_dist  (B, C, P, r, P)</text>
+        <text x="44" y="261" fill="#6e7e98" font-family="sans-serif" font-size="10.5">All travelling items stepped +1 bucket</text>
+
+        <!-- Arrow 1->2 -->
+        <line x1="235" y1="167" x2="262" y2="167" stroke="#58a6ff" stroke-width="2" marker-end="url(#arr-accent)"/>
+
+        <!-- Step B: Soft Candidate Pick -->
+        <rect x="268" y="42" width="232" height="250" rx="10" fill="#171c26" stroke="#2c364a"/>
+        <text x="282" y="65" fill="#2dd4bf" font-family="ui-monospace, monospace" font-size="12" font-weight="700">2. Soft Probe Argmax</text>
+        <text x="282" y="83" fill="#93a1b8" font-family="sans-serif" font-size="11">Masked softmax over P lane slots:</text>
+
+        <rect x="282" y="96" width="204" height="72" rx="6" fill="#0d1017" stroke="#2c364a"/>
+        <text x="292" y="115" fill="#e6ecf5" font-family="ui-monospace, monospace" font-size="11">e = softmax(lane_mag / τ) · v</text>
+        <text x="292" y="135" fill="#2dd4bf" font-family="ui-monospace, monospace" font-size="11">slot_w = e / max(Σ e, 1e-8)</text>
+        <text x="292" y="155" fill="#93a1b8" font-family="ui-monospace, monospace" font-size="10.5">cand = Σ_s slot_w[s] · lane[s]</text>
+
+        <!-- Mini slot weights bars -->
+        <text x="282" y="191" fill="#93a1b8" font-family="sans-serif" font-size="11">Expected challenger formed:</text>
+        <rect x="282" y="200" width="204" height="76" rx="6" fill="#12161f" stroke="#2c364a"/>
+        <text x="294" y="220" fill="#2dd4bf" font-family="ui-monospace, monospace" font-size="11">cand_mag   (B, C)</text>
+        <text x="294" y="239" fill="#a78bfa" font-family="ui-monospace, monospace" font-size="11">cand_valid (B, C)</text>
+        <text x="294" y="258" fill="#f59e0b" font-family="ui-monospace, monospace" font-size="11">cand_dist  (B, C, r, P)</text>
+
+        <!-- Arrow 2->3 -->
+        <line x1="500" y1="167" x2="527" y2="167" stroke="#2dd4bf" stroke-width="2" marker-end="url(#arr-teal)"/>
+
+        <!-- Step C: Robin-Hood Duel -->
+        <rect x="533" y="42" width="218" height="250" rx="10" fill="#171c26" stroke="#f59e0b" stroke-opacity="0.65"/>
+        <text x="547" y="65" fill="#f59e0b" font-family="ui-monospace, monospace" font-size="12" font-weight="700">3. Soft Robin-Hood Duel</text>
+        <text x="547" y="83" fill="#93a1b8" font-family="sans-serif" font-size="11">Challenger vs. Bucket Incumbent:</text>
+
+        <rect x="547" y="98" width="190" height="44" rx="7" fill="rgba(245,158,11,0.12)" stroke="#f59e0b"/>
+        <text x="642" y="117" text-anchor="middle" fill="#fde68a" font-family="ui-monospace, monospace" font-size="11" font-weight="700">p_swap = σ((cand − bkt)/τ)</text>
+        <text x="642" y="133" text-anchor="middle" fill="#f59e0b" font-family="ui-monospace, monospace" font-size="10.5">× cand_valid</text>
+
+        <rect x="547" y="156" width="190" height="48" rx="7" fill="#0d1017" stroke="#2c364a"/>
+        <text x="557" y="176" fill="#4ade80" font-family="ui-monospace, monospace" font-size="11">p_keep = 1 − p_swap</text>
+        <text x="557" y="194" fill="#fb7185" font-family="ui-monospace, monospace" font-size="11">sw[s]  = p_swap · slot_w[s]</text>
+
+        <text x="547" y="226" fill="#93a1b8" font-family="sans-serif" font-size="11">Incumbent &amp; challenger swap</text>
+        <text x="547" y="242" fill="#93a1b8" font-family="sans-serif" font-size="11">proportionally — zero branches,</text>
+        <text x="547" y="258" fill="#93a1b8" font-family="sans-serif" font-size="11">exact probability conservation.</text>
+
+        <!-- Arrows 3->4 (split top bucket, bottom lane) -->
+        <line x1="751" y1="118" x2="782" y2="102" stroke="#4ade80" stroke-width="2" marker-end="url(#arr-teal)"/>
+        <line x1="751" y1="210" x2="782" y2="225" stroke="#fb7185" stroke-width="2" marker-end="url(#arr-coral)"/>
+
+        <!-- Step D: Bucket Update (top) -->
+        <rect x="788" y="42" width="232" height="118" rx="10" fill="#171c26" stroke="#2dd4bf" stroke-opacity="0.6"/>
+        <text x="802" y="64" fill="#2dd4bf" font-family="ui-monospace, monospace" font-size="12" font-weight="700">4a. New Bucket (width r+1)</text>
+        <text x="802" y="84" fill="#e6ecf5" font-family="ui-monospace, monospace" font-size="10.8">bkt' = p_keep·bkt + p_swap·cand</text>
+        <text x="802" y="105" fill="#93a1b8" font-family="ui-monospace, monospace" font-size="10.3">dist: [p_keep·bkt_d, 0]</text>
+        <text x="802" y="122" fill="#2dd4bf" font-family="ui-monospace, monospace" font-size="10.3">    + [0, p_swap·cand_d]</text>
+        <text x="802" y="145" fill="#6e7e98" font-family="sans-serif" font-size="10.5">Incoming challenger shifted DIB +1</text>
+
+        <!-- Step D: Lane Eviction Update (bottom) -->
+        <rect x="788" y="174" width="232" height="118" rx="10" fill="#171c26" stroke="#fb7185" stroke-opacity="0.6"/>
+        <text x="802" y="196" fill="#fb7185" font-family="ui-monospace, monospace" font-size="12" font-weight="700">4b. New Lane (width r+1)</text>
+        <text x="802" y="216" fill="#e6ecf5" font-family="ui-monospace, monospace" font-size="10.8">lane'[s] = stay·lane[s] + sw·bkt</text>
+        <text x="802" y="237" fill="#fb7185" font-family="ui-monospace, monospace" font-size="10.3">dist: [0, stay·lane_d]</text>
+        <text x="802" y="254" fill="#93a1b8" font-family="ui-monospace, monospace" font-size="10.3">    + [sw·bkt_d, 0]</text>
+        <text x="802" y="277" fill="#6e7e98" font-family="sans-serif" font-size="10.5">Evicted incumbent keeps DIB 0..r−1</text>
+      </svg>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <h3>Step-by-Step Comparison <span class="pill accent">src/lpap/surrogate.py</span></h3>
+        <table class="spec">
+          <thead>
+            <tr><th>Stage</th><th>Exact LPAP (<code>lpap.py</code>)</th><th>SoftLPAP (<code>surrogate.py</code>)</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Input scale</strong></td>
+              <td>Raw <code>|T[b, p]|</code> (scale-invariant)</td>
+              <td><code>mag = √(T² + 10⁻¹⁰) / rms(T)</code> so <code>τ</code> is scale-invariant &amp; smooth at 0</td>
+            </tr>
+            <tr>
+              <td><strong>Roll 0 init</strong></td>
+              <td>Hard <code>argmax_p |T[b,p]|</code> fills bucket at <code>d=0</code>; other <code>P-1</code> slots remain valid</td>
+              <td><code>w₀ = softmax(mag/τ)</code>; <code>bucket_dist = w₀</code> (width 1); <code>work_valid = 1 − w₀</code>; <code>work_dist = I_P</code></td>
+            </tr>
+            <tr>
+              <td><strong>Probe pick</strong></td>
+              <td><code>argmax_s (valid ? |lane[s]| : -1)</code></td>
+              <td>Masked softmax <code>slot_w ∝ softmax(lane_mag/τ) · lane_valid</code></td>
+            </tr>
+            <tr>
+              <td><strong>Bucket duel</strong></td>
+              <td>Hard indicator <code>1[|cand| ≥ |bkt|]</code></td>
+              <td><code>p_swap = σ((cand_mag − bucket_mag)/τ) · cand_valid</code></td>
+            </tr>
+            <tr>
+              <td><strong>Eviction</strong></td>
+              <td>Displaced incumbent swaps into winning slot <code>s*</code></td>
+              <td>Each slot <code>s</code> absorbs incumbent with weight <code>sw[s] = p_swap · slot_w[s]</code></td>
+            </tr>
+            <tr>
+              <td><strong>Output</strong></td>
+              <td>Exact integer class <code>c* = d*·P + p*</code></td>
+              <td><code>log(clamp(bucket_dist.flatten(-2), 1e-7))</code> of shape <code>(B, C, k_max·P)</code></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <h3>Exact Equations (Roll 0 &amp; Roll <code>r</code>)</h3>
+        <div class="eq-box">
+<span class="cm">// 0. Scale-invariant fp32 magnitude (smooth at T = 0)</span>
+rms = sqrt(mean(T²) + 1e-8)
+<span class="hl-a">mag</span> = sqrt(T² + 1e-10) / rms
+
+<span class="cm">// 1. Roll 0 — local home-bucket competition (DIB width = 1)</span>
+w₀          = softmax(<span class="hl-a">mag</span> / τ, dim=-1)
+bucket_mag  = Σ_p w₀ · <span class="hl-a">mag</span>          <span class="cm">// (B, C)</span>
+bucket_dist = w₀[:, :, None, :]      <span class="cm">// (B, C, 1, P)</span>
+work_valid  = 1 - w₀                 <span class="cm">// remaining slot mass</span>
+work_mag    = work_valid · <span class="hl-a">mag</span>       <span class="cm">// damped taken slot</span>
+work_dist   = I_P                    <span class="cm">// (B, C, P, 1, P)</span>
+
+<span class="cm">// 2. Rolls r = 1 .. k_max - 1  (incremental +1 ring roll)</span>
+(lm, lv, ld) = roll((work_mag, work_valid, work_dist), +1, dim=C)
+slot_w       = norm(softmax(lm / τ) · lv)
+(cm, cv, cd) = Σ_s slot_w[s] · (lm[s], lv[s], ld[s])
+
+<span class="hl-w">p_swap</span> = σ((cm - bucket_mag) / τ) · cv ;   <span class="hl-g">p_keep</span> = 1 - <span class="hl-w">p_swap</span>
+<span class="hl-c">sw[s]</span>  = <span class="hl-w">p_swap</span> · slot_w[s]            ;   stay[s] = 1 - <span class="hl-c">sw[s]</span>
+
+<span class="cm">// Triangular DIB pad: right-pad keeps 0..r-1; left-pad shifts 1..r</span>
+bucket_dist' = pad_R(<span class="hl-g">p_keep</span>·bucket_dist) + pad_L(<span class="hl-w">p_swap</span>·cd)
+work_dist'   = pad_L(stay·ld)            + pad_R(<span class="hl-c">sw</span>·bucket_dist)
+
+<span class="cm">// 3. Final local-class log-probabilities (c = d·P + p)</span>
+<span class="hl-t">logits</span> = log(clamp_min(bucket_dist.flatten(-2), 1e-7))
+        </div>
+        <div class="callout">
+          <strong>Why incremental <code>roll(+1)</code> works cleanly:</strong>
+          In exact LPAP, roll <code>r</code> shifts <code>work</code> by <code>+r</code> and shifts it back by <code>-r</code> while storing an integer <code>dib_offset</code>.
+          In <code>SoftLPAPSurrogate</code>, <code>work</code> simply rolls forward by <code>+1</code> every step — so an evicted incumbent placed into the lane at bucket <code>b</code> naturally arrives at bucket <code>b+1</code> on the next roll with its DIB incremented by <code>+1</code>!
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 2: INTERACTIVE SIMULATOR -->
+  <section id="simulator">
+    <div class="sec-head">
+      <div>
+        <h2><span class="sec-num">02</span> Interactive Cascade Simulator (Exact Port of <code>SoftLPAPSurrogate</code>)</h2>
+        <p class="sec-sub">
+          Running live in your browser on a 6-bucket ring (<code>C = 6, P = 3, k_max = 4</code>). Scrub the roll step <code>r</code> to watch displaced incumbents cascade clockwise around the ring and watch the triangular <code>bucket_dist(d, p)</code> matrix widen from <code>1×3</code> to <code>4×3</code>.
+        </p>
+      </div>
+    </div>
+
+    <div class="sim-controls">
+      <div class="ctrl-group">
+        <label>Scenario:</label>
+        <button class="btn active" data-preset="cascade">Cascading Eviction</button>
+        <button class="btn" data-preset="tie">Near-Tie Competition</button>
+        <button class="btn" data-preset="random">Random Tokens</button>
+      </div>
+      <div class="ctrl-group">
+        <label for="rollSlider">Roll <code>r</code>:</label>
+        <input id="rollSlider" type="range" min="0" max="3" step="1" value="3" style="width: 110px;">
+        <span id="rollVal" class="ctrl-val">r = 3</span>
+        <button id="playBtn" class="btn">▶ Animate</button>
+      </div>
+      <div class="ctrl-group">
+        <label for="tauSlider">Temp <code>τ</code>:</label>
+        <input id="tauSlider" type="range" min="0.01" max="0.45" step="0.01" value="0.05" style="width: 120px;">
+        <span id="tauVal" class="ctrl-val">0.05</span>
+      </div>
+    </div>
+
+    <div id="simSummary" class="callout accent" style="margin-top: 0; margin-bottom: 14px;"></div>
+    <div id="bucketGrid" class="bucket-grid"></div>
+
+    <div class="sim-footer">
+      <div class="legend">
+        <span><i class="dot" style="background: rgba(45,212,191,0.85);"></i> High soft probability <code>bucket_dist[d, p]</code></span>
+        <span><i class="dot" style="background: transparent; border: 1.5px solid var(--green);"></i> Exact LPAP winner <code>(d*, p*)</code> at roll <code>r</code></span>
+        <span><i class="dot" style="background: var(--amber);"></i> <code>p_swap</code> duel probability at current roll</span>
+      </div>
+      <div id="agreeMetric" style="font-family: var(--mono); color: var(--green);"></div>
+    </div>
+  </section>
+
+  <!-- SECTION 3: TRIANGULAR DIB GROWTH -->
+  <section id="triangular">
+    <div class="sec-head">
+      <div>
+        <h2><span class="sec-num">03</span> Triangular DIB Growth &amp; Memory Efficiency</h2>
+        <p class="sec-sub">
+          At roll <code>r</code>, no token can have travelled farther than <code>r</code> buckets — all entries with <code>DIB &gt; r</code> are strictly zero.
+          Growing the DIB axis by <code>+1</code> per step cuts tensor memory and FLOPs nearly in half.
+        </p>
+      </div>
+    </div>
+
+    <div class="svg-wrap">
+      <svg viewBox="0 0 1000 225" width="100%" style="max-width: 1000px;" xmlns="http://www.w3.org/2000/svg">
+        <!-- Roll 0 -->
+        <g transform="translate(24, 24)">
+          <text x="0" y="14" fill="#2dd4bf" font-family="ui-monospace, monospace" font-size="12" font-weight="700">Roll 0 (width = 1)</text>
+          <rect x="0" y="26" width="44" height="32" rx="5" fill="rgba(45,212,191,0.32)" stroke="#2dd4bf"/>
+          <text x="22" y="46" text-anchor="middle" fill="#e6ecf5" font-family="ui-monospace, monospace" font-size="11">d=0</text>
+          <text x="0" y="76" fill="#93a1b8" font-family="sans-serif" font-size="11">Home probe only</text>
+        </g>
+
+        <text x="166" y="72" fill="#58a6ff" font-family="ui-monospace, monospace" font-size="18">→</text>
+
+        <!-- Roll 1 -->
+        <g transform="translate(202, 24)">
+          <text x="0" y="14" fill="#2dd4bf" font-family="ui-monospace, monospace" font-size="12" font-weight="700">Roll 1 (width = 2)</text>
+          <rect x="0" y="26" width="44" height="32" rx="5" fill="rgba(74,222,128,0.22)" stroke="#4ade80"/>
+          <text x="22" y="46" text-anchor="middle" fill="#e6ecf5" font-family="ui-monospace, monospace" font-size="11">d=0</text>
+          <rect x="48" y="26" width="44" height="32" rx="5" fill="rgba(245,158,11,0.24)" stroke="#f59e0b"/>
+          <text x="70" y="46" text-anchor="middle" fill="#e6ecf5" font-family="ui-monospace, monospace" font-size="11">d=1</text>
+          <text x="0" y="76" fill="#93a1b8" font-family="sans-serif" font-size="11">pad_R(keep) + pad_L(swap)</text>
+        </g>
+
+        <text x="366" y="72" fill="#58a6ff" font-family="ui-monospace, monospace" font-size="18">→</text>
+
+        <!-- Roll 2 -->
+        <g transform="translate(402, 24)">
+          <text x="0" y="14" fill="#2dd4bf" font-family="ui-monospace, monospace" font-size="12" font-weight="700">Roll 2 (width = 3)</text>
+          <rect x="0" y="26" width="44" height="32" rx="5" fill="rgba(74,222,128,0.22)" stroke="#4ade80"/>
+          <text x="22" y="46" text-anchor="middle" fill="#e6ecf5" font-family="ui-monospace, monospace" font-size="11">d=0</text>
+          <rect x="48" y="26" width="44" height="32" rx="5" fill="rgba(88,166,255,0.26)" stroke="#58a6ff"/>
+          <text x="70" y="46" text-anchor="middle" fill="#e6ecf5" font-family="ui-monospace, monospace" font-size="11">d=1</text>
+          <rect x="96" y="26" width="44" height="32" rx="5" fill="rgba(245,158,11,0.24)" stroke="#f59e0b"/>
+          <text x="118" y="46" text-anchor="middle" fill="#e6ecf5" font-family="ui-monospace, monospace" font-size="11">d=2</text>
+          <text x="0" y="76" fill="#93a1b8" font-family="sans-serif" font-size="11">Middle bins mix kept &amp; incoming</text>
+        </g>
+
+        <text x="592" y="72" fill="#58a6ff" font-family="ui-monospace, monospace" font-size="18">→ … →</text>
+
+        <!-- Final Roll k_max - 1 -->
+        <g transform="translate(675, 24)">
+          <text x="0" y="14" fill="#a78bfa" font-family="ui-monospace, monospace" font-size="12" font-weight="700">Roll k_max−1 (width = k_max)</text>
+          <rect x="0" y="26" width="40" height="32" rx="5" fill="rgba(74,222,128,0.22)" stroke="#4ade80"/>
+          <text x="20" y="46" text-anchor="middle" fill="#e6ecf5" font-family="ui-monospace, monospace" font-size="10.5">0</text>
+          <rect x="44" y="26" width="40" height="32" rx="5" fill="rgba(88,166,255,0.24)" stroke="#58a6ff"/>
+          <text x="64" y="46" text-anchor="middle" fill="#e6ecf5" font-family="ui-monospace, monospace" font-size="10.5">1</text>
+          <rect x="88" y="26" width="40" height="32" rx="5" fill="rgba(88,166,255,0.24)" stroke="#58a6ff"/>
+          <text x="108" y="46" text-anchor="middle" fill="#e6ecf5" font-family="ui-monospace, monospace" font-size="10.5">2</text>
+          <rect x="132" y="26" width="46" height="32" rx="5" fill="#1f2634" stroke="#2c364a"/>
+          <text x="155" y="46" text-anchor="middle" fill="#93a1b8" font-family="ui-monospace, monospace" font-size="10.5">…</text>
+          <rect x="182" y="26" width="54" height="32" rx="5" fill="rgba(245,158,11,0.24)" stroke="#f59e0b"/>
+          <text x="209" y="46" text-anchor="middle" fill="#e6ecf5" font-family="ui-monospace, monospace" font-size="10.5">k_max−1</text>
+          <text x="0" y="76" fill="#a78bfa" font-family="ui-monospace, monospace" font-size="11">flatten(-2) → (B, C, k_max·P)</text>
+        </g>
+
+        <!-- Bottom note bar: compilation & checkpointing -->
+        <rect x="24" y="132" width="952" height="76" rx="9" fill="#171c26" stroke="#2c364a"/>
+        <text x="42" y="156" fill="#58a6ff" font-family="ui-monospace, monospace" font-size="12" font-weight="700">TorchInductor &amp; Memory Design</text>
+        <text x="42" y="177" fill="#e6ecf5" font-family="sans-serif" font-size="12">
+          • <tspan fill="#2dd4bf" font-weight="600">Dynamic single-step compilation:</tspan> <code>_soft_lpap_roll_step</code> is compiled once with <code>dynamic=True</code> and dynamic marks on batch &amp; triangular width <code>r</code> — avoiding 32× graph unrolling.
+        </text>
+        <text x="42" y="196" fill="#e6ecf5" font-family="sans-serif" font-size="12">
+          • <tspan fill="#f59e0b" font-weight="600">Optional activation checkpointing:</tspan> <code>ckpt_chunk &gt; 0</code> wraps chunks of rolls in non-reentrant <code>checkpoint()</code> when training on smaller VRAM GPUs.
+        </text>
+      </svg>
+    </div>
+  </section>
+
+  <!-- SECTION 4: GRADIENT ROUTING & GRAD_SCALE -->
+  <section id="gradients">
+    <div class="sec-head">
+      <div>
+        <h2><span class="sec-num">04</span> Straight-Through Gradient Routing &amp; <code>grad_scale</code></h2>
+        <p class="sec-sub">
+          Exact LPAP controls every forward value; <code>SoftLPAPSurrogate</code> supplies the counterfactual routing gradient across bucket/probe boundaries.
+        </p>
+      </div>
+    </div>
+
+    <!-- Forward + Backward Graph SVG -->
+    <div class="svg-wrap" style="margin-bottom: 18px;">
+      <svg viewBox="0 0 1020 270" width="100%" style="max-width: 1020px;" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <marker id="a-fwd" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#58a6ff"/>
+          </marker>
+          <marker id="a-bwd" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#fb7185"/>
+          </marker>
+          <marker id="a-zero" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#6e7e98"/>
+          </marker>
+        </defs>
+
+        <!-- Energy node -->
+        <rect x="18" y="96" width="122" height="72" rx="10" fill="#1f2634" stroke="#58a6ff" stroke-width="1.6"/>
+        <text x="79" y="124" text-anchor="middle" fill="#e6ecf5" font-family="ui-monospace, monospace" font-size="13" font-weight="700">Energy e</text>
+        <text x="79" y="143" text-anchor="middle" fill="#93a1b8" font-family="ui-monospace, monospace" font-size="10.5">T = fold(e)</text>
+        <text x="79" y="158" text-anchor="middle" fill="#2dd4bf" font-family="ui-monospace, monospace" font-size="10">fp32 (B, C, P)</text>
+
+        <!-- Top branch: Exact LPAP -->
+        <rect x="200" y="24" width="176" height="62" rx="10" fill="#171c26" stroke="#6e7e98" stroke-dasharray="4 3"/>
+        <text x="288" y="48" text-anchor="middle" fill="#e6ecf5" font-family="ui-monospace, monospace" font-size="12" font-weight="700">exact_code(e.detach)</text>
+        <text x="288" y="67" text-anchor="middle" fill="#93a1b8" font-family="ui-monospace, monospace" font-size="10.5">c* = d*·P + p*  (no grad)</text>
+
+        <!-- Middle branch: Direct V(T) -->
+        <rect x="200" y="106" width="176" height="52" rx="10" fill="#171c26" stroke="#4ade80"/>
+        <text x="288" y="129" text-anchor="middle" fill="#4ade80" font-family="ui-monospace, monospace" font-size="12" font-weight="700">visible_candidates(T)</text>
+        <text x="288" y="146" text-anchor="middle" fill="#93a1b8" font-family="ui-monospace, monospace" font-size="10.5">direct ∂L/∂e[i*_b] path</text>
+
+        <!-- Bottom branch: SoftLPAPSurrogate -->
+        <rect x="200" y="180" width="176" height="72" rx="10" fill="rgba(45,212,191,0.12)" stroke="#2dd4bf" stroke-width="1.6"/>
+        <text x="288" y="203" text-anchor="middle" fill="#2dd4bf" font-family="ui-monospace, monospace" font-size="12" font-weight="700">SoftLPAPSurrogate(T)</text>
+        <text x="288" y="221" text-anchor="middle" fill="#e6ecf5" font-family="ui-monospace, monospace" font-size="10.5">ℓ_s  (τ = 0.05, 0 params)</text>
+        <text x="288" y="239" text-anchor="middle" fill="#f59e0b" font-family="ui-monospace, monospace" font-size="10.5">× grad_scale (0.2) in bwd</text>
+
+        <!-- Arrows from Energy to 3 branches -->
+        <path d="M 140 112 L 198 55" stroke="#6e7e98" stroke-width="1.6" fill="none" stroke-dasharray="4 3" marker-end="url(#a-zero)"/>
+        <line x1="140" y1="132" x2="198" y2="132" stroke="#58a6ff" stroke-width="2" marker-end="url(#a-fwd)"/>
+        <path d="M 140 152 L 198 212" stroke="#58a6ff" stroke-width="2" fill="none" marker-end="url(#a-fwd)"/>
+
+        <!-- Frontend STE box -->
+        <rect x="444" y="54" width="234" height="162" rx="10" fill="#171c26" stroke="#a78bfa" stroke-width="1.6"/>
+        <text x="561" y="78" text-anchor="middle" fill="#a78bfa" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700">frontend()  [STE Bridge]</text>
+        <rect x="458" y="90" width="206" height="46" rx="6" fill="#0d1017" stroke="#2c364a"/>
+        <text x="561" y="109" text-anchor="middle" fill="#e6ecf5" font-family="ui-monospace, monospace" font-size="10.6">choice = one_hot(c*)</text>
+        <text x="561" y="126" text-anchor="middle" fill="#2dd4bf" font-family="ui-monospace, monospace" font-size="10.6">+ softmax(ℓ_s) − sg(softmax(ℓ_s))</text>
+
+        <text x="462" y="156" fill="#4ade80" font-family="ui-monospace, monospace" font-size="11">a = Σ choice · V(T)  == a*</text>
+        <text x="462" y="176" fill="#58a6ff" font-family="ui-monospace, monospace" font-size="11">w = Σ_p choice       == 1[d*]</text>
+        <text x="462" y="200" fill="#93a1b8" font-family="sans-serif" font-size="10.5">Forward = exact LPAP bit-for-bit!</text>
+
+        <!-- Arrows into Frontend -->
+        <path d="M 376 55 L 442 98" stroke="#6e7e98" stroke-width="1.6" fill="none" stroke-dasharray="4 3" marker-end="url(#a-zero)"/>
+        <line x1="376" y1="132" x2="442" y2="132" stroke="#58a6ff" stroke-width="2" marker-end="url(#a-fwd)"/>
+        <path d="M 376 216 L 442 168" stroke="#58a6ff" stroke-width="2" fill="none" marker-end="url(#a-fwd)"/>
+
+        <!-- Downstream Resolver + Restorer + Renderer -->
+        <rect x="742" y="78" width="260" height="114" rx="10" fill="#171c26" stroke="#58a6ff"/>
+        <text x="872" y="103" text-anchor="middle" fill="#58a6ff" font-family="ui-monospace, monospace" font-size="12" font-weight="700">Downstream L_rec Path</text>
+        <text x="872" y="124" text-anchor="middle" fill="#e6ecf5" font-family="ui-monospace, monospace" font-size="11">resolver_through(a, w)</text>
+        <text x="872" y="143" text-anchor="middle" fill="#93a1b8" font-family="ui-monospace, monospace" font-size="10.5">→ decoded_energy → restorer → renderer</text>
+        <text x="872" y="166" text-anchor="middle" fill="#f59e0b" font-family="ui-monospace, monospace" font-size="10.5">L_rec = MSE(x̂, x)  [resolver params detached]</text>
+
+        <!-- Arrow Frontend -> Downstream -->
+        <line x1="678" y1="132" x2="740" y2="132" stroke="#58a6ff" stroke-width="2" marker-end="url(#a-fwd)"/>
+
+        <!-- Backward coral gradient dashed path -->
+        <path d="M 740 150 L 680 150" stroke="#fb7185" stroke-width="2" stroke-dasharray="5 3" fill="none" marker-end="url(#a-bwd)"/>
+        <path d="M 442 184 L 378 232" stroke="#fb7185" stroke-width="2" stroke-dasharray="5 3" fill="none" marker-end="url(#a-bwd)"/>
+        <path d="M 198 232 Q 115 245 79 172" stroke="#fb7185" stroke-width="2" stroke-dasharray="5 3" fill="none" marker-end="url(#a-bwd)"/>
+        <text x="278" y="264" text-anchor="middle" fill="#fb7185" font-family="ui-monospace, monospace" font-size="11">Backward STE (×0.2): pushes energy across collision &amp; eviction boundaries</text>
+      </svg>
+    </div>
+
+    <div class="grid-2-wide">
+      <div class="card">
+        <h3>Why Decouple <code>τ = 0.05</code> and <code>grad_scale = 0.2</code>?</h3>
+        <p style="margin: 0 0 10px; color: var(--muted);">
+          Tightening <code>τ</code> makes <code>SoftLPAPSurrogate</code> agree more closely with exact LPAP (&gt;99.3% <code>surr_wacc</code>),
+          because near-ties resolve cleanly. However, the derivative of <code>σ(Δ/τ)</code> at <code>Δ = 0</code> is <code>1 / (4τ)</code> —
+          at <code>τ = 0.05</code>, slope peaks at <strong>5×</strong> (and <code>20×</code> in logits), causing rare near-tie spikes to dominate
+          <code>grad_norm/rec</code> under gradient clipping.
+        </p>
+        <div class="eq-box" style="margin-bottom: 10px;">
+<span class="cm">// Identity in forward, scaled by grad_scale in backward:</span>
+logits = logits.detach() + <span class="hl-w">grad_scale</span> * (logits - logits.detach())
+        </div>
+        <p style="margin: 0; color: var(--muted);">
+          Applying <code>grad_scale = 0.2</code> keeps forward probabilities at full sharpness (<code>τ = 0.05</code>) while moderating
+          the routing gradient magnitude so direct amplitude gradients (<code>∂L/∂a*</code>) and routing gradients (<code>∂L/∂choice</code>)
+          coexist cleanly inside the <code>rec</code> optimizer group.
+        </p>
+      </div>
+
+      <div class="card">
+        <h3>Interactive Slope Visualizer: <code>σ(Δ/τ)</code> vs. Damped Gradient</h3>
+        <div style="display:flex; gap:12px; align-items:center; flex-wrap:wrap; margin-bottom:10px; font-size:12px;">
+          <label style="color:var(--muted);">τ:</label>
+          <input id="gTau" type="range" min="0.02" max="0.25" step="0.01" value="0.05" style="width:95px;">
+          <span id="gTauVal" style="font-family:var(--mono); color:var(--teal); width:36px;">0.05</span>
+          <label style="color:var(--muted);">grad_scale:</label>
+          <input id="gScale" type="range" min="0.05" max="1.00" step="0.05" value="0.20" style="width:95px;">
+          <span id="gScaleVal" style="font-family:var(--mono); color:var(--amber); width:36px;">0.20</span>
+        </div>
+        <svg id="gradPlot" viewBox="0 0 420 175" width="100%" style="background:#0d1017; border:1px solid var(--border); border-radius:8px;"></svg>
+        <div id="gradPlotNote" style="font-family:var(--mono); font-size:11px; color:var(--muted); margin-top:8px;"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 5: EMPIRICAL RESULTS -->
+  <section id="results">
+    <div class="sec-head">
+      <div>
+        <h2><span class="sec-num">05</span> Empirical Impact (<code>phase3b-softlpap-r1b-ce01-3e5</code> + 30k Cooldown)</h2>
+        <p class="sec-sub">
+          Paired with the Reverse-Cascade Bayesian Resolver (<code>R1b</code>), replacing the learned Transformer surrogate with <code>SoftLPAPSurrogate</code> set a new validation record across every lossy tier while eliminating surrogate parameters and CE training entirely.
+        </p>
+      </div>
+    </div>
+
+    <table class="spec">
+      <thead>
+        <tr>
+          <th>Tier</th>
+          <th>Geometry (<code>C, P, k_max</code>)</th>
+          <th>Surrogate Params</th>
+          <th><code>surr_wacc</code> (Energy-Weighted)</th>
+          <th><code>val</code> MSE ×10⁻³ (100k + 30k CD)</th>
+          <th>vs. Bit-Matched PCA@C<sub>eff</sub></th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>c128_k16</code></td>
+          <td><code>128 × 8, k=16</code></td>
+          <td style="color: var(--teal); font-family: var(--mono);">0</td>
+          <td style="font-family: var(--mono); color: var(--green);">99.38%</td>
+          <td style="font-family: var(--mono); font-weight: 700;">6.217</td>
+          <td style="color: var(--teal); font-family: var(--mono);">−5.8% (beats PCA@150)</td>
+        </tr>
+        <tr>
+          <td><code>c256_k24</code></td>
+          <td><code>256 × 4, k=24</code></td>
+          <td style="color: var(--teal); font-family: var(--mono);">0</td>
+          <td style="font-family: var(--mono); color: var(--green);">99.45%</td>
+          <td style="font-family: var(--mono); font-weight: 700;">3.432</td>
+          <td style="color: var(--teal); font-family: var(--mono);">−11.8% (beats PCA@291)</td>
+        </tr>
+        <tr>
+          <td><code>c512_k32</code></td>
+          <td><code>512 × 2, k=32</code></td>
+          <td style="color: var(--teal); font-family: var(--mono);">0</td>
+          <td style="font-family: var(--mono); color: var(--green);">99.33%</td>
+          <td style="font-family: var(--mono); font-weight: 700;">1.113</td>
+          <td style="color: var(--teal); font-family: var(--mono);">−27.1% (beats PCA@573)</td>
+        </tr>
+        <tr>
+          <td><code>lossless</code></td>
+          <td><code>1024 × 1, k=1</code></td>
+          <td style="color: var(--muted); font-family: var(--mono);">—</td>
+          <td style="color: var(--muted); font-family: var(--mono);">identity</td>
+          <td style="font-family: var(--mono); font-weight: 700;">0.0381 <span style="color:var(--muted); font-weight:400;">(44.2 dB)</span></td>
+          <td style="color: var(--muted); font-family: var(--mono);">—</td>
+        </tr>
+        <tr style="background: rgba(45, 212, 191, 0.06);">
+          <td><strong>Overall Mean</strong></td>
+          <td>4 tiers equal weight</td>
+          <td style="color: var(--teal); font-family: var(--mono); font-weight: 700;">0</td>
+          <td style="font-family: var(--mono); color: var(--green); font-weight: 700;">&gt;99.3%</td>
+          <td style="font-family: var(--mono); font-weight: 700; color: var(--teal);">2.700</td>
+          <td style="color: var(--teal); font-family: var(--mono); font-weight: 700;">−10.1% vs PCA@C<sub>eff</sub> (3.004)</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+</main>
+
+<footer>
+  lpap_v3 documentation · Source of truth: <code>src/lpap/surrogate.py</code>, <code>src/lpap/lpap.py</code>, <code>src/lpap/codec.py</code>, <code>FOUNDATION.md §2</code>
+</footer>
+
+<script>
+(() => {
+  const C = 6, P = 3, KMAX = 4;
+  const RMS_EPS = 1e-8, MAG_EPS = 1e-10, SLOT_EPS = 1e-8;
+
+  const PRESETS = {
+    cascade: {
+      note: "<strong>Cascading Eviction:</strong> Bucket 0 has 3 huge probes (2.8, 2.2, 1.7) while buckets 1–3 hold small probes. Watch probes 1 &amp; 2 spill clockwise from bucket 0 into buckets 1 and 2, evicting their smaller incumbents along the ring!",
+      tokens: [
+        [2.80, -2.20, 1.70],
+        [0.45, -0.30, 0.15],
+        [0.55,  0.20, -0.10],
+        [0.35, -0.25, 0.12],
+        [1.40,  0.40, -0.22],
+        [0.95, -0.50, 0.18],
+      ]
+    },
+    tie: {
+      note: "<strong>Near-Tie Competition:</strong> Bucket 1's incumbent (1.02) faces a nearly equal challenger (1.05) rolling in from bucket 0 at r = 1. Adjust <code>τ</code> to see how SoftLPAP smoothly blends both paths (giving strong STE gradients) vs. snapping to exact LPAP!",
+      tokens: [
+        [1.90, 1.05, 0.25],
+        [1.02, 0.30, 0.12],
+        [0.98, 0.40, 0.15],
+        [1.45, 0.99, 0.20],
+        [0.60, 0.35, 0.10],
+        [1.30, 0.55, 0.22],
+      ]
+    },
+    random: {
+      note: "<strong>Random Folded Tokens:</strong> Fresh Gaussian-like sample folded into <code>(C=6, P=3)</code>. Click again to resample and test agreement across random cascades.",
+      tokens: null
+    }
+  };
+
+  function makeRandomTokens() {
+    const out = [];
+    for (let b = 0; b < C; b++) {
+      const row = [];
+      for (let p = 0; p < P; p++) {
+        const u = Math.max(1e-6, Math.random()), v = Math.random();
+        const g = Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+        // Heavy-tailed energy-like sample
+        row.push(+(g * (Math.random() < 0.25 ? 2.1 : 0.7)).toFixed(2));
+      }
+      out.push(row);
+    }
+    return out;
+  }
+
+  function softmax(arr) {
+    let m = -Infinity;
+    for (const v of arr) if (v > m) m = v;
+    const exps = arr.map(v => Math.exp(v - m));
+    const s = exps.reduce((a, b) => a + b, 0);
+    return exps.map(e => e / s);
+  }
+  function sigmoid(x) {
+    if (x >= 0) { const e = Math.exp(-x); return 1 / (1 + e); }
+    const e = Math.exp(x); return e / (1 + e);
+  }
+
+  // Exact LPAP per roll history
+  function runExactLPAP(tokens) {
+    let work = tokens.map(r => r.slice());
+    let workValid = tokens.map(() => Array(P).fill(true));
+    let workProbes = tokens.map(() => [0, 1, 2]);
+    let dibOffsets = tokens.map(() => Array(P).fill(0));
+
+    let amp = Array(C).fill(0);
+    let bktValid = Array(C).fill(false);
+    let dib = Array(C).fill(0);
+    let probe = Array(C).fill(0);
+
+    const history = [];
+    for (let roll = 0; roll < KMAX; roll++) {
+      const nextWork = work.map(r => r.slice());
+      const nextValid = workValid.map(r => r.slice());
+      const nextProbes = workProbes.map(r => r.slice());
+      const nextOffsets = dibOffsets.map(r => r.slice());
+
+      for (let b = 0; b < C; b++) {
+        const src = (b - roll + C * 10) % C;
+        let bestS = 0, bestScore = -1;
+        for (let s = 0; s < P; s++) {
+          const sc = workValid[src][s] ? Math.abs(work[src][s]) : -1;
+          if (sc > bestScore) { bestScore = sc; bestS = s; }
+        }
+        const candValid = workValid[src][bestS];
+        const cand = work[src][bestS];
+        const candDib = dibOffsets[src][bestS] + roll;
+        const candProbe = workProbes[src][bestS];
+        const take = candValid && (!bktValid[b] || Math.abs(cand) >= Math.abs(amp[b]));
+        if (take) {
+          nextWork[src][bestS] = bktValid[b] ? amp[b] : 0;
+          nextValid[src][bestS] = bktValid[b];
+          nextOffsets[src][bestS] = bktValid[b] ? dib[b] - roll : 0;
+          nextProbes[src][bestS] = bktValid[b] ? probe[b] : 0;
+          amp[b] = cand;
+          bktValid[b] = true;
+          dib[b] = candDib;
+          probe[b] = candProbe;
+        }
+      }
+      work = nextWork; workValid = nextValid; workProbes = nextProbes; dibOffsets = nextOffsets;
+      history.push({
+        amp: amp.slice(),
+        dib: dib.slice(),
+        probe: probe.slice(),
+      });
+    }
+    return history;
+  }
+
+  // Exact JS port of SoftLPAPSurrogate.forward()
+  function runSoftLPAP(tokens, tau) {
+    const invTau = 1 / tau;
+    let sumSq = 0;
+    for (let b = 0; b < C; b++) for (let p = 0; p < P; p++) sumSq += tokens[b][p] ** 2;
+    const rms = Math.sqrt(sumSq / (C * P) + RMS_EPS);
+    const mag = tokens.map(row => row.map(v => Math.sqrt(v * v + MAG_EPS) / rms));
+
+    const slotW0 = mag.map(row => softmax(row.map(m => m * invTau)));
+    let bktMag = slotW0.map((w, b) => w.reduce((acc, wi, p) => acc + wi * mag[b][p], 0));
+    let bktValid = Array(C).fill(1);
+    let bktDist = slotW0.map(w => [w.slice()]); // (C, width=1, P)
+
+    let workValid = slotW0.map(w => w.map(wi => 1 - wi));
+    let workMag = workValid.map((row, b) => row.map((v, p) => v * mag[b][p]));
+    let workDist = Array.from({ length: C }, () =>
+      Array.from({ length: P }, (_, s) => [Array.from({ length: P }, (_, p) => (s === p ? 1 : 0))])
+    );
+
+    const history = [{
+      roll: 0,
+      width: 1,
+      bktMag: bktMag.slice(),
+      pSwap: Array(C).fill(1),
+      bktDist: bktDist.map(m => m.map(r => r.slice())),
+      workMag: workMag.map(r => r.slice()),
+      workValid: workValid.map(r => r.slice()),
+      rms,
+    }];
+
+    for (let r = 1; r < KMAX; r++) {
+      // roll +1 along bucket axis
+      const lm = Array.from({ length: C }, (_, b) => workMag[(b - 1 + C) % C]);
+      const lv = Array.from({ length: C }, (_, b) => workValid[(b - 1 + C) % C]);
+      const ld = Array.from({ length: C }, (_, b) => workDist[(b - 1 + C) % C]);
+
+      const newBktMag = Array(C);
+      const newBktValid = Array(C);
+      const newBktDist = Array(C);
+      const newLaneMag = Array(C);
+      const newLaneValid = Array(C);
+      const newLaneDist = Array(C);
+      const pSwapArr = Array(C);
+
+      for (let b = 0; b < C; b++) {
+        const sm = softmax(lm[b].map(m => m * invTau));
+        const slotExp = sm.map((v, s) => v * lv[b][s]);
+        const denom = Math.max(slotExp.reduce((a, x) => a + x, 0), SLOT_EPS);
+        const slotW = slotExp.map(e => e / denom);
+
+        let candMag = 0, candValid = 0;
+        const candDist = Array.from({ length: r }, () => Array(P).fill(0));
+        for (let s = 0; s < P; s++) {
+          candMag += slotW[s] * lm[b][s];
+          candValid += slotW[s] * lv[b][s];
+          for (let d = 0; d < r; d++) {
+            for (let p = 0; p < P; p++) candDist[d][p] += slotW[s] * ld[b][s][d][p];
+          }
+        }
+
+        const pSwap = sigmoid((candMag - bktMag[b]) * invTau) * candValid;
+        const pKeep = 1 - pSwap;
+        pSwapArr[b] = pSwap;
+
+        newBktMag[b] = pKeep * bktMag[b] + pSwap * candMag;
+        newBktValid[b] = pKeep * bktValid[b] + pSwap * candValid;
+
+        // Triangular pad: kept in 0..r-1, incoming in 1..r
+        const nbDist = Array.from({ length: r + 1 }, () => Array(P).fill(0));
+        for (let d = 0; d < r; d++) {
+          for (let p = 0; p < P; p++) {
+            nbDist[d][p] += pKeep * bktDist[b][d][p];
+            nbDist[d + 1][p] += pSwap * candDist[d][p];
+          }
+        }
+        newBktDist[b] = nbDist;
+
+        newLaneMag[b] = Array(P);
+        newLaneValid[b] = Array(P);
+        newLaneDist[b] = Array(P);
+        for (let s = 0; s < P; s++) {
+          const sw = pSwap * slotW[s];
+          const stay = 1 - sw;
+          newLaneMag[b][s] = stay * lm[b][s] + sw * bktMag[b];
+          newLaneValid[b][s] = stay * lv[b][s] + sw * bktValid[b];
+          const nlDist = Array.from({ length: r + 1 }, () => Array(P).fill(0));
+          for (let d = 0; d < r; d++) {
+            for (let p = 0; p < P; p++) {
+              nlDist[d + 1][p] += stay * ld[b][s][d][p];
+              nlDist[d][p] += sw * bktDist[b][d][p];
+            }
+          }
+          newLaneDist[b][s] = nlDist;
+        }
+      }
+
+      bktMag = newBktMag; bktValid = newBktValid; bktDist = newBktDist;
+      workMag = newLaneMag; workValid = newLaneValid; workDist = newLaneDist;
+
+      history.push({
+        roll: r,
+        width: r + 1,
+        bktMag: bktMag.slice(),
+        pSwap: pSwapArr.slice(),
+        bktDist: bktDist.map(m => m.map(row => row.slice())),
+        workMag: workMag.map(row => row.slice()),
+        workValid: workValid.map(row => row.slice()),
+        rms,
+      });
+    }
+    return history;
+  }
+
+  let currentPreset = "cascade";
+  let currentTokens = PRESETS.cascade.tokens;
+  let animTimer = null;
+
+  const rollSlider = document.getElementById("rollSlider");
+  const rollVal = document.getElementById("rollVal");
+  const tauSlider = document.getElementById("tauSlider");
+  const tauVal = document.getElementById("tauVal");
+  const grid = document.getElementById("bucketGrid");
+  const summary = document.getElementById("simSummary");
+  const agreeMetric = document.getElementById("agreeMetric");
+  const playBtn = document.getElementById("playBtn");
+
+  function renderSim() {
+    const r = parseInt(rollSlider.value, 10);
+    const tau = parseFloat(tauSlider.value);
+    rollVal.textContent = `r = ${r}`;
+    tauVal.textContent = tau.toFixed(2);
+    summary.innerHTML = PRESETS[currentPreset].note +
+      ` &nbsp;·&nbsp; <span style="font-family:var(--mono); color:var(--teal);">Current DIB width = ${r + 1} / ${KMAX}</span>`;
+
+    const exactH = runExactLPAP(currentTokens);
+    const softH = runSoftLPAP(currentTokens, tau);
+    const ex = exactH[r];
+    const sf = softH[r];
+
+    let matches = 0, wNum = 0, wDen = 0;
+    grid.innerHTML = "";
+
+    for (let b = 0; b < C; b++) {
+      // Find soft argmax
+      let bestD = 0, bestP = 0, bestProb = -1;
+      for (let d = 0; d < sf.width; d++) {
+        for (let p = 0; p < P; p++) {
+          if (sf.bktDist[b][d][p] > bestProb) {
+            bestProb = sf.bktDist[b][d][p];
+            bestD = d; bestP = p;
+          }
+        }
+      }
+      const isMatch = (bestD === ex.dib[b] && bestP === ex.probe[b]);
+      const eSq = ex.amp[b] ** 2;
+      wDen += eSq;
+      if (isMatch) { matches++; wNum += eSq; }
+
+      const card = document.createElement("div");
+      card.className = "bucket-card " + (isMatch && bestProb > 0.7 ? "match" : "soft-split");
+
+      // Build heatmap table
+      let hm = `<table class="hm-table"><thead><tr><th>d\\p</th>`;
+      for (let p = 0; p < P; p++) hm += `<th>p${p}</th>`;
+      hm += `</tr></thead><tbody>`;
+      for (let d = 0; d < sf.width; d++) {
+        hm += `<tr><th>d${d}</th>`;
+        for (let p = 0; p < P; p++) {
+          const val = sf.bktDist[b][d][p];
+          const alpha = Math.min(0.88, Math.pow(val, 0.72) * 0.9);
+          const bg = `rgba(45, 212, 191, ${alpha.toFixed(2)})`;
+          const cls = (d === ex.dib[b] && p === ex.probe[b]) ? "exact-win" : "";
+          const txt = val >= 0.005 ? (val * 100).toFixed(0) : "·";
+          hm += `<td class="${cls}" style="background:${bg}">${txt}</td>`;
+        }
+        hm += `</tr>`;
+      }
+      hm += `</tbody></table>`;
+
+      // Work lane strip
+      let wk = `<div class="work-strip">`;
+      for (let s = 0; s < P; s++) {
+        const v = sf.workValid[b][s];
+        const m = sf.workMag[b][s];
+        const op = (0.25 + 0.75 * v).toFixed(2);
+        wk += `<div class="work-slot" style="opacity:${op}; border-color:rgba(167,139,250,${(0.2 + 0.6*v).toFixed(2)})">
+          <div style="color:var(--purple);">v=${v.toFixed(2)}</div>
+          <div style="color:var(--muted);">m=${m.toFixed(2)}</div>
+        </div>`;
+      }
+      wk += `</div>`;
+
+      const pSwapPct = (sf.pSwap[b] * 100).toFixed(0);
+      const exactSrc = (b - ex.dib[b] + C) % C;
+      card.innerHTML = `
+        <div class="b-hdr">
+          <span>Bucket ${b}</span>
+          <span class="b-badge">exact (d${ex.dib[b]},p${ex.probe[b]})</span>
+        </div>
+        <div class="b-stat">
+          <span>soft mag: <b style="color:var(--text)">${sf.bktMag[b].toFixed(2)}</b></span>
+          <span>exact |a|/rms: <b style="color:var(--green)">${(Math.abs(ex.amp[b]) / sf.rms).toFixed(2)}</b></span>
+        </div>
+        <div class="b-stat">
+          <span>${r === 0 ? "roll 0 init" : "p_swap (r=" + r + ")"}</span>
+          <span style="color:var(--amber)">${r === 0 ? "100%" : pSwapPct + "%"}</span>
+        </div>
+        <div class="bar-track"><div class="bar-fill" style="width:${r === 0 ? 100 : pSwapPct}%; background:var(--amber);"></div></div>
+        <div style="font-size:10.5px; color:var(--muted);"><code>bucket_dist</code> (% prob) · src=L${exactSrc}</div>
+        ${hm}
+        <div style="font-size:10px; color:var(--muted); margin-top:2px;">Remaining work lane (valid / mag):</div>
+        ${wk}
+      `;
+      grid.appendChild(card);
+    }
+
+    const wAcc = wDen > 0 ? (100 * wNum / wDen) : 100;
+    agreeMetric.textContent = `Agreement at r=${r}: ${matches}/${C} buckets (${(100*matches/C).toFixed(1)}% acc · ${wAcc.toFixed(1)}% energy-weighted wAcc)`;
+  }
+
+  document.querySelectorAll("[data-preset]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("[data-preset]").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      currentPreset = btn.dataset.preset;
+      currentTokens = currentPreset === "random" ? makeRandomTokens() : PRESETS[currentPreset].tokens;
+      renderSim();
+    });
+  });
+
+  rollSlider.addEventListener("input", renderSim);
+  tauSlider.addEventListener("input", renderSim);
+
+  playBtn.addEventListener("click", () => {
+    if (animTimer) {
+      clearInterval(animTimer); animTimer = null; playBtn.textContent = "▶ Animate";
+      return;
+    }
+    rollSlider.value = "0";
+    renderSim();
+    playBtn.textContent = "■ Stop";
+    animTimer = setInterval(() => {
+      const next = (parseInt(rollSlider.value, 10) + 1) % KMAX;
+      rollSlider.value = String(next);
+      renderSim();
+      if (next === KMAX - 1) {
+        clearInterval(animTimer); animTimer = null; playBtn.textContent = "▶ Animate";
+      }
+    }, 950);
+  });
+
+  // Gradient / slope visualizer
+  const gTau = document.getElementById("gTau");
+  const gScale = document.getElementById("gScale");
+  const gTauVal = document.getElementById("gTauVal");
+  const gScaleVal = document.getElementById("gScaleVal");
+  const gradPlot = document.getElementById("gradPlot");
+  const gradPlotNote = document.getElementById("gradPlotNote");
+
+  function renderGradPlot() {
+    const tau = parseFloat(gTau.value);
+    const gs = parseFloat(gScale.value);
+    gTauVal.textContent = tau.toFixed(2);
+    gScaleVal.textContent = gs.toFixed(2);
+
+    const W = 420, H = 175, padL = 36, padR = 14, padT = 18, padB = 26;
+    const plotW = W - padL - padR, plotH = H - padT - padB;
+    const xMin = -0.5, xMax = 0.5;
+    const maxDeriv = 12.5; // fixed y-scale for slope
+
+    const toX = x => padL + ((x - xMin) / (xMax - xMin)) * plotW;
+    const toYSig = y => padT + (1 - y) * plotH;
+    const toYDer = d => padT + (1 - Math.min(d, maxDeriv) / maxDeriv) * plotH;
+
+    let pathSig = "", pathRaw = "", pathScaled = "";
+    const N = 160;
+    for (let i = 0; i <= N; i++) {
+      const dx = xMin + (xMax - xMin) * (i / N);
+      const s = sigmoid(dx / tau);
+      const dRaw = (s * (1 - s)) / tau;
+      const dSc = dRaw * gs;
+      const x = toX(dx).toFixed(1);
+      pathSig += (i === 0 ? "M" : "L") + `${x},${toYSig(s).toFixed(1)} `;
+      pathRaw += (i === 0 ? "M" : "L") + `${x},${toYDer(dRaw).toFixed(1)} `;
+      pathScaled += (i === 0 ? "M" : "L") + `${x},${toYDer(dSc).toFixed(1)} `;
+    }
+
+    const peakRaw = 0.25 / tau;
+    const peakScaled = peakRaw * gs;
+
+    gradPlot.innerHTML = `
+      <line x1="${padL}" y1="${padT + plotH}" x2="${W - padR}" y2="${padT + plotH}" stroke="#2c364a"/>
+      <line x1="${toX(0)}" y1="${padT}" x2="${toX(0)}" y2="${padT + plotH}" stroke="#2c364a" stroke-dasharray="3 3"/>
+      <path d="${pathSig}" fill="none" stroke="#2dd4bf" stroke-width="2"/>
+      <path d="${pathRaw}" fill="none" stroke="#fb7185" stroke-width="1.6" stroke-dasharray="4 3"/>
+      <path d="${pathScaled}" fill="none" stroke="#f59e0b" stroke-width="2.2"/>
+      <text x="${padL + 4}" y="13" fill="#2dd4bf" font-family="ui-monospace, monospace" font-size="10">― σ(Δ/τ) forward</text>
+      <text x="${padL + 120}" y="13" fill="#fb7185" font-family="ui-monospace, monospace" font-size="10">-- raw ∂σ/∂Δ</text>
+      <text x="${padL + 228}" y="13" fill="#f59e0b" font-family="ui-monospace, monospace" font-size="10">― ×grad_scale</text>
+      <text x="${toX(0)}" y="${H - 7}" text-anchor="middle" fill="#93a1b8" font-family="ui-monospace, monospace" font-size="10">Δ = cand_mag − bucket_mag = 0</text>
+    `;
+    gradPlotNote.innerHTML = `Peak slope at tie (Δ=0): raw = <span style="color:var(--coral)">${peakRaw.toFixed(2)}</span> → scaled = <span style="color:var(--amber)">${peakScaled.toFixed(2)}</span> (forward σ sharpness unchanged!).`;
+  }
+
+  gTau.addEventListener("input", renderGradPlot);
+  gScale.addEventListener("input", renderGradPlot);
+
+  renderSim();
+  renderGradPlot();
+})();
+</script>
+</body>
+</html>

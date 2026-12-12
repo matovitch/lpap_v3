@@ -1,0 +1,1375 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Reverse-Cascade Bayesian Resolver (R1b) — LPAP v3</title>
+<style>
+  :root {
+    --bg: #0f1218;
+    --surface: #171c26;
+    --surface-2: #1f2634;
+    --border: #2c364a;
+    --text: #e6ecf5;
+    --muted: #93a1b8;
+    --accent: #58a6ff;
+    --teal: #2dd4bf;
+    --amber: #f59e0b;
+    --coral: #fb7185;
+    --purple: #a78bfa;
+    --green: #4ade80;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    line-height: 1.55;
+    font-size: 14px;
+  }
+
+  header {
+    position: sticky;
+    top: 0;
+    z-index: 50;
+    background: rgba(15, 18, 24, 0.92);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+    padding: 12px 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .brand h1 {
+    font-size: 16px;
+    margin: 0;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+  .pill {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: rgba(167, 139, 250, 0.14);
+    color: var(--purple);
+    border: 1px solid rgba(167, 139, 250, 0.35);
+  }
+  .pill.teal {
+    background: rgba(45, 212, 191, 0.14);
+    color: var(--teal);
+    border-color: rgba(45, 212, 191, 0.35);
+  }
+  .pill.accent {
+    background: rgba(88, 166, 255, 0.14);
+    color: var(--accent);
+    border-color: rgba(88, 166, 255, 0.35);
+  }
+  .pill.amber {
+    background: rgba(245, 158, 11, 0.14);
+    color: var(--amber);
+    border-color: rgba(245, 158, 11, 0.35);
+  }
+  nav {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  nav a {
+    color: var(--muted);
+    text-decoration: none;
+    font-size: 12px;
+    padding: 5px 10px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    transition: all 0.15s;
+  }
+  nav a:hover {
+    color: var(--text);
+    background: var(--surface);
+    border-color: var(--border);
+  }
+
+  main {
+    max-width: 1180px;
+    margin: 0 auto;
+    padding: 24px 24px 68px;
+    display: flex;
+    flex-direction: column;
+    gap: 26px;
+  }
+
+  .hero {
+    background: linear-gradient(135deg, rgba(167, 139, 250, 0.09), rgba(88, 166, 255, 0.06) 55%, rgba(45, 212, 191, 0.06));
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 24px 26px;
+  }
+  .hero h2 {
+    margin: 0 0 8px;
+    font-size: 22px;
+    letter-spacing: -0.02em;
+  }
+  .hero p {
+    margin: 0 0 16px;
+    color: var(--muted);
+    max-width: 880px;
+    font-size: 14.5px;
+  }
+  .hero strong { color: var(--text); }
+
+  .kpi-row {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 12px;
+  }
+  .kpi {
+    background: rgba(18, 22, 31, 0.85);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+  }
+  .kpi .k-label {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+  }
+  .kpi .k-val {
+    font-family: var(--mono);
+    font-size: 19px;
+    font-weight: 700;
+    margin-top: 3px;
+  }
+  .kpi .k-sub {
+    font-size: 11.5px;
+    color: var(--muted);
+    margin-top: 2px;
+  }
+
+  section {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 22px 24px;
+  }
+  .sec-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 16px;
+  }
+  .sec-head h2 {
+    margin: 0;
+    font-size: 17px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .sec-num {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--purple);
+    background: rgba(167, 139, 250, 0.12);
+    border: 1px solid rgba(167, 139, 250, 0.3);
+    padding: 2px 7px;
+    border-radius: 6px;
+  }
+  .sec-sub {
+    color: var(--muted);
+    font-size: 13px;
+    margin: 4px 0 0;
+  }
+
+  .svg-wrap {
+    width: 100%;
+    overflow-x: auto;
+    background: #12161f;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px;
+  }
+  svg { display: block; margin: 0 auto; }
+
+  .grid-2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 18px;
+    align-items: start;
+  }
+  .grid-2-wide {
+    display: grid;
+    grid-template-columns: 1.25fr 1fr;
+    gap: 18px;
+    align-items: start;
+  }
+  .grid-4 {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 12px;
+  }
+  @media (max-width: 980px) {
+    .grid-2, .grid-2-wide { grid-template-columns: 1fr; }
+    .grid-4 { grid-template-columns: repeat(2, 1fr); }
+  }
+  @media (max-width: 580px) {
+    .grid-4 { grid-template-columns: 1fr; }
+  }
+
+  .card {
+    background: #12161f;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px;
+  }
+  .card h3 {
+    margin: 0 0 10px;
+    font-size: 14px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .card h3 .pill { margin-left: auto; }
+
+  .eq-box {
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.72;
+    background: #0d1017;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 14px;
+    overflow-x: auto;
+    color: #dbe6f7;
+  }
+  .eq-box .cm { color: #6e7e98; }
+  .eq-box .hl-t { color: var(--teal); font-weight: 600; }
+  .eq-box .hl-a { color: var(--accent); font-weight: 600; }
+  .eq-box .hl-w { color: var(--amber); font-weight: 600; }
+  .eq-box .hl-c { color: var(--coral); font-weight: 600; }
+  .eq-box .hl-p { color: var(--purple); font-weight: 600; }
+  .eq-box .hl-g { color: var(--green); font-weight: 600; }
+
+  code {
+    font-family: var(--mono);
+    font-size: 12px;
+    background: rgba(167, 139, 250, 0.1);
+    border: 1px solid rgba(167, 139, 250, 0.22);
+    padding: 1px 5px;
+    border-radius: 4px;
+    color: #ded3ff;
+  }
+
+  .callout {
+    border-left: 3px solid var(--purple);
+    background: rgba(167, 139, 250, 0.08);
+    border-radius: 0 8px 8px 0;
+    padding: 12px 14px;
+    font-size: 13px;
+    margin-top: 14px;
+  }
+  .callout.teal {
+    border-left-color: var(--teal);
+    background: rgba(45, 212, 191, 0.07);
+  }
+  .callout.amber {
+    border-left-color: var(--amber);
+    background: rgba(245, 158, 11, 0.08);
+  }
+  .callout.coral {
+    border-left-color: var(--coral);
+    background: rgba(251, 113, 133, 0.08);
+  }
+  .callout strong { color: var(--text); }
+
+  .feat-card {
+    background: #12161f;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 13px 14px;
+  }
+  .feat-card h4 {
+    margin: 0 0 8px;
+    font-size: 12.5px;
+    font-family: var(--mono);
+    display: flex;
+    justify-content: space-between;
+  }
+  .feat-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .feat-list li code {
+    font-size: 11px;
+    padding: 1px 4px;
+  }
+
+  table.spec {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+  }
+  table.spec th, table.spec td {
+    text-align: left;
+    padding: 9px 11px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+  table.spec th {
+    color: var(--muted);
+    font-size: 11.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    background: #12161f;
+  }
+  table.spec tr:last-child td { border-bottom: none; }
+
+  /* Interactive controls */
+  .sim-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 14px;
+    background: #12161f;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 16px;
+    margin-bottom: 14px;
+  }
+  .ctrl-group {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12.5px;
+  }
+  .ctrl-group label { color: var(--muted); white-space: nowrap; }
+  .ctrl-val {
+    font-family: var(--mono);
+    font-size: 12.5px;
+    color: var(--purple);
+    min-width: 42px;
+  }
+  button.btn {
+    background: var(--surface-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 6px 11px;
+    font-size: 12px;
+    font-family: var(--sans);
+    cursor: pointer;
+    transition: all 0.15s;
+  }
+  button.btn:hover { border-color: var(--purple); background: #262a42; }
+  button.btn.active {
+    background: rgba(167, 139, 250, 0.18);
+    border-color: var(--purple);
+    color: var(--purple);
+  }
+  input[type="range"] {
+    accent-color: var(--purple);
+    cursor: pointer;
+  }
+
+  /* Probability bars */
+  .prob-row {
+    display: grid;
+    grid-template-columns: 78px 1fr 56px;
+    align-items: center;
+    gap: 8px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    margin-bottom: 7px;
+  }
+  .bar-bg {
+    height: 12px;
+    background: #1a2030;
+    border-radius: 6px;
+    overflow: hidden;
+  }
+  .bar-fg {
+    height: 100%;
+    border-radius: 6px;
+    transition: width 0.2s;
+  }
+
+  /* Sinkhorn transport matrix */
+  .sk-table {
+    width: 100%;
+    border-collapse: separate;
+    border-spacing: 5px;
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+  .sk-table th {
+    color: var(--muted);
+    font-weight: 600;
+    padding: 5px;
+    text-align: center;
+  }
+  .sk-table th.r-hdr { text-align: right; padding-right: 8px; white-space: nowrap; }
+  .sk-table td {
+    text-align: center;
+    padding: 8px 6px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: #0d1017;
+    transition: background 0.2s;
+  }
+  .sk-table td.sum-cell {
+    background: #171c26;
+    border-style: dashed;
+    font-weight: 700;
+  }
+  .sk-table tr.slack-row td {
+    border-color: rgba(245, 158, 11, 0.45);
+  }
+  .sk-table td.winner {
+    box-shadow: 0 0 0 1.5px var(--green) inset;
+  }
+  .sk-table td.collision {
+    box-shadow: 0 0 0 1.5px var(--coral) inset;
+  }
+
+  footer {
+    text-align: center;
+    color: var(--muted);
+    font-size: 12px;
+    padding: 12px;
+    border-top: 1px solid var(--border);
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <h1>Reverse-Cascade Bayesian Resolver (R1b)</h1>
+    <span class="pill">4L · 128d · 4H</span>
+    <span class="pill teal">3.08M total (3 tiers)</span>
+    <span class="pill amber">Slack-0 Sinkhorn (8 iters)</span>
+  </div>
+  <nav>
+    <a href="#problem">1. Inverse Problem</a>
+    <a href="#pipeline">2. 4-Stage Architecture</a>
+    <a href="#bayes">3. Eviction-Ceiling Bayes</a>
+    <a href="#features">4. 16 Features &amp; Gradients</a>
+    <a href="#head-rope">5. Per-Lane Head &amp; RoPE</a>
+    <a href="#sinkhorn">6. Slack-0 Sinkhorn</a>
+    <a href="#results">7. Budget &amp; Metrics</a>
+  </nav>
+</header>
+
+<main>
+  <!-- HERO -->
+  <div class="hero" id="problem">
+    <h2>Inverting Robin-Hood Hashing With Physics, Per-Lane Classifiers, and Partial-Matching Sinkhorn</h2>
+    <p>
+      Over the wire, LPAP transmits only each bucket's signed amplitude <code>a<sub>b</sub></code> and displacement
+      <code>d*<sub>b</sub> ∈ {0..k<sub>max</sub>−1}</code> — <strong>never the probe index <code>p*<sub>b</sub> ∈ {0..P−1}</code></strong>,
+      saving <code>log₂ P</code> bits per bucket (<code>3 / 2 / 1</code> bits at <code>c128 / c256 / c512</code>).
+      Because <code>(b, d*<sub>b</sub>)</code> identifies the exact source lane <code>l<sub>b</sub> = (b − d*<sub>b</sub>) mod C</code>,
+      the <strong>Resolver</strong> only needs to pick which of the <code>P</code> probes in lane <code>l<sub>b</sub></code> produced
+      <code>a<sub>b</sub></code>. Instead of asking a heavy generic Transformer to rediscover Robin-Hood mechanics from scratch,
+      <strong>R1b</strong> embeds the exact inverse physics directly into the model.
+    </p>
+    <div class="kpi-row">
+      <div class="kpi">
+        <div class="k-label">Total Params (3 Tiers)</div>
+        <div class="k-val" style="color: var(--teal);">3.08M</div>
+        <div class="k-sub">~1.03M/tier (5× smaller than 8L/256d)</div>
+      </div>
+      <div class="kpi">
+        <div class="k-label">Probe Accuracy</div>
+        <div class="k-val" style="color: var(--purple);">95.4 / 97.0 / 97.0%</div>
+        <div class="k-sub">Raw argmax accuracy on c128 / c256 / c512</div>
+      </div>
+      <div class="kpi">
+        <div class="k-label">Energy-Weighted wAcc</div>
+        <div class="k-val" style="color: var(--green);">99.91 / 99.96 / 99.98%</div>
+        <div class="k-sub">Near-oracle placement of significant energy</div>
+      </div>
+      <div class="kpi">
+        <div class="k-label">Training Contract</div>
+        <div class="k-val" style="color: var(--amber);">Detached CE Only</div>
+        <div class="k-sub"><code>probe_ce</code> on detached <code>(a, w)</code></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- SECTION 1: FULL 4-STAGE ARCHITECTURE -->
+  <section id="pipeline">
+    <div class="sec-head">
+      <div>
+        <h2><span class="sec-num">01</span> End-to-End 4-Stage Architecture (<code>src/lpap/resolver.py</code>)</h2>
+        <p class="sec-sub">
+          Every stage uses strictly transmitted inputs <code>(a, w)</code> (zero probe leakage) and remains differentiable with respect to both <code>a</code> and soft <code>w</code> so reconstruction gradients flow cleanly back into the <code>energizer</code> via <code>resolver_through</code>.
+        </p>
+      </div>
+    </div>
+
+    <div class="svg-wrap">
+      <svg viewBox="0 0 1050 385" width="100%" style="max-width: 1050px;" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <marker id="ar-p" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#a78bfa"/>
+          </marker>
+          <marker id="ar-t" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#2dd4bf"/>
+          </marker>
+          <marker id="ar-a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#58a6ff"/>
+          </marker>
+          <marker id="ar-w" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#f59e0b"/>
+          </marker>
+          <marker id="ar-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#4ade80"/>
+          </marker>
+          <marker id="ar-m" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#6e7e98"/>
+          </marker>
+        </defs>
+
+        <!-- Input Box -->
+        <rect x="14" y="136" width="132" height="106" rx="10" fill="#1f2634" stroke="#58a6ff" stroke-width="1.6"/>
+        <text x="80" y="160" text-anchor="middle" fill="#e6ecf5" font-family="ui-monospace, monospace" font-size="12" font-weight="700">Transmitted</text>
+        <text x="80" y="182" text-anchor="middle" fill="#58a6ff" font-family="ui-monospace, monospace" font-size="11">a  (B, C)</text>
+        <text x="80" y="200" text-anchor="middle" fill="#2dd4bf" font-family="ui-monospace, monospace" font-size="11">w  (B, C, K)</text>
+        <text x="80" y="224" text-anchor="middle" fill="#93a1b8" font-family="sans-serif" font-size="10.2">No probe info!</text>
+
+        <!-- TOP TRACK: Stage 1 Analytical Bayes Prior -->
+        <rect x="190" y="18" width="388" height="114" rx="10" fill="rgba(45,212,191,0.08)" stroke="#2dd4bf" stroke-width="1.5"/>
+        <text x="206" y="40" fill="#2dd4bf" font-family="ui-monospace, monospace" font-size="12" font-weight="700">STAGE 1 · Analytical Eviction-Ceiling Bayes Prior (fp32)</text>
+        <text x="206" y="61" fill="#e6ecf5" font-family="ui-monospace, monospace" font-size="11">M_l    = min_{j ∈ W(l)} |a_j|    (exact LPAP ceiling, detached)</text>
+        <text x="206" y="80" fill="#e6ecf5" font-family="ui-monospace, monospace" font-size="11">s_keep = log N(a_b ; μ₀[l,p], σ₀[l,p]²)   (live ∂/∂a, ∂/∂w)</text>
+        <text x="206" y="99" fill="#e6ecf5" font-family="ui-monospace, monospace" font-size="11">s_drop = log P(|X| ≤ M_l)  via exact erf + Gaussian tail</text>
+        <text x="206" y="119" fill="#4ade80" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">bayes_skip = s_keep − λ · s_drop   (shape B, C, P)</text>
+
+        <!-- BOTTOM TRACK: Stage 2 Input Embeddings + 4L Transformer -->
+        <rect x="190" y="162" width="212" height="202" rx="10" fill="#171c26" stroke="#a78bfa" stroke-width="1.4"/>
+        <text x="204" y="184" fill="#a78bfa" font-family="ui-monospace, monospace" font-size="11.8" font-weight="700">STAGE 2a · 6 Token Streams</text>
+        <text x="204" y="206" fill="#4ade80" font-family="ui-monospace, monospace" font-size="10.5">+ amp_proj([a, a/rms])</text>
+        <text x="204" y="226" fill="#4ade80" font-family="ui-monospace, monospace" font-size="10.5">+ source_lane(w)</text>
+        <text x="204" y="246" fill="#4ade80" font-family="ui-monospace, monospace" font-size="10.5">+ dib(w)</text>
+        <text x="204" y="266" fill="#93a1b8" font-family="ui-monospace, monospace" font-size="10.5">+ bucket(b)          [0-init]</text>
+        <text x="204" y="286" fill="#f59e0b" font-family="ui-monospace, monospace" font-size="10.5">+ rich_mlp(16 stats) [detach]</text>
+        <text x="204" y="306" fill="#f59e0b" font-family="ui-monospace, monospace" font-size="10.5">+ bayes_proj(s_k,s_d)[detach]</text>
+        <rect x="204" y="320" width="184" height="32" rx="6" fill="#0d1017" stroke="#2c364a"/>
+        <text x="296" y="340" text-anchor="middle" fill="#cde3ff" font-family="ui-monospace, monospace" font-size="10.5">h₀ ∈ ℝ^{B × C × 128}</text>
+
+        <!-- Transformer Stack -->
+        <rect x="434" y="186" width="144" height="154" rx="10" fill="#171c26" stroke="#a78bfa" stroke-width="1.5"/>
+        <text x="506" y="210" text-anchor="middle" fill="#a78bfa" font-family="ui-monospace, monospace" font-size="12" font-weight="700">STAGE 2b</text>
+        <text x="506" y="232" text-anchor="middle" fill="#e6ecf5" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">4× Transformer</text>
+        <text x="506" y="252" text-anchor="middle" fill="#93a1b8" font-family="ui-monospace, monospace" font-size="10.5">d = 128, H = 4</text>
+        <text x="506" y="271" text-anchor="middle" fill="#2dd4bf" font-family="ui-monospace, monospace" font-size="10.5">Circular RoPE</text>
+        <text x="506" y="289" text-anchor="middle" fill="#93a1b8" font-family="ui-monospace, monospace" font-size="10.2">Pre-LN + 4× GELU</text>
+        <text x="506" y="315" text-anchor="middle" fill="#cde3ff" font-family="ui-monospace, monospace" font-size="10.5">→ output_norm</text>
+
+        <!-- Stage 3: PerLaneProbeHead -->
+        <rect x="614" y="186" width="172" height="154" rx="10" fill="#171c26" stroke="#58a6ff" stroke-width="1.5"/>
+        <text x="700" y="210" text-anchor="middle" fill="#58a6ff" font-family="ui-monospace, monospace" font-size="12" font-weight="700">STAGE 3</text>
+        <text x="700" y="232" text-anchor="middle" fill="#e6ecf5" font-family="ui-monospace, monospace" font-size="11.3" font-weight="700">PerLaneProbeHead</text>
+        <text x="700" y="254" text-anchor="middle" fill="#93a1b8" font-family="ui-monospace, monospace" font-size="10.3">W[l, p]ᵀ h_b + b[l, p]</text>
+        <text x="700" y="274" text-anchor="middle" fill="#2dd4bf" font-family="ui-monospace, monospace" font-size="10.3">Batched GEMM (bmm)</text>
+        <text x="700" y="294" text-anchor="middle" fill="#93a1b8" font-family="ui-monospace, monospace" font-size="10.2">soft-weighted by w</text>
+        <text x="700" y="320" text-anchor="middle" fill="#cde3ff" font-family="ui-monospace, monospace" font-size="10.5">residual ∈ ℝ^{B×C×P}</text>
+
+        <!-- Add Circle -->
+        <circle cx="820" cy="140" r="18" fill="#1f2634" stroke="#4ade80" stroke-width="2"/>
+        <text x="820" y="146" text-anchor="middle" fill="#4ade80" font-family="ui-monospace, monospace" font-size="20" font-weight="700">+</text>
+
+        <!-- Stage 4: Slack-0 Sinkhorn -->
+        <rect x="866" y="72" width="170" height="232" rx="10" fill="rgba(245,158,11,0.10)" stroke="#f59e0b" stroke-width="1.6"/>
+        <text x="951" y="96" text-anchor="middle" fill="#f59e0b" font-family="ui-monospace, monospace" font-size="12" font-weight="700">STAGE 4</text>
+        <text x="951" y="118" text-anchor="middle" fill="#e6ecf5" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">Slack-0 Sinkhorn</text>
+        <text x="951" y="138" text-anchor="middle" fill="#fde68a" font-family="ui-monospace, monospace" font-size="10.5">8 fp32 iterations</text>
+        <rect x="880" y="152" width="142" height="84" rx="7" fill="#0d1017" stroke="#2c364a"/>
+        <text x="951" y="172" text-anchor="middle" fill="#93a1b8" font-family="ui-monospace, monospace" font-size="10">row sum (bucket) = 1</text>
+        <text x="951" y="191" text-anchor="middle" fill="#f59e0b" font-family="ui-monospace, monospace" font-size="10">slack row = P − m_l</text>
+        <text x="951" y="210" text-anchor="middle" fill="#2dd4bf" font-family="ui-monospace, monospace" font-size="10">col sum (l, p) = 1</text>
+        <text x="951" y="227" text-anchor="middle" fill="#6e7e98" font-family="sans-serif" font-size="9.5">scaled by exp(log_temp)</text>
+
+        <text x="951" y="264" text-anchor="middle" fill="#4ade80" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">log P(p | a, w)</text>
+        <text x="951" y="284" text-anchor="middle" fill="#93a1b8" font-family="ui-monospace, monospace" font-size="10.5">fp32 (B, C, P)</text>
+
+        <!-- Wiring arrows -->
+        <path d="M 146 164 L 188 76" stroke="#2dd4bf" stroke-width="2" fill="none" marker-end="url(#ar-t)"/>
+        <path d="M 146 212 L 188 256" stroke="#a78bfa" stroke-width="2" fill="none" marker-end="url(#ar-p)"/>
+        <!-- Detached s_keep/s_drop arrow down into stage 2a -->
+        <path d="M 296 132 L 296 160" stroke="#f59e0b" stroke-width="1.6" stroke-dasharray="4 3" fill="none" marker-end="url(#ar-w)"/>
+        <text x="303" y="151" fill="#f59e0b" font-family="ui-monospace, monospace" font-size="9.5">detach / 5</text>
+
+        <!-- Stage 2a -> 2b -> 3 -->
+        <line x1="402" y1="262" x2="432" y2="262" stroke="#a78bfa" stroke-width="2" marker-end="url(#ar-p)"/>
+        <line x1="578" y1="262" x2="612" y2="262" stroke="#58a6ff" stroke-width="2" marker-end="url(#ar-a)"/>
+
+        <!-- Bayes skip to + -->
+        <path d="M 578 76 L 820 76 L 820 120" stroke="#2dd4bf" stroke-width="2" fill="none" marker-end="url(#ar-t)"/>
+        <text x="696" y="69" text-anchor="middle" fill="#2dd4bf" font-family="ui-monospace, monospace" font-size="10.5">bayes_skip (analytical log-odds)</text>
+
+        <!-- Stage 3 to + -->
+        <path d="M 786 262 L 820 262 L 820 160" stroke="#58a6ff" stroke-width="2" fill="none" marker-end="url(#ar-a)"/>
+
+        <!-- + to Stage 4 -->
+        <line x1="838" y1="140" x2="864" y2="140" stroke="#4ade80" stroke-width="2" marker-end="url(#ar-g)"/>
+      </svg>
+    </div>
+  </section>
+
+  <!-- SECTION 2: EVICTION-CEILING BAYES PRIOR -->
+  <section id="bayes">
+    <div class="sec-head">
+      <div>
+        <h2><span class="sec-num">02</span> Reverse-Cascade Physics: The Eviction-Ceiling Bayes Prior</h2>
+        <p class="sec-sub">
+          Even before a single Transformer layer runs, LPAP's Robin-Hood eviction rule tells us an exact inequality about every <em>unobserved</em> probe in lane <code>l</code>.
+        </p>
+      </div>
+    </div>
+
+    <div class="grid-2" style="margin-bottom: 18px;">
+      <div class="card">
+        <h3>Why Evicted Probes Must Lie Below <code>M<sub>l</sub></code></h3>
+        <p style="margin: 0 0 10px; color: var(--muted);">
+          Every probe starting in lane <code>l</code> gets exactly <code>k<sub>max</sub></code> chances to win a bucket inside its cyclic probe window:
+        </p>
+        <div class="eq-box" style="margin-bottom: 10px;">
+W(l) = { l, (l + 1) mod C, …, (l + k_max − 1) mod C }
+<span class="hl-t">M_l  = min_{j ∈ W(l)} |a_j|</span>   <span class="cm">// exact LPAP eviction ceiling!</span>
+        </div>
+        <p style="margin: 0 0 10px; color: var(--muted);">
+          If a probe <code>q</code> from lane <code>l</code> was <strong>evicted</strong> (failed to survive anywhere in <code>W(l)</code>),
+          it lost to the final incumbent of <em>every</em> bucket in <code>W(l)</code>. Therefore:
+        </p>
+        <div class="eq-box">
+<span class="cm">// Necessary condition for every evicted probe q in lane l:</span>
+∀ evicted q ∈ lane l :   <span class="hl-w">|e[l, q]| ≤ M_l</span>
+
+<span class="cm">// Joint likelihood that probe p survived with a_b while q ≠ p evicted:</span>
+L(p) = P(X_p = a_b) · Π_{q ≠ p} P(|X_q| ≤ M_l)
+     = [ Π_q P(|X_q| ≤ M_l) ] · <span class="hl-g">P(X_p = a_b) / P(|X_p| ≤ M_l)</span>
+
+<span class="cm">// Dropping the p-independent constant and taking logs:</span>
+<span class="hl-t">bayes_skip(p)</span> = <span class="hl-a">log N(a_b; μ_p, σ_p²)</span> − <span class="hl-w">λ · log P(|X_p| ≤ M_l)</span>
+              =        <span class="hl-a">s_keep0</span>        − <span class="hl-w">λ · s_drop0</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Exact Differentiable <code>log_evict_prob(M, μ, σ)</code></h3>
+        <p style="margin: 0 0 10px; color: var(--muted);">
+          Each coordinate <code>(l, p)</code> learns a Gaussian marginal <code>(μ₀[l,p], log σ₀[l,p])</code> (only <code>2N = 2,048</code> params total!).
+          The eviction probability <code>P(|X| ≤ M)</code> for <code>X ~ N(μ, σ²)</code> has a closed-form <code>erf</code> expression,
+          with a smooth Gaussian-tail fallback in the deep tail so fp32 never underflows to <code>-inf</code>:
+        </p>
+        <div class="eq-box" style="margin-bottom: 10px;">
+p     = 0.5 · [ erf((M − μ)/(√2 σ)) − erf((−M − μ)/(√2 σ)) ]
+dist  = relu(|μ| − M)
+asymp = −0.5 · (dist / σ)² − 1.5
+<span class="hl-t">s_drop</span> = clamp(where(p &gt; 1e-5, log(p), asymp), -30, 0)
+        </div>
+        <div class="callout teal">
+          <strong>Intuition ("The Dog That Didn't Bark"):</strong>
+          Suppose probe <code>p0</code> has huge variance (<code>σ = 2.6</code>, almost never smaller than <code>M<sub>l</sub></code>) and probe <code>p2</code> is tiny (<code>σ = 0.35</code>).
+          If we observe <code>a<sub>b</sub> = 0.65</code> with ceiling <code>M<sub>l</sub> = 0.50</code>, raw <code>s_keep</code> prefers <code>p2</code> —
+          <strong>but subtracting <code>s_drop</code> realizes <code>p0</code> had only a ~15% chance of being silently evicted below <code>0.50</code></strong>,
+          strongly boosting <code>p0</code>!
+        </div>
+      </div>
+    </div>
+
+    <!-- Interactive Eviction-Ceiling Bayes Playground -->
+    <div class="card">
+      <h3>Interactive Eviction-Ceiling Playground <span class="pill teal">Live exact erf math</span></h3>
+      <div class="sim-controls" style="margin-top: 8px;">
+        <div class="ctrl-group">
+          <label>Preset:</label>
+          <button class="btn active" data-bpreset="trap">Ceiling Trap (a=0.55, M=0.45)</button>
+          <button class="btn" data-bpreset="tiny">Tight Ceiling (a=0.35, M=0.20)</button>
+          <button class="btn" data-bpreset="outlier">Huge Outlier (a=3.10, M=0.80)</button>
+        </div>
+        <div class="ctrl-group">
+          <label for="bAmp">Observed <code>a<sub>b</sub></code>:</label>
+          <input id="bAmp" type="range" min="-3.5" max="3.5" step="0.05" value="0.55" style="width: 110px;">
+          <span id="bAmpVal" class="ctrl-val">0.55</span>
+        </div>
+        <div class="ctrl-group">
+          <label for="bCeil">Ceiling <code>M<sub>l</sub></code>:</label>
+          <input id="bCeil" type="range" min="0.05" max="2.5" step="0.05" value="0.45" style="width: 100px;">
+          <span id="bCeilVal" class="ctrl-val">0.45</span>
+        </div>
+        <div class="ctrl-group">
+          <label for="bLam"><code>λ</code> (evict_scale):</label>
+          <input id="bLam" type="range" min="0.0" max="1.5" step="0.05" value="1.00" style="width: 90px;">
+          <span id="bLamVal" class="ctrl-val">1.00</span>
+        </div>
+      </div>
+
+      <div class="grid-2-wide">
+        <div>
+          <svg id="bayesPlot" viewBox="0 0 540 230" width="100%" style="background:#0d1017; border:1px solid var(--border); border-radius:8px;"></svg>
+        </div>
+        <div style="display:flex; flex-direction:column; gap:14px;">
+          <div>
+            <div style="font-size:12px; color:var(--muted); margin-bottom:6px; font-weight:600;">
+              Naive Marginal Only — <code>softmax(s_keep)</code>
+            </div>
+            <div id="naiveBars"></div>
+          </div>
+          <div>
+            <div style="font-size:12px; color:var(--teal); margin-bottom:6px; font-weight:600;">
+              Eviction-Aware Bayes — <code>softmax(s_keep − λ·s_drop)</code>
+            </div>
+            <div id="bayesBars"></div>
+          </div>
+          <div id="bayesVerdict" style="font-size:12px; color:var(--muted); background:#0d1017; border:1px solid var(--border); border-radius:7px; padding:9px 11px;"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 3: 16 RICH FEATURES & GRADIENT HYGIENE -->
+  <section id="features">
+    <div class="sec-head">
+      <div>
+        <h2><span class="sec-num">03</span> The 16 Detached Rich Features &amp; Gradient Hygiene</h2>
+        <p class="sec-sub">
+          Inside <code>_compute_features</code> (fp32, <code>torch.no_grad()</code>), every bucket receives 16 hand-crafted scale, lane-sibling, and LPAP-window statistics projected through a 2-layer GELU MLP with zero-initialized output head.
+        </p>
+      </div>
+    </div>
+
+    <div class="grid-4">
+      <div class="feat-card">
+        <h4 style="color: var(--accent);">1–6 · Amplitude &amp; Scale <span>6</span></h4>
+        <ul class="feat-list">
+          <li><code>a</code> — raw signed amplitude</li>
+          <li><code>asinh(a / 0.1)</code> — log-compressed raw</li>
+          <li><code>n = a / rms</code> — RMS-normed amp</li>
+          <li><code>asinh(n / 0.1)</code> — log-compressed normed</li>
+          <li><code>½ log(1 + (n/0.1)²)</code> — symmetric log-mag</li>
+          <li><code>log(rms)</code> — global sample energy scale</li>
+        </ul>
+      </div>
+
+      <div class="feat-card">
+        <h4 style="color: var(--teal);">7–8 · Global Relative Rank <span>2</span></h4>
+        <ul class="feat-list">
+          <li><code>log|a| − log min_j |a_j|</code> — headroom above global floor</li>
+          <li><code>log|a| − mean_j log|a_j|</code> — log-magnitude relative to code average</li>
+        </ul>
+      </div>
+
+      <div class="feat-card">
+        <h4 style="color: var(--purple);">9–12 · Same-Lane Siblings <span>4</span></h4>
+        <ul class="feat-list">
+          <li><code>log(1 + occ_b)</code> — # buckets from same lane <code>l</code></li>
+          <li><code>1 / max(occ_b, 0.5)</code> — inverse lane occupancy</li>
+          <li><code>log|a| − ½ log(lane_mean_sq)</code> — vs. sibling RMS</li>
+          <li><code>asinh((n − lane_mean_n)/0.1)</code> — signed delta vs. siblings</li>
+        </ul>
+      </div>
+
+      <div class="feat-card">
+        <h4 style="color: var(--amber);">13–16 · Exact Window W(l) <span>4</span></h4>
+        <ul class="feat-list">
+          <li><code>log|a| − log M_l</code> — margin above eviction ceiling</li>
+          <li><code>log M_l − log rms</code> — normalized lane ceiling</li>
+          <li><code>log|a| − mean_{W(l)} log|a_j|</code> — vs. window mean</li>
+          <li><code>max_{W(l)} log|a_j| − log|a|</code> — gap below window peak</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="callout amber">
+      <strong>Gradient Hygiene (Why <code>rich</code>, <code>M<sub>l</sub></code>, and <code>bayes_in</code> are <code>.detach()</code>ed):</strong>
+      During reconstruction training (<code>L_rec</code>), gradients flow <em>through</em> the Resolver via <code>resolver_through</code> back into <code>(a, w)</code> and into the <code>energizer</code>.
+      Detaching the 16 window/lane stats and the Transformer's copy of <code>(s_keep, s_drop)</code> prevents noisy non-smooth gradients (from <code>amin</code>, <code>amax</code>, <code>1/occ</code>) from corrupting the energizer while keeping clean analytical gradients live through <code>amp_proj</code>, <code>source_lane</code>, <code>dib</code>, <code>s_keep0</code>, <code>PerLaneProbeHead</code>, and <code>sinkhorn_slack_zero</code>. Meanwhile, <code>res_ce</code> trains <code>rich_features</code> and <code>bayes_proj</code> weights normally on detached <code>(a, w)</code>!
+    </div>
+  </section>
+
+  <!-- SECTION 4: PER-LANE PROBE HEAD & CIRCULAR ROPE -->
+  <section id="head-rope">
+    <div class="sec-head">
+      <div>
+        <h2><span class="sec-num">04</span> <code>PerLaneProbeHead</code> &amp; Circular RoPE</h2>
+        <p class="sec-sub">
+          Two structural biases matched directly to LPAP's lane table <code>G ∈ {0..N−1}^{C×P}</code> and circular ring topology.
+        </p>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <h3>Per-Lane Batched-GEMM Classifier <span class="pill accent">132,096 params</span></h3>
+        <div class="svg-wrap" style="padding:10px; margin-bottom:10px;">
+          <svg viewBox="0 0 460 175" width="100%" xmlns="http://www.w3.org/2000/svg">
+            <!-- Shared head (old) -->
+            <rect x="8" y="10" width="190" height="154" rx="8" fill="#171c26" stroke="#fb7185" stroke-opacity="0.5"/>
+            <text x="103" y="30" text-anchor="middle" fill="#fb7185" font-family="ui-monospace, monospace" font-size="11" font-weight="700">Old: Shared Linear(d → P)</text>
+            <text x="103" y="50" text-anchor="middle" fill="#93a1b8" font-family="sans-serif" font-size="10.5">One weight matrix for all C lanes</text>
+            <rect x="26" y="66" width="154" height="36" rx="5" fill="#0d1017" stroke="#2c364a"/>
+            <text x="103" y="88" text-anchor="middle" fill="#e6ecf5" font-family="ui-monospace, monospace" font-size="10.5">W_shared @ h_b</text>
+            <text x="103" y="124" text-anchor="middle" fill="#93a1b8" font-family="sans-serif" font-size="10.2">Forced to decode lane identity</text>
+            <text x="103" y="139" text-anchor="middle" fill="#93a1b8" font-family="sans-serif" font-size="10.2">and probe stats inside MLP!</text>
+
+            <!-- Arrow -->
+            <text x="219" y="92" text-anchor="middle" fill="#2dd4bf" font-family="ui-monospace, monospace" font-size="18">→</text>
+
+            <!-- PerLaneProbeHead (new) -->
+            <rect x="240" y="10" width="212" height="154" rx="8" fill="rgba(45,212,191,0.08)" stroke="#2dd4bf"/>
+            <text x="346" y="30" text-anchor="middle" fill="#2dd4bf" font-family="ui-monospace, monospace" font-size="11" font-weight="700">R1b: PerLaneProbeHead</text>
+            <text x="346" y="50" text-anchor="middle" fill="#93a1b8" font-family="sans-serif" font-size="10.5">Dedicated W[l, p] ∈ ℝ^{C×P×d}</text>
+            <rect x="254" y="64" width="184" height="52" rx="5" fill="#0d1017" stroke="#2c364a"/>
+            <text x="346" y="83" text-anchor="middle" fill="#4ade80" font-family="ui-monospace, monospace" font-size="10.2">w_src = W[source_lanes]</text>
+            <text x="346" y="101" text-anchor="middle" fill="#e6ecf5" font-family="ui-monospace, monospace" font-size="10.2">Σ_d w[b,d]·(bmm(h_b, w_src)+b)</text>
+            <text x="346" y="136" text-anchor="middle" fill="#2dd4bf" font-family="sans-serif" font-size="10.2">Zero (B,C,K,P,d) blowup;</text>
+            <text x="346" y="151" text-anchor="middle" fill="#2dd4bf" font-family="sans-serif" font-size="10.2">exact for soft STE w!</text>
+          </svg>
+        </div>
+        <p style="margin:0; color:var(--muted); font-size:12.8px;">
+          Because <code>G[l, p]</code> maps each lane <code>l</code> to an independent random set of <code>P</code> energy coordinates,
+          giving every coordinate <code>(l, p)</code> its own bilinear probe vector <code>W[l, p] ∈ ℝ<sup>128</sup></code> costs only
+          <code>C · P · (d + 1) = 1024 × 129 = 132,096</code> params — <strong>invariant to <code>C</code></strong>!
+        </p>
+      </div>
+
+      <div class="card">
+        <h3>Circular RoPE on the Bucket Ring <span class="pill">src/lpap/transformer.py</span></h3>
+        <div class="svg-wrap" style="padding:10px; margin-bottom:10px;">
+          <svg viewBox="0 0 460 175" width="100%" xmlns="http://www.w3.org/2000/svg">
+            <!-- Ring diagram -->
+            <circle cx="110" cy="90" r="58" fill="none" stroke="#2c364a" stroke-width="2" stroke-dasharray="4 3"/>
+            <g font-family="ui-monospace, monospace" font-size="10" text-anchor="middle">
+              <circle cx="110" cy="32" r="13" fill="#1f2634" stroke="#2dd4bf" stroke-width="1.6"/>
+              <text x="110" y="36" fill="#2dd4bf">b=0</text>
+              <circle cx="160" cy="61" r="13" fill="#1f2634" stroke="#58a6ff"/>
+              <text x="160" y="65" fill="#e6ecf5">1</text>
+              <circle cx="160" cy="119" r="13" fill="#1f2634" stroke="#58a6ff"/>
+              <text x="160" y="123" fill="#e6ecf5">2</text>
+              <circle cx="110" cy="148" r="13" fill="#1f2634" stroke="#58a6ff"/>
+              <text x="110" y="152" fill="#e6ecf5">…</text>
+              <circle cx="60" cy="119" r="13" fill="#1f2634" stroke="#58a6ff"/>
+              <text x="60" y="123" fill="#e6ecf5">C−2</text>
+              <circle cx="60" cy="61" r="13" fill="#1f2634" stroke="#f59e0b" stroke-width="1.6"/>
+              <text x="60" y="65" fill="#f59e0b">C−1</text>
+            </g>
+            <!-- Wrap arc between C-1 and 0 -->
+            <path d="M 70 49 Q 84 31 96 32" fill="none" stroke="#f59e0b" stroke-width="2"/>
+            <text x="110" y="94" text-anchor="middle" fill="#93a1b8" font-family="ui-monospace, monospace" font-size="10">mod C</text>
+
+            <!-- Formula box -->
+            <rect x="208" y="20" width="242" height="136" rx="8" fill="#0d1017" stroke="#2c364a"/>
+            <text x="222" y="44" fill="#a78bfa" font-family="ui-monospace, monospace" font-size="11" font-weight="700">Periodic Harmonic Frequencies</text>
+            <text x="222" y="68" fill="#e6ecf5" font-family="ui-monospace, monospace" font-size="11">θ_m(b) = (2π · m / C) · b</text>
+            <text x="222" y="88" fill="#93a1b8" font-family="ui-monospace, monospace" font-size="10.5">for m = 1, …, d_head / 2</text>
+            <text x="222" y="114" fill="#4ade80" font-family="ui-monospace, monospace" font-size="10.5">R(b + C) = R(b)  (exact period C!)</text>
+            <text x="222" y="138" fill="#93a1b8" font-family="sans-serif" font-size="10.5">Bucket C−1 attends to bucket 0</text>
+            <text x="222" y="151" fill="#93a1b8" font-family="sans-serif" font-size="10.5">at exact distance Δb = 1.</text>
+          </svg>
+        </div>
+        <p style="margin:0; color:var(--muted); font-size:12.8px;">
+          LPAP cascades wrap around modulo <code>C</code>: a displaced token from lane <code>C−1</code> lands in bucket <code>0</code>, <code>1</code>, ….
+          Standard RoPE treats <code>0</code> and <code>C−1</code> as maximally far apart; Circular RoPE makes relative attention angle depend purely on cyclic distance <code>(b₁ − b₂) mod C</code>.
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 5: SLACK-0 SINKHORN -->
+  <section id="sinkhorn">
+    <div class="sec-head">
+      <div>
+        <h2><span class="sec-num">05</span> Differentiable Slack-0 Partial-Matching Sinkhorn</h2>
+        <p class="sec-sub">
+          An energy coordinate <code>(l, p)</code> can be emitted by <strong>at most one</strong> bucket. Independent per-bucket softmax violates this whenever two surviving buckets from lane <code>l</code> both favor the same high-energy probe.
+        </p>
+      </div>
+    </div>
+
+    <div class="grid-2" style="margin-bottom: 18px;">
+      <div class="card">
+        <h3>Why "Slack-0"? Partial Matching Meets Eviction</h3>
+        <p style="margin: 0 0 10px; color: var(--muted);">
+          Suppose lane <code>l</code> has <code>P</code> probes, and <code>m<sub>l</sub> ≤ P</code> buckets in the code came from lane <code>l</code>
+          (so <code>P − m<sub>l</sub></code> probes were evicted). We cannot force column sums of the <code>m<sub>l</sub> × P</code> bucket matrix alone to equal <code>1</code> — that would sum to <code>P</code> instead of <code>m<sub>l</sub></code>!
+        </p>
+        <p style="margin: 0; color: var(--muted);">
+          <strong>Solution:</strong> Append one virtual <strong>evicted slack row</strong> per lane initialized to score <code>0</code> (hence <em>Slack-0</em>) with target row mass <code>P − m<sub>l</sub></code>.
+          Now every bucket row sums to <code>1</code>, the slack row sums to <code>P − m<sub>l</sub></code>, and every probe column <code>(l, p)</code> sums to <code>1</code> across surviving buckets plus slack!
+        </p>
+      </div>
+
+      <div class="card">
+        <h3>One Sinkhorn Iteration (fp32, Soft-<code>w</code> Compatible)</h3>
+        <div class="eq-box">
+<span class="cm">// Init: log_q = score * exp(log_temp),  log_s = 0</span>
+<span class="cm">// Target slack mass per lane: log_slack = log(max(P − m_l, 1e-4))</span>
+
+<span class="cm">// 1. Row normalization (each bucket → 1, each lane slack → P − m_l)</span>
+log_q ← log_q − logsumexp(log_q, dim=-1)
+log_s ← log_s − logsumexp(log_s, dim=-1) + <span class="hl-w">log_slack</span>
+
+<span class="cm">// 2. Column sum per (lane l, probe p) via scatter_add with soft w</span>
+col_sum[l, p] = exp(log_s[l, p]) + Σ_{b, d : src(b,d)=l} w[b,d]·exp(log_q[b,p])
+log_col       = log(clamp_min(col_sum, 1e-12))
+
+<span class="cm">// 3. Column normalization (pull back to buckets via soft w)</span>
+log_q[b, p] ← log_q[b, p] − Σ_d w[b, d] · log_col[src(b, d), p]
+log_s[l, p] ← log_s[l, p] − log_col[l, p]
+        </div>
+      </div>
+    </div>
+
+    <!-- Interactive Sinkhorn Simulator -->
+    <div class="card">
+      <h3>Interactive Slack-0 Sinkhorn Simulator (<code>P = 4</code> Probes in One Lane)</h3>
+      <div class="sim-controls" style="margin-top: 8px;">
+        <div class="ctrl-group">
+          <label>Scenario:</label>
+          <button class="btn active" data-spreset="collide">2 Buckets Fighting for p0 (m_l=2)</button>
+          <button class="btn" data-spreset="three">3 Survivors, 1 Evicted (m_l=3)</button>
+          <button class="btn" data-spreset="full">Full Lane (m_l=4, Doubly Stochastic)</button>
+        </div>
+        <div class="ctrl-group">
+          <label for="skIter">Iter <code>t</code>:</label>
+          <input id="skIter" type="range" min="0" max="12" step="1" value="8" style="width: 110px;">
+          <span id="skIterVal" class="ctrl-val">t = 8</span>
+          <button id="skPlay" class="btn">▶ Animate</button>
+        </div>
+        <div class="ctrl-group">
+          <label for="skTemp">Scale <code>T</code>:</label>
+          <input id="skTemp" type="range" min="0.5" max="2.5" step="0.1" value="1.2" style="width: 90px;">
+          <span id="skTempVal" class="ctrl-val">1.2×</span>
+        </div>
+      </div>
+
+      <div id="skNote" class="callout teal" style="margin-top:0; margin-bottom:14px;"></div>
+
+      <div class="grid-2">
+        <div>
+          <div style="font-size:12px; color:var(--muted); margin-bottom:6px; font-weight:600;">
+            Independent Row Softmax (<code>t = 0</code>, Before Sinkhorn)
+          </div>
+          <div id="skBefore"></div>
+        </div>
+        <div>
+          <div style="font-size:12px; color:var(--amber); margin-bottom:6px; font-weight:600;">
+            Slack-0 Partial-Matching Transport Matrix (<code>t = <span id="skIterTag">8</span></code>)
+          </div>
+          <div id="skAfter"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 6: PARAMETER BUDGET & RESULTS -->
+  <section id="results">
+    <div class="sec-head">
+      <div>
+        <h2><span class="sec-num">06</span> Exact Parameter Breakdown &amp; Validation Performance</h2>
+        <p class="sec-sub">
+          Notice how both the analytical Bayes prior (<code>2,050</code>) and <code>PerLaneProbeHead</code> (<code>132,096</code>) are invariant across tiers because <code>C · P = N = 1024</code>.
+        </p>
+      </div>
+    </div>
+
+    <table class="spec">
+      <thead>
+        <tr>
+          <th>Tier</th>
+          <th>Inputs &amp; Emb</th>
+          <th>Bayes Prior + Temp</th>
+          <th>4L / 128d / 4H Blocks</th>
+          <th><code>PerLaneProbeHead</code></th>
+          <th>Total Params</th>
+          <th>Val <code>res_acc</code> / <code>res_wacc</code> (100k+30k CD)</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>c128_k16</code> <span style="color:var(--muted)">(C=128, P=8)</span></td>
+          <td style="font-family:var(--mono);">56,320</td>
+          <td style="font-family:var(--mono); color:var(--teal);">2,050</td>
+          <td style="font-family:var(--mono);">793,344</td>
+          <td style="font-family:var(--mono); color:var(--accent);">132,096</td>
+          <td style="font-family:var(--mono); font-weight:700;">983,810</td>
+          <td style="font-family:var(--mono);"><b style="color:var(--purple);">95.38%</b> / <b style="color:var(--green);">99.91%</b></td>
+        </tr>
+        <tr>
+          <td><code>c256_k24</code> <span style="color:var(--muted)">(C=256, P=4)</span></td>
+          <td style="font-family:var(--mono);">89,088</td>
+          <td style="font-family:var(--mono); color:var(--teal);">2,050</td>
+          <td style="font-family:var(--mono);">793,344</td>
+          <td style="font-family:var(--mono); color:var(--accent);">132,096</td>
+          <td style="font-family:var(--mono); font-weight:700;">1,016,578</td>
+          <td style="font-family:var(--mono);"><b style="color:var(--purple);">96.97%</b> / <b style="color:var(--green);">99.96%</b></td>
+        </tr>
+        <tr>
+          <td><code>c512_k32</code> <span style="color:var(--muted)">(C=512, P=2)</span></td>
+          <td style="font-family:var(--mono);">155,136</td>
+          <td style="font-family:var(--mono); color:var(--teal);">2,050</td>
+          <td style="font-family:var(--mono);">793,344</td>
+          <td style="font-family:var(--mono); color:var(--accent);">132,096</td>
+          <td style="font-family:var(--mono); font-weight:700;">1,082,626</td>
+          <td style="font-family:var(--mono);"><b style="color:var(--purple);">97.02%</b> / <b style="color:var(--green);">99.98%</b></td>
+        </tr>
+        <tr style="background: rgba(167, 139, 250, 0.08);">
+          <td><strong>All 3 Lossy Tiers</strong></td>
+          <td style="font-family:var(--mono);">300,544</td>
+          <td style="font-family:var(--mono);">6,150</td>
+          <td style="font-family:var(--mono);">2,380,032</td>
+          <td style="font-family:var(--mono);">396,288</td>
+          <td style="font-family:var(--mono); font-weight:700; color:var(--purple);">3,083,014</td>
+          <td style="font-family:var(--mono); color:var(--teal); font-weight:700;">Overall rec/mean = 2.700e−3</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+</main>
+
+<footer>
+  lpap_v3 documentation · Source of truth: <code>src/lpap/resolver.py</code>, <code>src/lpap/transformer.py</code>, <code>src/lpap/codec.py</code>, <code>FOUNDATION.md §2</code>
+</footer>
+
+<script>
+(() => {
+  // ===== Math helpers =====
+  function erf(x) {
+    // Abramowitz & Stegun 7.1.26 (max error 1.5e-7)
+    const sign = x >= 0 ? 1 : -1;
+    const ax = Math.abs(x);
+    const t = 1 / (1 + 0.3275911 * ax);
+    const y = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-ax * ax);
+    return sign * y;
+  }
+  function logEvictProb(M, mu, sig) {
+    const s = Math.max(sig, 1e-4);
+    const invS = 1 / (s * Math.SQRT2);
+    const p = 0.5 * (erf((M - mu) * invS) - erf((-M - mu) * invS));
+    const dist = Math.max(0, Math.abs(mu) - M);
+    const asymp = -0.5 * (dist / s) ** 2 - 1.5;
+    const raw = p > 1e-5 ? Math.log(Math.max(p, 1e-6)) : asymp;
+    return Math.max(-30, Math.min(0, raw));
+  }
+  function softmax(arr) {
+    let m = -Infinity;
+    for (const v of arr) if (v > m) m = v;
+    const ex = arr.map(v => Math.exp(v - m));
+    const s = ex.reduce((a, b) => a + b, 0);
+    return ex.map(v => v / s);
+  }
+  function logsumexp(arr) {
+    let m = -Infinity;
+    for (const v of arr) if (v > m) m = v;
+    let s = 0;
+    for (const v of arr) s += Math.exp(v - m);
+    return m + Math.log(s);
+  }
+
+  // ===== 1. Eviction-Ceiling Bayes Playground =====
+  const PROBES = [
+    { name: "p0 (wide)",   mu:  0.0, sig: 2.60, color: "#2dd4bf" },
+    { name: "p1 (med)",    mu: -0.2, sig: 0.90, color: "#58a6ff" },
+    { name: "p2 (narrow)", mu:  0.0, sig: 0.35, color: "#f59e0b" },
+    { name: "p3 (offset)", mu: -1.1, sig: 0.55, color: "#a78bfa" },
+  ];
+
+  const bAmp = document.getElementById("bAmp");
+  const bCeil = document.getElementById("bCeil");
+  const bLam = document.getElementById("bLam");
+  const bAmpVal = document.getElementById("bAmpVal");
+  const bCeilVal = document.getElementById("bCeilVal");
+  const bLamVal = document.getElementById("bLamVal");
+  const bayesPlot = document.getElementById("bayesPlot");
+  const naiveBars = document.getElementById("naiveBars");
+  const bayesBars = document.getElementById("bayesBars");
+  const bayesVerdict = document.getElementById("bayesVerdict");
+
+  function renderBayes() {
+    const a = parseFloat(bAmp.value);
+    const M = parseFloat(bCeil.value);
+    const lam = parseFloat(bLam.value);
+    bAmpVal.textContent = a.toFixed(2);
+    bCeilVal.textContent = M.toFixed(2);
+    bLamVal.textContent = lam.toFixed(2);
+
+    const sKeep = PROBES.map(p => {
+      const val = -0.5 * ((a - p.mu) / p.sig) ** 2 - Math.log(p.sig);
+      return Math.max(-50, Math.min(10, val));
+    });
+    const sDrop = PROBES.map(p => logEvictProb(M, p.mu, p.sig));
+    const sBayes = PROBES.map((_, i) => sKeep[i] - lam * sDrop[i]);
+
+    const pNaive = softmax(sKeep);
+    const pBayes = softmax(sBayes);
+
+    // Draw PDF plot
+    const W = 540, H = 230, padL = 34, padR = 16, padT = 22, padB = 30;
+    const pW = W - padL - padR, pH = H - padT - padB;
+    const xMin = -4.0, xMax = 4.0, yMax = 1.22;
+    const toX = x => padL + ((x - xMin) / (xMax - xMin)) * pW;
+    const toY = y => padT + (1 - Math.min(y, yMax) / yMax) * pH;
+
+    const mLeft = toX(-M), mRight = toX(M);
+    let paths = "";
+    PROBES.forEach(pr => {
+      let d = "";
+      const N = 180;
+      for (let i = 0; i <= N; i++) {
+        const x = xMin + (xMax - xMin) * (i / N);
+        const pdf = Math.exp(-0.5 * ((x - pr.mu) / pr.sig) ** 2) / (pr.sig * Math.sqrt(2 * Math.PI));
+        d += (i === 0 ? "M" : "L") + `${toX(x).toFixed(1)},${toY(pdf).toFixed(1)} `;
+      }
+      paths += `<path d="${d}" fill="none" stroke="${pr.color}" stroke-width="2.1"/>`;
+    });
+
+    const ax = toX(a);
+    let legend = "";
+    PROBES.forEach((pr, i) => {
+      const lx = padL + 6 + i * 124;
+      legend += `<rect x="${lx}" y="6" width="8" height="8" rx="2" fill="${pr.color}"/>` +
+                `<text x="${lx + 12}" y="14" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="9.5">${pr.name}</text>`;
+    });
+
+    bayesPlot.innerHTML = `
+      ${legend}
+      <rect x="${mLeft.toFixed(1)}" y="${padT}" width="${(mRight - mLeft).toFixed(1)}" height="${pH}" fill="rgba(245,158,11,0.12)" stroke="rgba(245,158,11,0.45)" stroke-dasharray="3 3"/>
+      <text x="${((mLeft + mRight) / 2).toFixed(1)}" y="${padT + 14}" text-anchor="middle" fill="#f59e0b" font-family="ui-monospace, monospace" font-size="10">Eviction Zone |X| ≤ ${M.toFixed(2)}</text>
+      <line x1="${padL}" y1="${padT + pH}" x2="${W - padR}" y2="${padT + pH}" stroke="#2c364a"/>
+      ${paths}
+      <line x1="${ax.toFixed(1)}" y1="${padT}" x2="${ax.toFixed(1)}" y2="${padT + pH}" stroke="#fb7185" stroke-width="2.2"/>
+      <circle cx="${ax.toFixed(1)}" cy="${padT + pH}" r="4" fill="#fb7185"/>
+      <text x="${Math.min(W - 46, Math.max(padL + 36, ax)).toFixed(1)}" y="${H - 9}" text-anchor="middle" fill="#fb7185" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700">a_b = ${a.toFixed(2)}</text>
+    `;
+
+    function makeBars(container, probs) {
+      container.innerHTML = PROBES.map((pr, i) => {
+        const pct = (probs[i] * 100).toFixed(1);
+        const evPct = (Math.exp(sDrop[i]) * 100).toFixed(0);
+        return `<div class="prob-row">
+          <span style="color:${pr.color}">${pr.name.split(" ")[0]} <span style="color:#6e7e98; font-size:10px;">(ev ${evPct}%)</span></span>
+          <div class="bar-bg"><div class="bar-fg" style="width:${pct}%; background:${pr.color};"></div></div>
+          <span style="text-align:right; color:var(--text)">${pct}%</span>
+        </div>`;
+      }).join("");
+    }
+    makeBars(naiveBars, pNaive);
+    makeBars(bayesBars, pBayes);
+
+    const wN = pNaive.indexOf(Math.max(...pNaive));
+    const wB = pBayes.indexOf(Math.max(...pBayes));
+    if (wN !== wB) {
+      bayesVerdict.innerHTML = `<strong style="color:var(--teal);">Decision flipped!</strong> Naive <code>s_keep</code> picks <b style="color:${PROBES[wN].color}">${PROBES[wN].name}</b>, but eviction-aware Bayes picks <b style="color:${PROBES[wB].color}">${PROBES[wB].name}</b> because its probability of silently hiding below <code>M_l = ${M.toFixed(2)}</code> is only <b>${(Math.exp(sDrop[wB])*100).toFixed(1)}%</b>!`;
+    } else {
+      bayesVerdict.innerHTML = `Both methods agree on <b style="color:${PROBES[wB].color}">${PROBES[wB].name}</b> (${(pBayes[wB]*100).toFixed(1)}% vs ${(pNaive[wN]*100).toFixed(1)}% naive). Try raising <code>M_l</code> or moving <code>a_b</code> near <code>0.65</code> to see the ceiling trap!`;
+    }
+  }
+
+  document.querySelectorAll("[data-bpreset]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("[data-bpreset]").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      const k = btn.dataset.bpreset;
+      if (k === "trap") { bAmp.value = "0.55"; bCeil.value = "0.45"; bLam.value = "1.00"; }
+      if (k === "tiny") { bAmp.value = "0.35"; bCeil.value = "0.20"; bLam.value = "1.00"; }
+      if (k === "outlier") { bAmp.value = "3.10"; bCeil.value = "0.80"; bLam.value = "1.00"; }
+      renderBayes();
+    });
+  });
+  [bAmp, bCeil, bLam].forEach(el => el.addEventListener("input", renderBayes));
+
+  // ===== 2. Slack-0 Partial-Matching Sinkhorn Simulator =====
+  const SK_P = 4;
+  const SK_PRESETS = {
+    collide: {
+      note: "<strong>Collision Resolved:</strong> Both Bucket A and Bucket B came from the same lane and both score Probe 0 highest (independent softmax puts <b>both</b> on p0!). With Slack-0 Sinkhorn, Bucket A keeps p0 while Bucket B shifts cleanly to its runner-up p1, and the virtual <b>Slack Row</b> absorbs the <code>P − m_l = 2</code> evicted probes (p2 &amp; p3).",
+      rows: [
+        { label: "Bucket A (a=2.4)", scores: [3.2, 1.1, -0.8, -1.2] },
+        { label: "Bucket B (a=1.1)", scores: [2.1, 1.8, -0.5, -0.9] },
+      ]
+    },
+    three: {
+      note: "<strong>3 Survivors, 1 Evicted (<code>m_l = 3</code>):</strong> Three buckets compete for 4 probes. Slack target mass is <code>4 − 3 = 1.00</code>, pinpointing which single probe (p3) was evicted while assigning the 3 surviving buckets to distinct probes.",
+      rows: [
+        { label: "Bucket A (a=2.9)", scores: [3.4, 1.2, 0.2, -1.5] },
+        { label: "Bucket B (a=1.6)", scores: [2.0, 2.3, 0.6, -1.1] },
+        { label: "Bucket C (a=0.8)", scores: [0.4, 1.9, 1.6, -0.6] },
+      ]
+    },
+    full: {
+      note: "<strong>Full Lane (<code>m_l = 4</code>):</strong> All 4 probes survived! Slack mass collapses to <code>max(4 − 4, 1e-4) ≈ 0</code>, so Slack-0 Sinkhorn seamlessly reduces to standard doubly-stochastic <code>4×4</code> permutation matching.",
+      rows: [
+        { label: "Bucket A", scores: [3.0, 1.2, -0.4, -1.2] },
+        { label: "Bucket B", scores: [2.3, 2.1, 0.1, -0.9] },
+        { label: "Bucket C", scores: [0.2, 1.5, 1.8, 0.4] },
+        { label: "Bucket D", scores: [-0.8, -0.3, 1.3, 1.1] },
+      ]
+    }
+  };
+
+  let curSkPreset = "collide";
+  let skTimer = null;
+  const skIter = document.getElementById("skIter");
+  const skIterVal = document.getElementById("skIterVal");
+  const skIterTag = document.getElementById("skIterTag");
+  const skTemp = document.getElementById("skTemp");
+  const skTempVal = document.getElementById("skTempVal");
+  const skNote = document.getElementById("skNote");
+  const skBefore = document.getElementById("skBefore");
+  const skAfter = document.getElementById("skAfter");
+  const skPlay = document.getElementById("skPlay");
+
+  function runSinkhorn(rows, nIters, temp) {
+    const m = rows.length;
+    const logSlackMass = Math.log(Math.max(SK_P - m, 1e-4));
+    let logQ = rows.map(r => r.scores.map(v => v * temp));
+    let logS = Array(SK_P).fill(0);
+
+    for (let it = 0; it < nIters; it++) {
+      // Row norms
+      logQ = logQ.map(row => {
+        const lse = logsumexp(row);
+        return row.map(v => v - lse);
+      });
+      const lseS = logsumexp(logS);
+      logS = logS.map(v => v - lseS + logSlackMass);
+
+      // Column sum
+      const logCol = Array(SK_P);
+      for (let p = 0; p < SK_P; p++) {
+        let cs = Math.exp(logS[p]);
+        for (let i = 0; i < m; i++) cs += Math.exp(logQ[i][p]);
+        logCol[p] = Math.log(Math.max(cs, 1e-12));
+      }
+      logQ = logQ.map(row => row.map((v, p) => v - logCol[p]));
+      logS = logS.map((v, p) => v - logCol[p]);
+    }
+    // Final row norm on Q (matches return log_q - logsumexp(log_q))
+    const qProbs = logQ.map(row => softmax(row));
+    // Slack probs for display
+    const lseS = logsumexp(logS);
+    const sProbs = logS.map(v => Math.exp(v - lseS + logSlackMass));
+    return { qProbs, sProbs };
+  }
+
+  function buildSkTable(rows, qProbs, sProbs, showSlack) {
+    const m = rows.length;
+    // Detect argmax per bucket to highlight collisions
+    const winners = qProbs.map(row => row.indexOf(Math.max(...row)));
+    const counts = Array(SK_P).fill(0);
+    winners.forEach(w => counts[w]++);
+
+    let html = `<table class="sk-table"><thead><tr><th></th>`;
+    for (let p = 0; p < SK_P; p++) html += `<th>p${p}</th>`;
+    html += `<th>Row Σ</th></tr></thead><tbody>`;
+
+    for (let i = 0; i < m; i++) {
+      const rSum = qProbs[i].reduce((a, b) => a + b, 0);
+      html += `<tr><th class="r-hdr">${rows[i].label}</th>`;
+      for (let p = 0; p < SK_P; p++) {
+        const v = qProbs[i][p];
+        const alpha = Math.min(0.75, Math.pow(v, 0.75) * 0.75);
+        const isWin = p === winners[i];
+        const cls = isWin ? (counts[p] > 1 ? "collision" : "winner") : "";
+        html += `<td class="${cls}" style="background:rgba(167,139,250,${alpha.toFixed(2)})">${(v*100).toFixed(1)}%</td>`;
+      }
+      html += `<td class="sum-cell" style="color:var(--green)">${rSum.toFixed(2)}</td></tr>`;
+    }
+
+    if (showSlack) {
+      const sSum = sProbs.reduce((a, b) => a + b, 0);
+      html += `<tr class="slack-row"><th class="r-hdr" style="color:var(--amber)">Virtual Slack</th>`;
+      for (let p = 0; p < SK_P; p++) {
+        const v = sProbs[p];
+        const alpha = Math.min(0.65, Math.min(1, v) * 0.55);
+        html += `<td style="background:rgba(245,158,11,${alpha.toFixed(2)}); color:#fde68a;">${v.toFixed(2)}</td>`;
+      }
+      html += `<td class="sum-cell" style="color:var(--amber)">${sSum.toFixed(2)}</td></tr>`;
+    }
+
+    // Column sums
+    html += `<tr><th class="r-hdr" style="color:var(--teal)">Col Σ</th>`;
+    for (let p = 0; p < SK_P; p++) {
+      let cs = showSlack ? sProbs[p] : 0;
+      for (let i = 0; i < m; i++) cs += qProbs[i][p];
+      const bad = !showSlack && cs > 1.05;
+      html += `<td class="sum-cell" style="color:${bad ? "var(--coral)" : "var(--teal)"}">${cs.toFixed(2)}</td>`;
+    }
+    html += `<td class="sum-cell" style="color:var(--muted)">${showSlack ? SK_P.toFixed(2) : m.toFixed(2)}</td></tr>`;
+    html += `</tbody></table>`;
+    return html;
+  }
+
+  function renderSinkhorn() {
+    const iters = parseInt(skIter.value, 10);
+    const temp = parseFloat(skTemp.value);
+    skIterVal.textContent = `t = ${iters}`;
+    skIterTag.textContent = String(iters);
+    skTempVal.textContent = `${temp.toFixed(1)}×`;
+
+    const preset = SK_PRESETS[curSkPreset];
+    skNote.innerHTML = preset.note;
+
+    const before = runSinkhorn(preset.rows, 0, temp);
+    const after = runSinkhorn(preset.rows, iters, temp);
+
+    skBefore.innerHTML = buildSkTable(preset.rows, before.qProbs, before.sProbs, false);
+    skAfter.innerHTML = buildSkTable(preset.rows, after.qProbs, after.sProbs, true);
+  }
+
+  document.querySelectorAll("[data-spreset]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("[data-spreset]").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      curSkPreset = btn.dataset.spreset;
+      renderSinkhorn();
+    });
+  });
+  skIter.addEventListener("input", renderSinkhorn);
+  skTemp.addEventListener("input", renderSinkhorn);
+  skPlay.addEventListener("click", () => {
+    if (skTimer) { clearInterval(skTimer); skTimer = null; skPlay.textContent = "▶ Animate"; return; }
+    skIter.value = "0";
+    renderSinkhorn();
+    skPlay.textContent = "■ Stop";
+    skTimer = setInterval(() => {
+      const next = parseInt(skIter.value, 10) + 1;
+      skIter.value = String(next);
+      renderSinkhorn();
+      if (next >= 8) { clearInterval(skTimer); skTimer = null; skPlay.textContent = "▶ Animate"; }
+    }, 550);
+  });
+
+  renderBayes();
+  renderSinkhorn();
+})();
+</script>
+</body>
+</html>
