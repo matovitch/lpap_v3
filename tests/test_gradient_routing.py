@@ -77,8 +77,8 @@ def test_gradient_routing_and_enc_res_ce() -> None:
         weight_decay=0.0,
         grad_clip=0.0,
         enc_res_ce_weight=0.0,
-        dib_weight_ema_decay=0.99,
         dib_weight_temp=1.0,
+        dib_weight_horizon=5000,
         validation_batches=1,
         seed=0,
         compile=False,
@@ -171,21 +171,18 @@ def test_enc_res_ce_weight_validation() -> None:
 
 
 def test_dib_weight_config_validation() -> None:
-    with pytest.raises(ConfigError, match="dib_weight_ema_decay"):
-        load(TrainConfig, "train", overrides={"dib_weight_ema_decay": 1.0})
-    with pytest.raises(ConfigError, match="dib_weight_ema_decay"):
-        load(TrainConfig, "train", overrides={"dib_weight_ema_decay": -0.1})
     with pytest.raises(ConfigError, match="dib_weight_temp"):
         load(TrainConfig, "train", overrides={"dib_weight_temp": 0.0})
     with pytest.raises(ConfigError, match="dib_weight_temp"):
         load(TrainConfig, "train", overrides={"dib_weight_temp": -1.0})
+    with pytest.raises(ConfigError, match="dib_weight_horizon"):
+        load(TrainConfig, "train", overrides={"dib_weight_horizon": 0})
 
 
 def test_dib_weight_multiplicative_update() -> None:
     torch.manual_seed(3)
     model = _tiny_model()
     dataset = _tiny_dataset()
-    signals = dataset.sample_train(8, torch.Generator().manual_seed(4))
     cfg = TrainConfig(
         batch_size=8,
         learning_rate=1e-3,
@@ -196,8 +193,8 @@ def test_dib_weight_multiplicative_update() -> None:
         weight_decay=0.0,
         grad_clip=0.0,
         enc_res_ce_weight=0.0,
-        dib_weight_ema_decay=0.999999,
         dib_weight_temp=1.0,
+        dib_weight_horizon=1,  # full factor per update for unit test
         validation_batches=1,
         seed=0,
         compile=False,
@@ -207,28 +204,28 @@ def test_dib_weight_multiplicative_update() -> None:
     task = LPAPTask(model, cfg, dataset, device=torch.device("cpu"))
     names = [spec.name for spec in task.lossy_specs]
     lossy_count = len(names)
+    equal_h = torch.full((lossy_count,), 2.0)
+    gap_h = torch.zeros(lossy_count)
+    gap_h[0] = 0.0
+    gap_h[1] = 4.0
 
-    for name in names:
-        task._dib_bits_ema[name].fill_(2.0)
-    _, metrics_eq = task.compute_batch_loss(signals)
-    weights_eq = [float(metrics_eq[f"rec_w/{name}"]) for name in names]
-    assert weights_eq == pytest.approx([1.0] * lossy_count, abs=1e-5)
-    assert sum(weights_eq) == pytest.approx(lossy_count, abs=1e-5)
+    w_eq = task._apply_dib_rec_weights(equal_h)
+    assert w_eq.tolist() == pytest.approx([1.0] * lossy_count, abs=1e-5)
 
-    task._dib_bits_ema[names[0]].fill_(0.0)
-    task._dib_bits_ema[names[1]].fill_(4.0)
-    _, metrics_1 = task.compute_batch_loss(signals)
-    w0_1 = float(metrics_1[f"rec_w/{names[0]}"])
-    w1_1 = float(metrics_1[f"rec_w/{names[1]}"])
-    assert w0_1 > w1_1
-    assert sum(float(metrics_1[f"rec_w/{name}"]) for name in names) == pytest.approx(lossy_count, abs=1e-5)
+    w1 = task._apply_dib_rec_weights(gap_h)
+    assert float(w1[0]) > float(w1[1])
+    assert float(w1.sum()) == pytest.approx(lossy_count, abs=1e-5)
 
-    # Persistent gap keeps multiplying: low-H weight grows further.
-    task._dib_bits_ema[names[0]].fill_(0.0)
-    task._dib_bits_ema[names[1]].fill_(4.0)
-    _, metrics_2 = task.compute_batch_loss(signals)
-    w0_2 = float(metrics_2[f"rec_w/{names[0]}"])
-    w1_2 = float(metrics_2[f"rec_w/{names[1]}"])
-    assert w0_2 > w0_1
-    assert w1_2 < w1_1
-    assert sum(float(metrics_2[f"rec_w/{name}"]) for name in names) == pytest.approx(lossy_count, abs=1e-5)
+    # Persistent gap keeps compounding: low-H weight grows further.
+    w2 = task._apply_dib_rec_weights(gap_h)
+    assert float(w2[0]) > float(w1[0])
+    assert float(w2[1]) < float(w1[1])
+    assert float(w2.sum()) == pytest.approx(lossy_count, abs=1e-5)
+
+    # Horizon T compounds to the same net factor as one full update over T steps.
+    cfg_h = TrainConfig(**{**cfg.__dict__, "dib_weight_horizon": 8})
+    task_h = LPAPTask(model, cfg_h, dataset, device=torch.device("cpu"))
+    for _ in range(8):
+        w_h = task_h._apply_dib_rec_weights(gap_h)
+    assert float(w_h[0]) == pytest.approx(float(w1[0]), rel=1e-5, abs=1e-5)
+    assert float(w_h[1]) == pytest.approx(float(w1[1]), rel=1e-5, abs=1e-5)

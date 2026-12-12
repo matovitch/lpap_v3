@@ -40,8 +40,8 @@ class TrainConfig:
     weight_decay: float
     grad_clip: float
     enc_res_ce_weight: float
-    dib_weight_ema_decay: float
     dib_weight_temp: float
+    dib_weight_horizon: int
     validation_batches: int
     seed: int
     compile: bool
@@ -63,12 +63,10 @@ class TrainConfig:
             raise ConfigError(f"train.schedule: expected one of {VALID_SCHEDULES}, got {self.schedule!r}")
         if not (0.0 <= self.ema_decay < 1.0):
             raise ConfigError(f"train.ema_decay: expected value in [0, 1), got {self.ema_decay!r}")
-        if not (0.0 <= self.dib_weight_ema_decay < 1.0):
-            raise ConfigError(
-                f"train.dib_weight_ema_decay: expected value in [0, 1), got {self.dib_weight_ema_decay!r}"
-            )
         if self.dib_weight_temp <= 0.0:
             raise ConfigError(f"train.dib_weight_temp: expected positive float, got {self.dib_weight_temp!r}")
+        if self.dib_weight_horizon < 1:
+            raise ConfigError(f"train.dib_weight_horizon: expected positive int, got {self.dib_weight_horizon!r}")
 
 
 @dataclass(frozen=True)
@@ -275,9 +273,6 @@ class LPAPTask:
         self.lossy_specs = model.lossy_pairs
         self.lossless_spec = model.lossless_pair
         self.geometries = {spec.name: PairGeometry(spec, model.value_count).to(device) for spec in self.lossy_specs}
-        self._dib_bits_ema = {
-            spec.name: torch.zeros((), dtype=torch.float32, device=device) for spec in self.lossy_specs
-        }
         self._rec_w = {spec.name: torch.ones((), dtype=torch.float32, device=device) for spec in self.lossy_specs}
 
         self.energizer = ResMLP(model.value_count, model.energizer_blocks, model.resmlp_d_ff, projected=True).to(device)
@@ -347,7 +342,6 @@ class LPAPTask:
 
     def compute_batch_loss(self, signals: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         rung_count = len(self.model.pairs)
-        lossy_count = len(self.lossy_specs)
         # Energizer runs in fp32 outside autocast so energies and exact LPAP codes are invariant to bf16 rounding.
         energy = self._run_energizer(signals)
         e_fp32 = energy.detach().float()
@@ -358,8 +352,8 @@ class LPAPTask:
 
         lossy_mses: list[torch.Tensor] = []
         enc_res_ces: list[torch.Tensor] = []
+        h_batches: list[torch.Tensor] = []
         res_ce_total = signals.new_zeros((), dtype=torch.float32)
-        decay = self.config.dib_weight_ema_decay
 
         with _autocast(self.device):
             for spec in self.lossy_specs:
@@ -379,9 +373,8 @@ class LPAPTask:
                 metrics[f"rec/{name}"] = mse.detach()
 
                 h_batch = dib_entropy_bits(out.code, spec.k_max).detach()
-                self._dib_bits_ema[name].mul_(decay).add_(h_batch, alpha=1.0 - decay)
+                h_batches.append(h_batch)
                 metrics[f"dib_bits/{name}"] = h_batch
-                metrics[f"dib_bits_ema/{name}"] = self._dib_bits_ema[name].detach().clone()
 
                 r_ce = probe_ce(out.res_logits_det, out.code)
                 res_ce_total = res_ce_total + r_ce
@@ -399,12 +392,8 @@ class LPAPTask:
                 metrics[f"kept_share/{name}"] = _kept_energy_share(out.code, energy)
                 metrics[f"support_entropy/{name}"] = _support_entropy(out.code, self.model.value_count)
 
-            h_ema = torch.stack([self._dib_bits_ema[spec.name] for spec in self.lossy_specs])
-            factors = lossy_count * torch.softmax(-h_ema / self.config.dib_weight_temp, dim=0)
-            w_stack = torch.stack([self._rec_w[spec.name] for spec in self.lossy_specs]) * factors
-            w_stack = lossy_count * w_stack / w_stack.sum().clamp_min(1e-12)
+            w_stack = self._apply_dib_rec_weights(torch.stack(h_batches))
             for spec, weight in zip(self.lossy_specs, w_stack, strict=True):
-                self._rec_w[spec.name].copy_(weight.detach())
                 metrics[f"rec_w/{spec.name}"] = weight.detach().clone()
 
             mse_ll = signal_l2(self._run_renderer(energy), signals)
@@ -567,14 +556,19 @@ class LPAPTask:
         with self._use_ema_weights():
             return self._module_weights()
 
-    def _load_scalar_buffers(
-        self,
-        payload: Any,
-        *,
-        target: dict[str, torch.Tensor],
-        default: float,
-    ) -> dict[str, torch.Tensor]:
-        out = {name: torch.full((), default, dtype=torch.float32, device=self.device) for name in target}
+    def _apply_dib_rec_weights(self, h_bits: torch.Tensor) -> torch.Tensor:
+        """Horizon-scaled multiplicative update of ``_rec_w`` from detached per-pair ``H(dib)``."""
+        lossy_count = len(self.lossy_specs)
+        factors = lossy_count * torch.softmax(-h_bits / self.config.dib_weight_temp, dim=0)
+        step_factors = factors.clamp_min(1e-12).pow(1.0 / self.config.dib_weight_horizon)
+        w_stack = torch.stack([self._rec_w[spec.name] for spec in self.lossy_specs]) * step_factors
+        w_stack = lossy_count * w_stack / w_stack.sum().clamp_min(1e-12)
+        for spec, weight in zip(self.lossy_specs, w_stack, strict=True):
+            self._rec_w[spec.name].copy_(weight.detach())
+        return w_stack
+
+    def _load_rec_w(self, payload: Any) -> dict[str, torch.Tensor]:
+        out = {spec.name: torch.ones((), dtype=torch.float32, device=self.device) for spec in self.lossy_specs}
         if isinstance(payload, dict):
             for name in out:
                 if name in payload:
@@ -587,7 +581,6 @@ class LPAPTask:
             "optimizer": self.optimizer.state_dict(),
             "step_count": self.step_count,
             "rng": self.rng.get_state(),
-            "dib_bits_ema": {name: value.detach().cpu().clone() for name, value in self._dib_bits_ema.items()},
             "rec_w": {name: value.detach().cpu().clone() for name, value in self._rec_w.items()},
         }
         if self._ema_params is not None:
@@ -607,10 +600,7 @@ class LPAPTask:
                 self._ema_params = self._load_ema_params(ema_state)
             else:
                 self._ema_params = [p.detach().clone() for p in self.all_params]
-        self._dib_bits_ema = self._load_scalar_buffers(
-            state.get("dib_bits_ema"), target=self._dib_bits_ema, default=0.0
-        )
-        self._rec_w = self._load_scalar_buffers(state.get("rec_w"), target=self._rec_w, default=1.0)
+        self._rec_w = self._load_rec_w(state.get("rec_w"))
         self.step_count = int(state["step_count"])
         self.rng.set_state(state["rng"])
 

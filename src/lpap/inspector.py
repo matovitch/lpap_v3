@@ -1087,7 +1087,7 @@ def plot_training_curves(
             c_w = compare_log.get("train", f"rec_w/{name}")
             if c_w is not None:
                 ax_w.plot(c_w[0], c_w[1], color=color, lw=1.0, ls="-.", alpha=0.45)
-    ax_w.set_ylabel(r"Train $w$ (multiplicative dib update)")
+    ax_w.set_ylabel(r"Train $w$ (horizon-scaled dib update)")
     ax_w.axhline(1.0, color="#94a3b8", lw=0.8, ls="--", alpha=0.7)
     ax_w.spines["top"].set_visible(False)
     if dib_handles or w_handles:
