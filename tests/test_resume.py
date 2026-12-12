@@ -67,8 +67,6 @@ def test_resume_round_trip_exact(tmp_path: Path, ema_decay: float) -> None:
         weight_decay=0.01,
         grad_clip=1.0,
         enc_res_ce_weight=0.01,
-        dib_weight_temp=1.0,
-        dib_weight_horizon=5000,
         validation_batches=1,
         seed=7,
         compile=False,
@@ -92,7 +90,6 @@ def test_resume_round_trip_exact(tmp_path: Path, ema_decay: float) -> None:
     checkpoint.save(task.state_dict(), ckpt_path)
     eval_before = task.weights()
     raw_before = task.state_dict()["weights"]
-    rec_w_before = {name: value.detach().clone() for name, value in task._rec_w.items()}
 
     expected_losses = [float(task.train_step()["loss/total"]) for _ in range(3)]
     expected_eval_final = task.weights()
@@ -103,9 +100,6 @@ def test_resume_round_trip_exact(tmp_path: Path, ema_decay: float) -> None:
     resumed.load_state_dict(checkpoint.load(ckpt_path))
     _assert_weights_equal(resumed.weights(), eval_before)
     _assert_weights_equal(resumed.state_dict()["weights"], raw_before)
-    assert resumed._rec_w.keys() == rec_w_before.keys()
-    for name, value in rec_w_before.items():
-        assert torch.equal(resumed._rec_w[name].cpu(), value.cpu())
 
     resumed_losses = [float(resumed.train_step()["loss/total"]) for _ in range(3)]
     assert resumed_losses == pytest.approx(expected_losses, rel=0.0, abs=1e-6)
