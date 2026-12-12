@@ -44,6 +44,34 @@ from lpap.surrogate import SoftLPAPSurrogate
 
 
 @dataclass(frozen=True)
+class GradClipConfig:
+    """Per-group L2 gradient clipping thresholds (``0`` disables clipping for that group)."""
+
+    rec: float
+    surr: float
+    res: float
+
+    def __post_init__(self) -> None:
+        for name in ("rec", "surr", "res"):
+            value = getattr(self, name)
+            if not math.isfinite(value) or value < 0.0:
+                raise ConfigError(f"train.grad_clip.{name}: expected non-negative finite float, got {value!r}")
+
+    @classmethod
+    def uniform(cls, value: float) -> GradClipConfig:
+        return cls(rec=value, surr=value, res=value)
+
+    @property
+    def any_enabled(self) -> bool:
+        return self.rec > 0.0 or self.surr > 0.0 or self.res > 0.0
+
+    def for_group(self, name: str) -> float:
+        if name not in ("rec", "surr", "res"):
+            raise KeyError(f"unknown grad_clip group {name!r}")
+        return float(getattr(self, name))
+
+
+@dataclass(frozen=True)
 class TrainConfig:
     batch_size: int
     learning_rate: float
@@ -52,7 +80,7 @@ class TrainConfig:
     schedule: str
     ema_decay: float
     weight_decay: float
-    grad_clip: float
+    grad_clip: GradClipConfig
     enc_res_ce_weight: float
     validation_batches: int
     seed: int
@@ -71,8 +99,6 @@ class TrainConfig:
             raise ConfigError(f"train.min_lr_ratio: expected float in [0, 1], got {self.min_lr_ratio!r}")
         if not math.isfinite(self.weight_decay) or self.weight_decay < 0.0:
             raise ConfigError(f"train.weight_decay: expected non-negative finite float, got {self.weight_decay!r}")
-        if not math.isfinite(self.grad_clip) or self.grad_clip < 0.0:
-            raise ConfigError(f"train.grad_clip: expected non-negative finite float, got {self.grad_clip!r}")
         if self.validation_batches <= 0:
             raise ConfigError(f"train.validation_batches: expected positive int, got {self.validation_batches!r}")
         if self.gallery_samples <= 0:
@@ -132,15 +158,36 @@ def _eval_context(modules: Sequence[nn.Module]) -> Iterator[None]:
             m.train(prev)
 
 
+def _grad_l2_norm(params: Sequence[nn.Parameter]) -> torch.Tensor:
+    grads = [p.grad.detach() for p in params if p.grad is not None]
+    if not grads:
+        device = params[0].device if params else torch.device("cpu")
+        return torch.zeros((), device=device, dtype=torch.float32)
+    return torch.linalg.vector_norm(torch.stack([torch.linalg.vector_norm(g.float()) for g in grads]))
+
+
 def clip_param_groups(
     groups: Mapping[str, Sequence[nn.Parameter]],
-    max_norm: float,
+    max_norm: float | Mapping[str, float] | GradClipConfig,
 ) -> dict[str, torch.Tensor]:
-    """Clip each disjoint parameter group independently and return per-group + combined pre-clip L2 norms."""
+    """Clip each disjoint parameter group independently and return per-group + combined pre-clip L2 norms.
+
+    ``max_norm`` may be a uniform float, a mapping keyed by group name, or a :class:`GradClipConfig`.
+    A threshold of ``0`` leaves that group's gradients unclipped while still reporting its L2 norm.
+    """
     metrics: dict[str, torch.Tensor] = {}
     sq_total: torch.Tensor | None = None
     for name, params in groups.items():
-        norm = torch.nn.utils.clip_grad_norm_(params, max_norm).detach()
+        if isinstance(max_norm, GradClipConfig):
+            limit = max_norm.for_group(name)
+        elif isinstance(max_norm, Mapping):
+            limit = float(max_norm[name])
+        else:
+            limit = float(max_norm)
+        if limit > 0.0:
+            norm = torch.nn.utils.clip_grad_norm_(params, limit).detach()
+        else:
+            norm = _grad_l2_norm(params)
         metrics[f"grad_norm/{name}"] = norm
         sq = norm.float().square()
         sq_total = sq if sq_total is None else sq_total + sq
@@ -499,7 +546,7 @@ class LPAPTask:
         self.optimizer.zero_grad(set_to_none=True)
         loss, metrics = self.compute_batch_loss(signals)
         loss.backward()
-        if self.config.grad_clip > 0:
+        if self.config.grad_clip.any_enabled:
             metrics.update(clip_param_groups(self._clip_groups, self.config.grad_clip))
         self.optimizer.step()
         self._update_ema()

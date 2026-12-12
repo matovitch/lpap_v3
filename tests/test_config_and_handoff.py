@@ -20,7 +20,7 @@ from lpap.runtime.optim import learning_rate
 from lpap.runtime.run import RunConfig, load_freshest_checkpoint
 from lpap.runtime.run import run as run_loop
 from lpap.surrogate import SurrogateConfig
-from lpap.train import LPAPTask, TrainConfig, train, verify_model_match
+from lpap.train import GradClipConfig, LPAPTask, TrainConfig, train, verify_model_match
 
 
 def _base_model(*, d_ff: int = 128) -> ModelConfig:
@@ -353,12 +353,18 @@ def test_run_and_train_config_numeric_validation() -> None:
         ({"min_lr_ratio": 1.5}, "min_lr_ratio"),
         ({"min_lr_ratio": -0.1}, "min_lr_ratio"),
         ({"weight_decay": -0.01}, "weight_decay"),
-        ({"grad_clip": -1.0}, "grad_clip"),
+        ({"grad_clip.rec": -0.05}, "grad_clip.rec"),
+        ({"grad_clip.surr": -0.2}, "grad_clip.surr"),
+        ({"grad_clip.res": -0.2}, "grad_clip.res"),
         ({"validation_batches": 0}, "validation_batches"),
         ({"gallery_samples": 0}, "gallery_samples"),
     ]:
         with pytest.raises(ConfigError, match=match):
             load(TrainConfig, "train", override)
+
+    default_train = load(TrainConfig, "train")
+    assert default_train.learning_rate == pytest.approx(1e-5)
+    assert default_train.grad_clip == GradClipConfig(rec=0.05, surr=0.2, res=0.2)
 
 
 def test_scratch_init_is_reproducible_from_config_seed() -> None:

@@ -36,7 +36,7 @@ from lpap.runtime.hub import ArtifactStore
 from lpap.runtime.run import RunConfig
 from lpap.runtime.run import run as run_loop
 from lpap.surrogate import SurrogateConfig
-from lpap.train import LPAPTask, TrainConfig
+from lpap.train import GradClipConfig, LPAPTask, TrainConfig
 
 
 def _tiny_model() -> ModelConfig:
@@ -71,7 +71,7 @@ def _tiny_train_config() -> TrainConfig:
         schedule="constant",
         ema_decay=0.9,
         weight_decay=0.0,
-        grad_clip=1.0,
+        grad_clip=GradClipConfig.uniform(1.0),
         enc_res_ce_weight=0.01,
         validation_batches=1,
         seed=0,

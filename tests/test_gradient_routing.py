@@ -14,7 +14,7 @@ from lpap.resolver import ResolverConfig
 from lpap.runtime.config import ConfigError, ModelConfig, load
 from lpap.runtime.run import RunConfig
 from lpap.surrogate import SurrogateConfig
-from lpap.train import LPAPTask, TrainConfig, clip_param_groups, lossy_tier_forward
+from lpap.train import GradClipConfig, LPAPTask, TrainConfig, clip_param_groups, lossy_tier_forward
 
 
 def _tiny_model() -> ModelConfig:
@@ -75,7 +75,7 @@ def test_gradient_routing_and_enc_res_ce() -> None:
         schedule="constant",
         ema_decay=0.0,
         weight_decay=0.0,
-        grad_clip=0.0,
+        grad_clip=GradClipConfig.uniform(0.0),
         enc_res_ce_weight=0.0,
         validation_batches=1,
         seed=0,
@@ -158,16 +158,21 @@ def test_gradient_routing_and_enc_res_ce() -> None:
 
 def test_per_group_grad_clip_isolates_groups() -> None:
     p_rec = torch.nn.Parameter(torch.zeros(4))
+    p_surr = torch.nn.Parameter(torch.zeros(4))
     p_res = torch.nn.Parameter(torch.zeros(4))
     p_rec.grad = torch.tensor([0.1, 0.0, 0.0, 0.0])
+    p_surr.grad = torch.tensor([0.5, 0.0, 0.0, 0.0])
     p_res.grad = torch.tensor([10.0, 0.0, 0.0, 0.0])
 
-    metrics = clip_param_groups({"rec": [p_rec], "res": [p_res]}, max_norm=0.2)
-    assert torch.allclose(p_rec.grad, torch.tensor([0.1, 0.0, 0.0, 0.0]))
+    clip = GradClipConfig(rec=0.05, surr=0.0, res=0.2)
+    metrics = clip_param_groups({"rec": [p_rec], "surr": [p_surr], "res": [p_res]}, max_norm=clip)
+    assert torch.allclose(p_rec.grad, torch.tensor([0.05, 0.0, 0.0, 0.0]))
+    assert torch.allclose(p_surr.grad, torch.tensor([0.5, 0.0, 0.0, 0.0]))  # 0.0 disables clipping
     assert torch.allclose(p_res.grad, torch.tensor([0.2, 0.0, 0.0, 0.0]))
     assert float(metrics["grad_norm/rec"]) == pytest.approx(0.1)
+    assert float(metrics["grad_norm/surr"]) == pytest.approx(0.5)
     assert float(metrics["grad_norm/res"]) == pytest.approx(10.0)
-    assert float(metrics["grad_norm"]) == pytest.approx((0.1**2 + 10.0**2) ** 0.5)
+    assert float(metrics["grad_norm"]) == pytest.approx((0.1**2 + 0.5**2 + 10.0**2) ** 0.5)
 
 
 def test_enc_res_ce_weight_validation() -> None:
@@ -190,7 +195,7 @@ def test_surr_ce_updates_tau_not_energizer() -> None:
         schedule="constant",
         ema_decay=0.0,
         weight_decay=0.0,
-        grad_clip=0.0,
+        grad_clip=GradClipConfig.uniform(0.0),
         enc_res_ce_weight=0.0,
         validation_batches=1,
         seed=0,

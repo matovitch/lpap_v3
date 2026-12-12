@@ -14,7 +14,7 @@ from lpap.runtime import checkpoint
 from lpap.runtime.config import ModelConfig
 from lpap.runtime.run import RunConfig
 from lpap.surrogate import SurrogateConfig
-from lpap.train import LPAPTask, TrainConfig
+from lpap.train import GradClipConfig, LPAPTask, TrainConfig
 
 
 def _tiny_model() -> ModelConfig:
@@ -65,7 +65,7 @@ def test_resume_round_trip_exact(tmp_path: Path, ema_decay: float) -> None:
         schedule="constant",
         ema_decay=ema_decay,
         weight_decay=0.01,
-        grad_clip=1.0,
+        grad_clip=GradClipConfig.uniform(1.0),
         enc_res_ce_weight=0.01,
         validation_batches=1,
         seed=7,
