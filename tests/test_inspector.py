@@ -80,6 +80,7 @@ def _tiny_train_config() -> TrainConfig:
         compile=False,
         gallery_samples=2,
         run=RunConfig(
+            name="inspector-tiny",
             steps=2,
             budget_minutes=5.0,
             log_every=1,

@@ -42,7 +42,15 @@ def _tiny_dataset() -> ImageSet:
 
 
 def _tiny_run() -> RunConfig:
-    return RunConfig(steps=10, budget_minutes=5.0, log_every=5, validate_every=5, checkpoint_every=10, upload_every=10)
+    return RunConfig(
+        name="tiny",
+        steps=10,
+        budget_minutes=5.0,
+        log_every=5,
+        validate_every=5,
+        checkpoint_every=10,
+        upload_every=10,
+    )
 
 
 def _has_nonzero_grad(module: torch.nn.Module) -> bool:

@@ -101,6 +101,7 @@ def test_continuation_loads_all_weights_and_checks_model(tmp_path: Path) -> None
         "compile": False,
         "gallery_samples": 2,
         "run": {
+            "name": "run-s1",
             "steps": 2,
             "budget_minutes": 5.0,
             "log_every": 1,
@@ -203,6 +204,7 @@ def test_ema_and_load_optimizer_branch(tmp_path: Path) -> None:
         "compile": False,
         "gallery_samples": 2,
         "run": {
+            "name": "run-stable",
             "steps": 4,
             "budget_minutes": 5.0,
             "log_every": 2,

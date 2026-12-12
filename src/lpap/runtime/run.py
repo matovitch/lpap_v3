@@ -20,6 +20,7 @@ from typing import Any, Protocol
 import torch
 
 from lpap.runtime import checkpoint, notify
+from lpap.runtime.config import ConfigError
 from lpap.runtime.hub import ArtifactStore
 from lpap.runtime.log import MetricLog
 
@@ -32,12 +33,19 @@ GALLERY = "gallery.png"
 
 @dataclass(frozen=True)
 class RunConfig:
+    name: str
     steps: int
     budget_minutes: float
     log_every: int
     validate_every: int
     checkpoint_every: int
     upload_every: int
+
+    def __post_init__(self) -> None:
+        if not self.name or not self.name.strip():
+            raise ConfigError(f"run.name: expected non-empty string, got {self.name!r}")
+        if "/" in self.name or "\\" in self.name:
+            raise ConfigError(f"run.name: path separators not allowed, got {self.name!r}")
 
 
 class Task(Protocol):

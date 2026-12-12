@@ -606,7 +606,7 @@ class LPAPTask:
 def train(
     root: str | Path,
     *,
-    run: str,
+    run: str | None = None,
     source: str | Path | None = None,
     load_optimizer: bool = False,
     checkpoint_file: str | None = None,
@@ -618,7 +618,10 @@ def train(
     progress: ProgressFn | None = None,
     device: torch.device | None = None,
 ) -> RunResult:
-    """Train LPAP end-to-end from scratch (default) or initialized from ``source``."""
+    """Train LPAP end-to-end from scratch (default) or initialized from ``source``.
+
+    ``run`` defaults to ``train.toml`` ``[run].name`` when omitted.
+    """
     if load_optimizer and source is None:
         raise ValueError("load_optimizer=True requires source")
 
@@ -627,6 +630,7 @@ def train(
     model = load_model(model_overrides)
     storage = load_storage(storage_overrides)
     config = load(TrainConfig, "train", overrides)
+    run = config.run.name if run is None else run
     store = ArtifactStore(root, storage.artifacts_repo if upload else None)
 
     init_weights = None

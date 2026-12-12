@@ -223,9 +223,10 @@ def _(mo):
 @app.cell
 def run_train(device, images_path, mo, progress_view, root, store, train_button):
     mo.stop(not train_button.value, mo.md("_Press **Run Training**._"))
-    from lpap.train import train
+    from lpap.runtime.config import load
+    from lpap.train import TrainConfig, train
 
-    run_name = "lpap-core-s1"
+    run_name = load(TrainConfig, "train").run.name
     train_result = train(
         root,
         run=run_name,

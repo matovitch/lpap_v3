@@ -83,6 +83,7 @@ def test_cuda_bf16_compile_train_smoke():
         compile=True,
         gallery_samples=4,
         run=RunConfig(
+            name="cuda-smoke",
             steps=3,
             budget_minutes=5.0,
             log_every=1,

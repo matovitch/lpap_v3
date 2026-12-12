@@ -74,6 +74,7 @@ def test_resume_round_trip_exact(tmp_path: Path, ema_decay: float) -> None:
         compile=False,
         gallery_samples=4,
         run=RunConfig(
+            name="resume-tiny",
             steps=10,
             budget_minutes=5.0,
             log_every=1,
