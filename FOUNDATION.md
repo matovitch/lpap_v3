@@ -104,7 +104,7 @@ is plain autograd through `a`, `w`, and `ℓ_p`.
 
 ### §2.4 Decoupled auxiliary CE loss
 
-`resolver` weights train **exclusively** on `|a|`-weighted cross-entropy
+`resolver` weights train **exclusively** on unweighted (L0) cross-entropy
 evaluated on **detached** inputs:
 
 - `probe_ce(resolver(a.detach(), w.detach()), code)` updates `resolver` only.

@@ -5,23 +5,12 @@ from __future__ import annotations
 import math
 
 import torch
-from jaxtyping import Float, Int
+from jaxtyping import Float
 from torch.nn import functional as F
 
 from lpap.lpap import ExactCode
 
 WEIGHT_EPS = 1e-12
-
-
-def weighted_ce(
-    logits: Float[torch.Tensor, "batch c classes"],
-    labels: Int[torch.Tensor, "batch c"],
-    weights: Float[torch.Tensor, "batch c"],
-) -> torch.Tensor:
-    """``Σ w·CE / max(Σ w, ε)`` over the batch, weights detached, CE in fp32."""
-    weights = weights.detach().float()
-    ce = F.cross_entropy(logits.float().flatten(0, -2), labels.flatten(), reduction="none")
-    return (weights.flatten() * ce).sum() / weights.sum().clamp_min(WEIGHT_EPS)
 
 
 def accuracies(logits: torch.Tensor, labels: torch.Tensor, weights: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -32,8 +21,8 @@ def accuracies(logits: torch.Tensor, labels: torch.Tensor, weights: torch.Tensor
 
 
 def probe_ce(probe_logits: torch.Tensor, code: ExactCode) -> torch.Tensor:
-    """Amplitude-weighted (``|a|``) cross-entropy for resolver probe prediction."""
-    return weighted_ce(probe_logits, code.probes, code.amplitudes.abs())
+    """Unweighted (L0) fp32 cross-entropy for resolver probe prediction."""
+    return F.cross_entropy(probe_logits.float().flatten(0, -2), code.probes.flatten())
 
 
 def signal_l2(reconstruction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:

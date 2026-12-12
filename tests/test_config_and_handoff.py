@@ -284,17 +284,16 @@ def test_ema_and_load_optimizer_branch(tmp_path: Path) -> None:
     assert res_cool.reason == "target"
 
 
-def test_probe_ce_uses_l1_amplitude_weighting() -> None:
+def test_probe_ce_is_unweighted() -> None:
     code = ExactCode(
-        amplitudes=torch.tensor([[0.5, -2.0]]),
+        amplitudes=torch.tensor([[0.05, -20.0]]),
         dibs=torch.tensor([[0, 0]]),
         probes=torch.tensor([[0, 1]]),
         sources=torch.tensor([[0, 1]]),
         local_classes=torch.tensor([[0, 1]]),
     )
     logits = torch.tensor([[[-2.0, 2.0], [-1.0, 3.0]]])
-    ce = torch.nn.functional.cross_entropy(logits.flatten(0, -2), code.probes.flatten(), reduction="none")
-    expected = (0.5 * ce[0] + 2.0 * ce[1]) / 2.5
+    expected = torch.nn.functional.cross_entropy(logits.flatten(0, -2), code.probes.flatten())
     assert torch.isclose(probe_ce(logits, code), expected)
 
 

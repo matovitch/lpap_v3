@@ -13,7 +13,7 @@ docs. Foundational contracts live in [`FOUNDATION.md`](FOUNDATION.md).
 | **reconstructed signal** `x̂_C` | signal reconstructed by `restorer_C → renderer` (or `renderer` alone for lossless) |
 | **tokens** | `e[..., G] ∈ ℝ^{B×C×P}`, energy folded by the lane table `G` |
 | **code** | per bucket: signed amplitude `a_b` and displacement `d_b` (DIB) |
-| **pair** (`C`) | `(C, k_max, seed)`; one compression level (`c128_k16`, `c256_k8`, `c512_k4`, `lossless`) |
+| **pair** (`C`) | `(C, k_max, seed)`; one compression level (`c128_k16`, `c256_k24`, `c512_k32`, `lossless`) |
 | **effective rate** `C_eff` | equivalent 16-bit scalar count for pair `C`: `C · (16 + H(dib)) / 16` |
 
 ## Modules
