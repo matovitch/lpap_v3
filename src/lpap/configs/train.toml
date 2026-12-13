@@ -17,7 +17,7 @@ surr = 0.2
 res = 0.2
 
 [run]
-name = "lpap-core-surr-tau-s1"
+name = "lpap-core-surr-tau-s2"
 steps = 200000
 budget_minutes = 300.0
 log_every = 100
