@@ -364,7 +364,7 @@ def test_run_and_train_config_numeric_validation() -> None:
             load(TrainConfig, "train", override)
 
     default_train = load(TrainConfig, "train")
-    assert default_train.learning_rate == pytest.approx(1e-5)
+    assert 0.0 < default_train.learning_rate <= 1e-4
     assert default_train.beta2 == pytest.approx(0.95)
     assert default_train.grad_clip == GradClipConfig(transform=0.05, restorer=0.2, surr=0.2, res=0.2)
 

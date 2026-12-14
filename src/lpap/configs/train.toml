@@ -1,13 +1,13 @@
-batch_size = 192
-learning_rate = 1e-5
-warmup_steps = 0
+batch_size = 1024
+learning_rate = 5e-6
+warmup_steps = 500
 min_lr_ratio = 0.1
 schedule = "cosine"
 ema_decay = 0.999
 weight_decay = 0.01
 beta2 = 0.95
-enc_res_ce_weight = 0.01
-validation_batches = 3
+enc_res_ce_weight = 0.003
+validation_batches = 2
 seed = 0
 compile = true
 gallery_samples = 8
@@ -19,10 +19,10 @@ surr = 0.2
 res = 0.2
 
 [run]
-name = "lpap-rev-s1-cd"
-steps = 50000
-budget_minutes = 300.0
-log_every = 100
-validate_every = 1000
-checkpoint_every = 2500
-upload_every = 5000
+name = "lpap-rev-s1-cd2"
+steps = 20000
+budget_minutes = 330.0
+log_every = 50
+validate_every = 500
+checkpoint_every = 1000
+upload_every = 2000
