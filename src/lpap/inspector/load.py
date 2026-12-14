@@ -12,38 +12,11 @@ import numpy as np
 import torch
 
 from lpap.data import ImageSet, ensure_images, load_images
-from lpap.geometry import PairGeometry
-from lpap.model import REQUIRED_WEIGHT_KEYS, build_modules, extract_model_weights
-from lpap.resmlp import ResMLP
-from lpap.resolver import Resolver
+from lpap.inspector.loaders import LOADERS, IncompatibleCheckpointError, LoadedRun
+from lpap.model import extract_model_weights
 from lpap.runtime import checkpoint
-from lpap.runtime.config import ConfigError, ModelConfig, from_dict, load_storage
+from lpap.runtime.config import load_storage
 from lpap.runtime.hub import ArtifactStore, load_hf_token
-from lpap.surrogate import SoftLPAPSurrogate
-
-
-class IncompatibleCheckpointError(ValueError):
-    """Raised when a checkpoint belongs to an archived/legacy format."""
-
-
-@dataclass
-class LoadedRun:
-    """Instantiated clean-core model loaded from a checkpoint."""
-
-    run_name: str
-    checkpoint_name: str
-    step: int
-    best_metric: float | None
-    model_config: ModelConfig
-    geometries: dict[str, PairGeometry]
-    energizer: ResMLP
-    surrogates: dict[str, SoftLPAPSurrogate]
-    resolvers: dict[str, Resolver]
-    restorers: dict[str, ResMLP]
-    renderer: ResMLP
-    log_path: Path | None
-    device: torch.device
-    weights_kind: str = "eval"
 
 
 def default_store(root: str | Path = "lpap_root", *, offline: bool = False) -> ArtifactStore:
@@ -77,7 +50,7 @@ def load_run(
     device: torch.device | str | None = None,
     refresh: bool = False,
 ) -> LoadedRun:
-    """Fetch and instantiate a clean-core LPAP checkpoint."""
+    """Fetch and instantiate any supported LPAP checkpoint via registered loaders."""
     ckpt_path = store.fetch(run_name, checkpoint_name, refresh=refresh)
     if ckpt_path is None:
         raise FileNotFoundError(f"Checkpoint {run_name}/{checkpoint_name} not found locally or on Hugging Face.")
@@ -85,50 +58,29 @@ def load_run(
 
     payload = checkpoint.load(ckpt_path)
     weights, weights_kind = extract_model_weights(payload, prefer_ema=True)
-    missing = REQUIRED_WEIGHT_KEYS - set(weights.keys())
-    if missing:
-        raise IncompatibleCheckpointError(
-            f"Run '{run_name}' ({checkpoint_name}) is not a clean-core checkpoint "
-            f"(missing keys: {sorted(missing)}). Legacy phased checkpoints are archived on branch 'archive/phased-pipeline'."
-        )
-    try:
-        model_cfg = from_dict(ModelConfig, weights["model"])
-    except (ConfigError, TypeError, KeyError, ValueError) as exc:
-        raise IncompatibleCheckpointError(
-            f"Run '{run_name}' ({checkpoint_name}) has an incompatible ModelConfig: {exc}"
-        ) from exc
-
     dev = torch.device(device) if device is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    modules = build_modules(model_cfg, device=dev, compile_surrogate_step=False)
-    try:
-        modules.load_weights(weights)
-    except RuntimeError as exc:
-        raise IncompatibleCheckpointError(
-            f"Run '{run_name}' ({checkpoint_name}) weights do not match clean-core modules: {exc}"
-        ) from exc
-
-    for mod in modules.trainable_tuple():
-        mod.eval()
 
     step = int(payload.get("step", 0))
     best_val = payload.get("value") if "value" in payload else payload.get("best")
     best_metric = float(best_val) if isinstance(best_val, (int, float)) else None
 
-    return LoadedRun(
-        run_name=run_name,
-        checkpoint_name=checkpoint_name,
-        step=step,
-        best_metric=best_metric,
-        model_config=model_cfg,
-        geometries=modules.geometries,
-        energizer=modules.energizer,
-        surrogates={k: v for k, v in modules.surrogates.items()},  # type: ignore[misc]
-        resolvers={k: v for k, v in modules.resolvers.items()},  # type: ignore[misc]
-        restorers={k: v for k, v in modules.restorers.items()},  # type: ignore[misc]
-        renderer=modules.renderer,
-        log_path=log_path,
-        device=dev,
-        weights_kind=weights_kind,
+    for loader in LOADERS:
+        if loader.matches(weights):
+            return loader.load(
+                run_name=run_name,
+                checkpoint_name=checkpoint_name,
+                step=step,
+                best_metric=best_metric,
+                weights=weights,
+                weights_kind=weights_kind,
+                log_path=log_path,
+                device=dev,
+            )
+
+    supported = [loader.format_name for loader in LOADERS]
+    raise IncompatibleCheckpointError(
+        f"Run '{run_name}' ({checkpoint_name}) is not a supported checkpoint format "
+        f"(keys: {sorted(weights.keys())}; supported loaders: {supported})."
     )
 
 
@@ -177,3 +129,15 @@ def read_run_log(log_path: Path | None) -> RunLogData:
             cfg = {}
         sessions.append({"session": sid, "started": started, "start_step": start_step, "config": cfg})
     return RunLogData(series=series, sessions=sessions)
+
+
+__all__ = [
+    "IncompatibleCheckpointError",
+    "LoadedRun",
+    "RunLogData",
+    "default_store",
+    "list_available_runs",
+    "load_local_dataset",
+    "load_run",
+    "read_run_log",
+]

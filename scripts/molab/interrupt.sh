@@ -18,12 +18,27 @@ elif [[ $# -gt 0 ]]; then
 fi
 
 sid="$(molab_session_id)"
-curl -sf -m "${MOLAB_HTTP_TIMEOUT:-15}" -X POST "${MOLAB_URL%/}/api/kernel/interrupt" \
+http_code="$(curl -sS -o /dev/null -w '%{http_code}' -m "${MOLAB_HTTP_TIMEOUT:-15}" \
+  -X POST "${MOLAB_URL%/}/api/kernel/interrupt" \
   -H "Authorization: Bearer ${MOLAB_TOKEN}" \
   -H "Marimo-Session-Id: ${sid}" \
   -H "Content-Type: application/json" \
-  -d '{}' >/dev/null
-echo "interrupted session $sid"
+  -d '{}')"
+if [[ "$http_code" == "404" ]]; then
+  # molab's gateway proxy does not expose /api/kernel/interrupt; a brief disconnect
+  # on /api/kernel/execute invokes the exact same session.try_interrupt() handler.
+  curl -sS -m 2 -X POST "${MOLAB_URL%/}/api/kernel/execute" \
+    -H "Authorization: Bearer ${MOLAB_TOKEN}" \
+    -H "Marimo-Session-Id: ${sid}" \
+    -H "Content-Type: application/json" \
+    -d '{"code":"pass"}' >/dev/null 2>&1 || true
+  echo "interrupted session $sid (via execute disconnect fallback)"
+elif [[ "$http_code" =~ ^2 ]]; then
+  echo "interrupted session $sid"
+else
+  echo "interrupt failed with HTTP $http_code" >&2
+  exit 1
+fi
 
 if (( wait_stop )); then
   deadline=$(( SECONDS + timeout_s ))
@@ -31,8 +46,11 @@ if (( wait_stop )); then
     sleep 3
     status="$(molab_read_file "$LPAP_REMOTE_ROOT/status.json" 2>/dev/null || true)"
     state="$(jq -r '.state // empty' <<<"$status" 2>/dev/null || true)"
-    if [[ -n "$state" && "$state" != "running" ]]; then
-      echo "$(jq -r '"\(.run) state=\(.state) step=\(.step)/\(.target)"' <<<"$status")"
+    kstat="$(curl -sf -m 10 -X GET "${MOLAB_URL%/}/api/kernel/status" \
+      -H "Authorization: Bearer ${MOLAB_TOKEN}" \
+      -H "Marimo-Session-Id: ${sid}" | jq -r '.state // empty' 2>/dev/null || true)"
+    if [[ -n "$state" && "$state" != "running" && ( -z "$kstat" || "$kstat" == "idle" ) ]]; then
+      echo "$(jq -r '"\(.run) state=\(.state) step=\(.step)/\(.target)"' <<<"$status") kernel=${kstat:-unknown}"
       exit 0
     fi
   done

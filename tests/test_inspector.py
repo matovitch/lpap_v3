@@ -47,9 +47,8 @@ def _tiny_model() -> ModelConfig:
             PairSpec("c16_k4", 16, 4),
             PairSpec("lossless", 64, 1),
         ),
-        energizer_blocks=1,
+        transform_blocks=1,
         restorer_blocks=(1, 1),
-        renderer_blocks=1,
         resmlp_d_ff=32,
         surrogate=SurrogateConfig(tau=(0.05,)),
         resolver=ResolverConfig(hidden_dim=16, layer_count=1, head_count=2, sinkhorn_iters=4),
@@ -71,6 +70,7 @@ def _tiny_train_config() -> TrainConfig:
         schedule="constant",
         ema_decay=0.9,
         weight_decay=0.0,
+        beta2=0.95,
         grad_clip=GradClipConfig.uniform(1.0),
         enc_res_ce_weight=0.01,
         validation_batches=1,
@@ -125,12 +125,14 @@ def test_inspector_end_to_end_analysis_and_plots(tmp_path: Path) -> None:
     loaded = load_run(store, "tiny-core", checkpoint_name="best.pt", device="cpu")
     assert loaded.step == 2
     assert loaded.weights_kind == "eval"
-    assert set(loaded.tiers if hasattr(loaded, "tiers") else loaded.geometries) == {"c8_k4", "c16_k4"}
+    assert loaded.format_name == "reversible_v1"
+    assert set(loaded.geometries) == {"c8_k4", "c16_k4"}
 
     loaded_last = load_run(store, "tiny-core", checkpoint_name="last.pt", device="cpu")
     assert loaded_last.weights_kind == "ema"
-    for key, tensor in loaded.energizer.state_dict().items():
-        assert torch.equal(loaded_last.energizer.state_dict()[key], tensor)
+    probe = dataset.batch(dataset.train[:4])
+    assert torch.allclose(loaded.energizer(probe), loaded_last.energizer(probe), atol=1e-6)
+    assert torch.allclose(loaded.renderer(loaded.energizer(probe)), probe, atol=1e-5)
 
     pca_ref = fit_or_load_pca_ref(dataset)
     bundle = analyze_run(loaded, dataset, pca_ref, split="train", n_samples=16, batch_size=8)
@@ -167,12 +169,67 @@ def test_inspector_end_to_end_analysis_and_plots(tmp_path: Path) -> None:
         assert len(fig.axes) >= 1
 
 
-def test_load_run_rejects_legacy_checkpoint(tmp_path: Path) -> None:
+def test_load_run_supports_archived_resmlp_v1_checkpoint(tmp_path: Path) -> None:
+    from lpap.geometry import PairGeometry
+    from lpap.resmlp import ResMLP, tie_orthogonal_init
+    from lpap.resolver import Resolver
+    from lpap.surrogate import SoftLPAPSurrogate
+
+    dataset = _tiny_dataset()
+    store = ArtifactStore(tmp_path, repo_id=None)
+    pairs = (PairSpec("c8_k4", 8, 4, 11), PairSpec("c16_k4", 16, 4, 22), PairSpec("lossless", 64, 1))
+    lossy = pairs[:-1]
+    geoms = {s.name: PairGeometry(s, 64) for s in lossy}
+    enc = ResMLP(64, 1, 64, projected=True)
+    dec = ResMLP(64, 1, 64, projected=True)
+    tie_orthogonal_init(enc, dec, seed=5)
+    surr_cfg = SurrogateConfig(tau=(0.05, 0.03), grad_scale=0.2)
+    res_cfg = ResolverConfig(hidden_dim=16, layer_count=1, head_count=2, sinkhorn_iters=4, min_log_sig=-4.0)
+    surrs = torch.nn.ModuleDict(
+        {s.name: SoftLPAPSurrogate(geoms[s.name], surr_cfg, pair_index=i) for i, s in enumerate(lossy)}
+    )
+    ress = torch.nn.ModuleDict({name: Resolver(g, res_cfg) for name, g in geoms.items()})
+    rests = torch.nn.ModuleDict({s.name: ResMLP(64, 1, 64) for s in lossy})
+
+    legacy_model_dict = {
+        "value_count": 64,
+        "energizer_blocks": 1,
+        "restorer_blocks": [1, 1],
+        "renderer_blocks": 1,
+        "resmlp_d_ff": 64,
+        "surrogate": {"tau": [0.05, 0.03], "grad_scale": 0.2},
+        "resolver": {"hidden_dim": 16, "layer_count": 1, "head_count": 2, "sinkhorn_iters": 4},
+        "pairs": [
+            {"name": "c8_k4", "bucket_count": 8, "k_max": 4, "permutation_seed": 11},
+            {"name": "c16_k4", "bucket_count": 16, "k_max": 4, "permutation_seed": 22},
+            {"name": "lossless", "bucket_count": 64, "k_max": 1, "permutation_seed": None},
+        ],
+    }
+    weights = {
+        "model": legacy_model_dict,
+        "energizer": enc.state_dict(),
+        "surrogates": surrs.state_dict(),
+        "resolvers": ress.state_dict(),
+        "restorers": rests.state_dict(),
+        "renderer": dec.state_dict(),
+    }
+    checkpoint.save({"step": 42, "value": 0.003, "weights": weights}, store.local("legacy-resmlp", "best.pt"))
+
+    loaded = load_run(store, "legacy-resmlp", checkpoint_name="best.pt", device="cpu")
+    assert loaded.format_name == "resmlp_v1"
+    assert loaded.step == 42
+    pca_ref = fit_or_load_pca_ref(dataset)
+    bundle = analyze_run(loaded, dataset, pca_ref, split="train", n_samples=8, batch_size=4)
+    assert bundle.lossless_mean_mse < 1e-10
+    assert set(bundle.tiers) == {"c8_k4", "c16_k4"}
+
+
+def test_load_run_rejects_unknown_checkpoint(tmp_path: Path) -> None:
     store = ArtifactStore(tmp_path, repo_id=None)
     legacy_path = store.local("legacy-phase1", "best.pt")
     checkpoint.save({"step": 100, "stage": "phase1_pca", "weights": {"basis": torch.zeros(4, 4)}}, legacy_path)
 
-    with pytest.raises(IncompatibleCheckpointError, match="archive/phased-pipeline"):
+    with pytest.raises(IncompatibleCheckpointError, match="supported loaders"):
         load_run(store, "legacy-phase1", checkpoint_name="best.pt", device="cpu")
 
 

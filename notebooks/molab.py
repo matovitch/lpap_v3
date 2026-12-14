@@ -16,7 +16,7 @@ def _(mo):
     mo.md("""
     # LPAP v3
 
-    Layout-agnostic, end-to-end LPAP training (`energizer + SoftLPAP τ + resolvers + restorers + renderer`)
+    Layout-agnostic, end-to-end LPAP training (`ReversibleTransform + SoftLPAP τ + resolvers + restorers`)
     using `SoftLPAPSurrogate` (learnable per-tier `τ`) and Reverse-Cascade Bayesian `Resolver`.
 
     Interrupting the training cell saves and uploads; re-running the cell resumes.
@@ -241,8 +241,6 @@ def run_train(device, images_path, load_hf_token, mo, progress_view, root, store
     train_result = train(
         root,
         run=run_name,
-        source="lpap-core-surr-tau-s2",
-        load_optimizer=True,
         upload=_will_upload,
         images_path=images_path,
         progress=progress_view(run_name),

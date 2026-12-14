@@ -9,16 +9,15 @@
 ## Training overview
 
 Single-stage end-to-end training (`lpap.train.train`):
-- Trains `energizer + SoftLPAP τ + resolvers + restorers + renderer` with a single unweighted `total = rec + res_ce + surr_ce` (+ optional `enc_res_ce_weight` into `energizer`). Graph cuts isolate updates: SoftLPAP STE freezes τ; hard-LPAP `surr_ce` on detached tokens updates only τ; detached-input `res_ce` updates only resolvers; `resolver_through` freezes resolver params on the rec path.
+- Trains `ReversibleTransform + SoftLPAP τ + resolvers + restorers` with a single unweighted `total = rec + res_ce + surr_ce` (+ optional `enc_res_ce_weight` into `transform`). Lossless round-trip (`T⁻¹(T(x)) == x`) is exact by construction, so `rec` averages the lossy tiers only (while validation logs `rec/lossless` as a conditioning canary). Graph cuts isolate updates: SoftLPAP STE freezes τ; hard-LPAP `surr_ce` on detached tokens updates only τ; detached-input `res_ce` updates only resolvers; `resolver_through` freezes resolver params on the rec path.
 - Run identity lives in `train.toml` `[run].name` (molab reads it; `train(run=...)` overrides when passed).
-- Scratch runs initialize `energizer` and `renderer` via matched orthogonal projections (`tie_orthogonal_init`).
 - Continuation / WSD cooldown runs pass `source=<run_name>` (and `load_optimizer=True` to preserve AdamW moments and EMA from `last.pt`).
 
 ## Precision & checkpoint invariants
 
-- `energizer` runs in **fp32 outside autocast**, and `exact_code`, `SoftLPAPSurrogate`, `frontend`, and `decoded_energy` always run in **fp32**; learned backend modules (`resolver`, `restorer`, `renderer`) run under CUDA `bf16` autocast.
-- `last.pt` (`state_dict()`) saves raw weights + EMA (when `ema_decay > 0`) + AdamW optimizer + step + RNG state for exact resume; `best.pt` (`weights()`) saves eval weights (EMA when active) + embedded `model` config.
-- All source and resume checkpoint loads check `verify_model_match(...)` against the active `ModelConfig`.
+- `ReversibleTransform` (both forward and inverse), `exact_code`, `SoftLPAPSurrogate`, `frontend`, and `decoded_energy` always run in **fp32**; `resolver` and `restorer` run under CUDA `bf16` autocast.
+- `last.pt` (`state_dict()`) saves raw weights + EMA (when `ema_decay > 0`) + AdamW optimizer + step + RNG state for exact resume; `best.pt` (`weights()`) saves eval weights (EMA when active) + embedded `model` config + `"format": "reversible_v1"`.
+- Core `lpap` (`train.py`, `model.py`, `config.py`) checks `verify_model_match(...)` strictly against the current `ModelConfig`. Archived checkpoint formats (such as `resmlp_v1` for `lpap-core-*` runs) are isolated in self-contained loaders under `src/lpap/inspector/loaders/`.
 
 ## molab operational rules (strict — account ban risk)
 

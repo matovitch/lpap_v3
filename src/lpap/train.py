@@ -1,11 +1,11 @@
-"""End-to-end LPAP training (energizer + resolvers + restorers + renderer)."""
+"""End-to-end LPAP training (reversible transform + SoftLPAP τ + resolvers + restorers)."""
 
 from __future__ import annotations
 
 import contextlib
 import math
 import warnings
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -28,7 +28,6 @@ from lpap.losses import (
 )
 from lpap.lpap import ExactCode, exact_code
 from lpap.model import build_modules, extract_model_weights
-from lpap.resmlp import tie_orthogonal_init
 from lpap.runtime import checkpoint
 from lpap.runtime.config import ConfigError, ModelConfig, from_dict, load, load_model, load_storage, to_dict
 from lpap.runtime.hub import ArtifactStore, load_hf_token
@@ -47,26 +46,27 @@ from lpap.surrogate import SoftLPAPSurrogate
 class GradClipConfig:
     """Per-group L2 gradient clipping thresholds (``0`` disables clipping for that group)."""
 
-    rec: float
+    transform: float
+    restorer: float
     surr: float
     res: float
 
     def __post_init__(self) -> None:
-        for name in ("rec", "surr", "res"):
+        for name in ("transform", "restorer", "surr", "res"):
             value = getattr(self, name)
             if not math.isfinite(value) or value < 0.0:
                 raise ConfigError(f"train.grad_clip.{name}: expected non-negative finite float, got {value!r}")
 
     @classmethod
     def uniform(cls, value: float) -> GradClipConfig:
-        return cls(rec=value, surr=value, res=value)
+        return cls(transform=value, restorer=value, surr=value, res=value)
 
     @property
     def any_enabled(self) -> bool:
-        return self.rec > 0.0 or self.surr > 0.0 or self.res > 0.0
+        return self.transform > 0.0 or self.restorer > 0.0 or self.surr > 0.0 or self.res > 0.0
 
     def for_group(self, name: str) -> float:
-        if name not in ("rec", "surr", "res"):
+        if name not in ("transform", "restorer", "surr", "res"):
             raise KeyError(f"unknown grad_clip group {name!r}")
         return float(getattr(self, name))
 
@@ -80,6 +80,7 @@ class TrainConfig:
     schedule: str
     ema_decay: float
     weight_decay: float
+    beta2: float
     grad_clip: GradClipConfig
     enc_res_ce_weight: float
     validation_batches: int
@@ -99,6 +100,8 @@ class TrainConfig:
             raise ConfigError(f"train.min_lr_ratio: expected float in [0, 1], got {self.min_lr_ratio!r}")
         if not math.isfinite(self.weight_decay) or self.weight_decay < 0.0:
             raise ConfigError(f"train.weight_decay: expected non-negative finite float, got {self.weight_decay!r}")
+        if not math.isfinite(self.beta2) or not (0.0 < self.beta2 < 1.0):
+            raise ConfigError(f"train.beta2: expected float in (0, 1), got {self.beta2!r}")
         if self.validation_batches <= 0:
             raise ConfigError(f"train.validation_batches: expected positive int, got {self.validation_batches!r}")
         if self.gallery_samples <= 0:
@@ -108,7 +111,7 @@ class TrainConfig:
         if self.enc_res_ce_weight > 0.02:
             warnings.warn(
                 f"train.enc_res_ce_weight={self.enc_res_ce_weight!r} is large (> 0.02): "
-                "Resolver CE gradients into the Energizer are ~10-20x larger than rec_mean and may collapse "
+                "Resolver CE gradients into the Transform are ~10-20x larger than rec_mean and may collapse "
                 "probe diversity.",
                 UserWarning,
                 stacklevel=2,
@@ -140,10 +143,10 @@ def _autocast(device: torch.device) -> contextlib.AbstractContextManager[Any]:
     return contextlib.nullcontext()
 
 
-def _maybe_compile(module: nn.Module, *, enabled: bool, device: torch.device) -> nn.Module:
+def _maybe_compile(fn: Any, *, enabled: bool, device: torch.device) -> Any:
     if enabled and device.type == "cuda":
-        return torch.compile(module)  # type: ignore[return-value]
-    return module
+        return torch.compile(fn)
+    return fn
 
 
 @contextlib.contextmanager
@@ -204,7 +207,7 @@ def lossy_tier_forward(
     resolver: nn.Module,
     run_resolver: nn.Module,
     run_restorer: nn.Module,
-    run_renderer: nn.Module,
+    run_inverse: Callable[[torch.Tensor], torch.Tensor],
 ) -> TierTrainOutputs:
     """One lossy pair's FOUNDATION §2 forward (exact LPAP + SoftLPAP STE) and detached resolver CE head."""
     tokens = geometry.fold(energy)
@@ -212,13 +215,12 @@ def lossy_tier_forward(
     # Single SoftLPAP forward with exact gradient isolation:
     # s_logits_ste -> tokens only (scaled by grad_scale); s_logits_tau -> log_tau only (unscaled).
     s_logits_ste, s_logits_tau = surrogate.forward_split(tokens)
-    # Diagnostic metric only since 32ec734 (no H(dib) regularizer in total loss).
     soft_h = soft_dib_entropy_bits(s_logits_ste.detach(), geometry.k_max, geometry.probe_count)
     surr_ce = soft_lpap_ce(s_logits_tau, code)
     inputs = frontend(tokens, code, geometry, s_logits_ste)
     p_logits_through = resolver_through(resolver, inputs)
     dec_e = decoded_energy(inputs, p_logits_through, geometry)
-    recon = run_renderer(run_restorer(dec_e))
+    recon = run_inverse(run_restorer(dec_e))
     p_logits_det = run_resolver(inputs.amplitudes.detach(), inputs.dib_weights.detach())
     return TierTrainOutputs(
         recon=recon,
@@ -251,7 +253,7 @@ def evaluate_tier_exact(
     surrogate: nn.Module | None,
     resolver: nn.Module,
     restorer: nn.Module,
-    renderer: nn.Module,
+    inverse: Callable[[torch.Tensor], torch.Tensor],
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Run exact LPAP forward for one lossy pair and return ``(reconstruction, metrics)``."""
     tokens = geometry.fold(energy)
@@ -259,7 +261,7 @@ def evaluate_tier_exact(
     inputs = frontend(tokens, code, geometry, logits=None)
     p_logits = resolver(inputs.amplitudes, inputs.dib_weights)
     dec_e = decoded_energy(inputs, p_logits, geometry)
-    recon = renderer(restorer(dec_e))
+    recon = inverse(restorer(dec_e))
 
     energy_w = code.amplitudes.square()
     res_acc, res_wacc = accuracies(p_logits, code.probes, energy_w)
@@ -330,7 +332,7 @@ def _extract_task_field(payload: dict[str, Any], key: str) -> dict[str, Any] | N
 
 
 class LPAPTask:
-    """End-to-end training: joint ``rec + res_ce + surr_ce`` (+ optional enc feedback)."""
+    """End-to-end training: reversible transform + SoftLPAP τ + resolvers + restorers."""
 
     best_metric = "rec/mean"
 
@@ -355,7 +357,7 @@ class LPAPTask:
         self.dataset = dataset
         self.device = device
 
-        # Seed global RNG so scratch module initializations are reproducible from config.seed.
+        # Seed global RNG so scratch module initializations (including orthogonal mixes) are reproducible.
         torch.manual_seed(config.seed)
 
         self.lossy_specs = model.lossy_pairs
@@ -363,35 +365,27 @@ class LPAPTask:
         use_compile = config.compile and device.type == "cuda"
         self.modules = build_modules(model, device=device, compile_surrogate_step=use_compile)
         self.geometries = self.modules.geometries
-        self.energizer = self.modules.energizer
+        self.transform = self.modules.transform
         self.surrogates = self.modules.surrogates
         self.resolvers = self.modules.resolvers
         self.restorers = self.modules.restorers
-        self.renderer = self.modules.renderer
 
         if init_weights is not None:
             self._load_module_weights(init_weights)
-        else:
-            tie_orthogonal_init(self.energizer, self.renderer, seed=config.seed)
 
-        self._run_energizer = _maybe_compile(self.energizer, enabled=config.compile, device=device)
+        self._run_transform_fwd = _maybe_compile(self.transform.forward, enabled=config.compile, device=device)
+        self._run_transform_inv = _maybe_compile(self.transform.inverse, enabled=config.compile, device=device)
         self._run_resolvers = {
             name: _maybe_compile(mod, enabled=config.compile, device=device) for name, mod in self.resolvers.items()
         }
         self._run_restorers = {
             name: _maybe_compile(mod, enabled=config.compile, device=device) for name, mod in self.restorers.items()
         }
-        self._run_renderer = _maybe_compile(self.renderer, enabled=config.compile, device=device)
 
-        self.trainable_modules: tuple[nn.Module, ...] = (
-            self.energizer,
-            self.surrogates,
-            self.resolvers,
-            self.restorers,
-            self.renderer,
-        )
+        self.trainable_modules: tuple[nn.Module, ...] = self.modules.trainable_tuple()
         self._clip_groups: dict[str, list[nn.Parameter]] = {
-            "rec": [p for m in (self.energizer, self.restorers, self.renderer) for p in m.parameters()],
+            "transform": list(self.transform.parameters()),
+            "restorer": list(self.restorers.parameters()),
             "surr": list(self.surrogates.parameters()),
             "res": list(self.resolvers.parameters()),
         }
@@ -400,6 +394,7 @@ class LPAPTask:
             self.trainable_modules,
             lr=config.learning_rate,
             weight_decay=config.weight_decay,
+            betas=(0.9, config.beta2),
         )
         if init_optimizer is not None:
             load_optimizer_state(
@@ -421,9 +416,9 @@ class LPAPTask:
         self.rng = torch.Generator(device="cpu").manual_seed(config.seed)
 
     def compute_batch_loss(self, signals: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        rung_count = len(self.model.pairs)
-        # Energizer runs in fp32 outside autocast so energies and exact LPAP codes are invariant to bf16 rounding.
-        energy = self._run_energizer(signals)
+        # Materialize orthogonal mix matrices once in fp32 and reuse across forward + all lossy inverse calls.
+        mixes = self.transform.materialize_mixes()
+        energy = self._run_transform_fwd(signals, mixes=mixes)
         e_fp32 = energy.detach().float()
         metrics: dict[str, torch.Tensor] = {
             "energy_mean": e_fp32.mean(),
@@ -434,6 +429,9 @@ class LPAPTask:
         surr_ces: list[torch.Tensor] = []
         enc_res_ces: list[torch.Tensor] = []
         res_ce_total = signals.new_zeros((), dtype=torch.float32)
+
+        def _inv(e: torch.Tensor) -> torch.Tensor:
+            return self._run_transform_inv(e, mixes=mixes)
 
         with _autocast(self.device):
             for spec in self.lossy_specs:
@@ -446,7 +444,7 @@ class LPAPTask:
                     resolver=self.resolvers[name],
                     run_resolver=self._run_resolvers[name],
                     run_restorer=self._run_restorers[name],
-                    run_renderer=self._run_renderer,
+                    run_inverse=_inv,
                 )
 
                 mse = signal_mse(out.recon, signals)
@@ -475,15 +473,9 @@ class LPAPTask:
                 metrics[f"kept_share/{name}"] = _kept_energy_share(out.code, energy)
                 metrics[f"support_entropy/{name}"] = _support_entropy(out.code, self.model.value_count)
 
-            mse_ll = signal_mse(self._run_renderer(energy), signals)
-            rec_losses.append(mse_ll)
-            metrics[f"rec/{self.lossless_spec.name}"] = mse_ll.detach()
-
-            rec_mean = torch.stack(rec_losses).sum() / rung_count
+            # Lossless round-trip T^-1(T(x)) == x identically: omit mse_ll from total loss.
+            rec_mean = torch.stack(rec_losses).mean()
             surr_ce = torch.stack(surr_ces).mean()
-            # Unweighted across disjoint module groups (detach/freeze isolate gradients):
-            # rec_mean = mean over all pairs (lossy + lossless), res_ce_total = sum over lossy tiers,
-            # surr_ce = mean over lossy tiers, enc_res_ce = mean over lossy tiers * enc_res_ce_weight.
             total = rec_mean + res_ce_total + surr_ce
             if enc_res_ces:
                 enc_res_ce = torch.stack(enc_res_ces).mean()
@@ -561,8 +553,13 @@ class LPAPTask:
         batches = max(len(val_batches), 1)
 
         with _eval_context(self.trainable_modules):
+            mixes = self.transform.materialize_mixes()
+
+            def _inv(e: torch.Tensor) -> torch.Tensor:
+                return self.transform.inverse(e, mixes=mixes)
+
             for signals in val_batches:
-                energy = self.energizer(signals)
+                energy = self.transform(signals, mixes=mixes)
                 e_fp32 = energy.float()
                 batch_metrics: dict[str, torch.Tensor] = {
                     "energy_mean": e_fp32.mean(),
@@ -579,14 +576,13 @@ class LPAPTask:
                             surrogate=self.surrogates[name],
                             resolver=self.resolvers[name],
                             restorer=self.restorers[name],
-                            renderer=self.renderer,
+                            inverse=_inv,
                         )
                         tier_recs.append(tier_m["rec"])
                         for key, val in tier_m.items():
                             batch_metrics[f"{key}/{name}"] = val
-                    mse_ll = signal_mse(self.renderer(energy), signals)
-                    tier_recs.append(mse_ll)
-                    batch_metrics[f"rec/{self.lossless_spec.name}"] = mse_ll
+                    # Conditioning canary (~1e-12 when healthy); excluded from rec/mean.
+                    batch_metrics[f"rec/{self.lossless_spec.name}"] = signal_mse(_inv(energy), signals)
                     batch_metrics["rec/mean"] = torch.stack(tier_recs).mean()
 
                 for key, val in batch_metrics.items():
@@ -607,7 +603,12 @@ class LPAPTask:
     def gallery(self, path: Path) -> None:
         signals = self.dataset.batch(self.dataset.validation[: self.config.gallery_samples])
         with self._use_ema_weights(), _eval_context(self.trainable_modules):
-            energy = self.energizer(signals)
+            mixes = self.transform.materialize_mixes()
+
+            def _inv(e: torch.Tensor) -> torch.Tensor:
+                return self.transform.inverse(e, mixes=mixes)
+
+            energy = self.transform(signals, mixes=mixes)
             with _autocast(self.device):
                 columns = [signals]
                 for spec in self.lossy_specs:
@@ -619,10 +620,10 @@ class LPAPTask:
                         surrogate=None,
                         resolver=self.resolvers[name],
                         restorer=self.restorers[name],
-                        renderer=self.renderer,
+                        inverse=_inv,
                     )
                     columns.append(recon)
-                columns.append(self.renderer(energy))
+                columns.append(_inv(energy))
         write_png(path, grid([signal_tiles(col) for col in columns]))
 
     def weights(self) -> dict[str, Any]:

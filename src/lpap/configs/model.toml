@@ -1,13 +1,13 @@
 value_count = 1024
-energizer_blocks = 6
-restorer_blocks = [3, 2, 1]
-renderer_blocks = 4
+transform_blocks = 6
+restorer_blocks = [4, 3, 2]
 resmlp_d_ff = 2048
 
 [surrogate]
-# Per lossy pair (c128 / c256 / c512): sharper initial τ on finer rungs so SoftLPAP
-# routing tracks the tier cutoff vs global RMS before τ adapts via surr_ce.
+# Per lossy pair (c128 / c256 / c512): initial τ and floor τ_min so SoftLPAP STE
+# gradients stay bounded as sparsity grows and near-zero tail ties dominate unweighted CE.
 tau = [0.05, 0.03, 0.02]
+tau_min = [0.02, 0.012, 0.008]
 grad_scale = 0.2
 
 [resolver]
@@ -15,6 +15,7 @@ hidden_dim = 128
 layer_count = 4
 head_count = 4
 sinkhorn_iters = 8
+min_log_sig = -2.5
 
 [[pairs]]
 name = "c128_k16"

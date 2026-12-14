@@ -28,15 +28,18 @@ class ConfigError(ValueError):
 @dataclass(frozen=True)
 class ModelConfig:
     value_count: int
-    energizer_blocks: int
+    transform_blocks: int
     restorer_blocks: tuple[int, ...]
-    renderer_blocks: int
     resmlp_d_ff: int
     surrogate: SurrogateConfig
     resolver: ResolverConfig
     pairs: tuple[PairSpec, ...]
 
     def __post_init__(self) -> None:
+        if self.value_count <= 0 or self.value_count % 2 != 0:
+            raise ConfigError(f"value_count must be a positive even integer, got {self.value_count}")
+        if self.transform_blocks < 0:
+            raise ConfigError(f"transform_blocks must be non-negative, got {self.transform_blocks}")
         if not self.pairs:
             raise ConfigError("pairs must not be empty")
         if self.pairs[-1].bucket_count != self.value_count or self.pairs[-1].k_max != 1:
@@ -57,6 +60,17 @@ class ModelConfig:
         n_tau = len(self.surrogate.tau)
         if n_tau not in (1, n_lossy):
             raise ConfigError(f"surrogate.tau length must be 1 (broadcast) or {n_lossy} (per lossy pair), got {n_tau}")
+        n_tau_min = len(self.surrogate.tau_min)
+        if n_tau_min not in (1, n_lossy):
+            raise ConfigError(
+                f"surrogate.tau_min length must be 1 (broadcast) or {n_lossy} (per lossy pair), got {n_tau_min}"
+            )
+        for i in range(n_lossy):
+            if self.surrogate.tau_min_for(i) > self.surrogate.tau_for(i):
+                raise ConfigError(
+                    f"surrogate.tau_min[{i}] ({self.surrogate.tau_min_for(i)}) exceeds "
+                    f"surrogate.tau[{i}] ({self.surrogate.tau_for(i)})"
+                )
         if self.resmlp_d_ff <= 0:
             raise ConfigError(f"resmlp_d_ff must be positive, got {self.resmlp_d_ff}")
 

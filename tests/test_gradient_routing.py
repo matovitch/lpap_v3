@@ -20,9 +20,8 @@ from lpap.train import GradClipConfig, LPAPTask, TrainConfig, clip_param_groups,
 def _tiny_model() -> ModelConfig:
     return ModelConfig(
         value_count=64,
-        energizer_blocks=2,
+        transform_blocks=2,
         restorer_blocks=(1, 1, 1),
-        renderer_blocks=1,
         resmlp_d_ff=128,
         surrogate=SurrogateConfig(),
         resolver=ResolverConfig(hidden_dim=16, layer_count=1, head_count=2),
@@ -75,6 +74,7 @@ def test_gradient_routing_and_enc_res_ce() -> None:
         schedule="constant",
         ema_decay=0.0,
         weight_decay=0.0,
+        beta2=0.95,
         grad_clip=GradClipConfig.uniform(0.0),
         enc_res_ce_weight=0.0,
         validation_batches=1,
@@ -95,7 +95,8 @@ def test_gradient_routing_and_enc_res_ce() -> None:
     )
 
     # 1. L_rec alone must not leak any gradient into resolvers or SoftLPAP τ.
-    energy = task_base.energizer(signals)
+    mixes = task_base.transform.materialize_mixes()
+    energy = task_base.transform(signals, mixes=mixes)
     spec = task_base.lossy_specs[0]
     out = lossy_tier_forward(
         energy,
@@ -104,27 +105,25 @@ def test_gradient_routing_and_enc_res_ce() -> None:
         resolver=task_base.resolvers[spec.name],
         run_resolver=task_base.resolvers[spec.name],
         run_restorer=task_base.restorers[spec.name],
-        run_renderer=task_base.renderer,
+        run_inverse=lambda e: task_base.transform.inverse(e, mixes=mixes),
     )
     signal_mse(out.recon, signals).backward()
-    assert _has_nonzero_grad(task_base.energizer)
+    assert _has_nonzero_grad(task_base.transform)
     assert _has_nonzero_grad(task_base.restorers)
-    assert _has_nonzero_grad(task_base.renderer)
     assert _has_zero_or_no_grad(task_base.resolvers)
     assert _has_zero_or_no_grad(task_base.surrogates)
 
-    # 2. Joint total trains all families; enc_res_ce_weight > 0 changes only energizer grads.
+    # 2. Joint total trains all families; enc_res_ce_weight > 0 changes only transform grads.
     task_base.optimizer.zero_grad(set_to_none=True)
     loss_base, m_base = task_base.compute_batch_loss(signals)
     loss_base.backward()
     assert "loss/enc_res_ce" not in m_base
     assert "loss/surr_ce" in m_base
     for mod in (
-        task_base.energizer,
+        task_base.transform,
         task_base.surrogates,
         task_base.resolvers,
         task_base.restorers,
-        task_base.renderer,
     ):
         assert _has_nonzero_grad(mod)
         assert all(torch.isfinite(p.grad).all() for p in mod.parameters() if p.grad is not None)
@@ -138,18 +137,17 @@ def test_gradient_routing_and_enc_res_ce() -> None:
     )
     assert float(m_enc["loss/enc_res_ce_share"]) == pytest.approx(expected_share, rel=1e-5)
 
-    enc_diff = sum(
+    tx_diff = sum(
         (p1.grad - p2.grad).abs().sum().item()
-        for p1, p2 in zip(task_base.energizer.parameters(), task_enc.energizer.parameters(), strict=True)
+        for p1, p2 in zip(task_base.transform.parameters(), task_enc.transform.parameters(), strict=True)
         if p1.grad is not None and p2.grad is not None
     )
-    assert enc_diff > 0.0
+    assert tx_diff > 0.0
 
     for mod_base, mod_enc in (
         (task_base.surrogates, task_enc.surrogates),
         (task_base.resolvers, task_enc.resolvers),
         (task_base.restorers, task_enc.restorers),
-        (task_base.renderer, task_enc.renderer),
     ):
         for p1, p2 in zip(mod_base.parameters(), mod_enc.parameters(), strict=True):
             assert p1.grad is not None and p2.grad is not None
@@ -157,22 +155,29 @@ def test_gradient_routing_and_enc_res_ce() -> None:
 
 
 def test_per_group_grad_clip_isolates_groups() -> None:
-    p_rec = torch.nn.Parameter(torch.zeros(4))
+    p_tx = torch.nn.Parameter(torch.zeros(4))
+    p_rest = torch.nn.Parameter(torch.zeros(4))
     p_surr = torch.nn.Parameter(torch.zeros(4))
     p_res = torch.nn.Parameter(torch.zeros(4))
-    p_rec.grad = torch.tensor([0.1, 0.0, 0.0, 0.0])
+    p_tx.grad = torch.tensor([0.1, 0.0, 0.0, 0.0])
+    p_rest.grad = torch.tensor([0.15, 0.0, 0.0, 0.0])
     p_surr.grad = torch.tensor([0.5, 0.0, 0.0, 0.0])
     p_res.grad = torch.tensor([10.0, 0.0, 0.0, 0.0])
 
-    clip = GradClipConfig(rec=0.05, surr=0.0, res=0.2)
-    metrics = clip_param_groups({"rec": [p_rec], "surr": [p_surr], "res": [p_res]}, max_norm=clip)
-    assert torch.allclose(p_rec.grad, torch.tensor([0.05, 0.0, 0.0, 0.0]))
+    clip = GradClipConfig(transform=0.05, restorer=0.2, surr=0.0, res=0.2)
+    metrics = clip_param_groups(
+        {"transform": [p_tx], "restorer": [p_rest], "surr": [p_surr], "res": [p_res]},
+        max_norm=clip,
+    )
+    assert torch.allclose(p_tx.grad, torch.tensor([0.05, 0.0, 0.0, 0.0]))
+    assert torch.allclose(p_rest.grad, torch.tensor([0.15, 0.0, 0.0, 0.0]))
     assert torch.allclose(p_surr.grad, torch.tensor([0.5, 0.0, 0.0, 0.0]))  # 0.0 disables clipping
     assert torch.allclose(p_res.grad, torch.tensor([0.2, 0.0, 0.0, 0.0]))
-    assert float(metrics["grad_norm/rec"]) == pytest.approx(0.1)
+    assert float(metrics["grad_norm/transform"]) == pytest.approx(0.1)
+    assert float(metrics["grad_norm/restorer"]) == pytest.approx(0.15)
     assert float(metrics["grad_norm/surr"]) == pytest.approx(0.5)
     assert float(metrics["grad_norm/res"]) == pytest.approx(10.0)
-    assert float(metrics["grad_norm"]) == pytest.approx((0.1**2 + 0.5**2 + 10.0**2) ** 0.5)
+    assert float(metrics["grad_norm"]) == pytest.approx((0.1**2 + 0.15**2 + 0.5**2 + 10.0**2) ** 0.5)
 
 
 def test_enc_res_ce_weight_validation() -> None:
@@ -195,6 +200,7 @@ def test_surr_ce_updates_tau_not_energizer() -> None:
         schedule="constant",
         ema_decay=0.0,
         weight_decay=0.0,
+        beta2=0.95,
         grad_clip=GradClipConfig.uniform(0.0),
         enc_res_ce_weight=0.0,
         validation_batches=1,
@@ -204,7 +210,8 @@ def test_surr_ce_updates_tau_not_energizer() -> None:
         run=_tiny_run(),
     )
     task = LPAPTask(model, cfg, dataset, device=torch.device("cpu"))
-    energy = task.energizer(signals)
+    mixes = task.transform.materialize_mixes()
+    energy = task.transform(signals, mixes=mixes)
     spec = task.lossy_specs[0]
     out = lossy_tier_forward(
         energy,
@@ -213,15 +220,25 @@ def test_surr_ce_updates_tau_not_energizer() -> None:
         resolver=task.resolvers[spec.name],
         run_resolver=task.resolvers[spec.name],
         run_restorer=task.restorers[spec.name],
-        run_renderer=task.renderer,
+        run_inverse=lambda e: task.transform.inverse(e, mixes=mixes),
     )
     task.optimizer.zero_grad(set_to_none=True)
     out.surr_ce.backward()
     assert _has_nonzero_grad(task.surrogates)
-    assert _has_zero_or_no_grad(task.energizer)
+    assert _has_zero_or_no_grad(task.transform)
     assert _has_zero_or_no_grad(task.resolvers)
     assert _has_zero_or_no_grad(task.restorers)
-    assert _has_zero_or_no_grad(task.renderer)
+
+
+def test_surrogate_tau_min_clamps_effective_tau() -> None:
+    from lpap.geometry import PairGeometry
+    from lpap.surrogate import SoftLPAPSurrogate
+
+    geom = PairGeometry(PairSpec("c8_k4", 8, 4, 11), 64)
+    surr = SoftLPAPSurrogate(geom, SurrogateConfig(tau=(0.05,), tau_min=(0.02,), grad_scale=0.2), compile_step=False)
+    with torch.no_grad():
+        surr.log_tau.fill_(-10.0)
+    assert float(surr.tau.detach()) == pytest.approx(0.02, rel=1e-6)
 
 
 def test_forward_split_matches_two_pass_surrogate_bitwise() -> None:

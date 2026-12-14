@@ -31,9 +31,8 @@ def _base_model(*, d_ff: int = 128) -> ModelConfig:
             PairSpec("c16_k4", 16, 4, 22),
             PairSpec("lossless", 64, 1),
         ),
-        energizer_blocks=1,
+        transform_blocks=1,
         restorer_blocks=(1, 1),
-        renderer_blocks=1,
         resmlp_d_ff=d_ff,
         surrogate=SurrogateConfig(),
         resolver=ResolverConfig(hidden_dim=16, layer_count=1, head_count=2),
@@ -43,8 +42,7 @@ def _base_model(*, d_ff: int = 128) -> ModelConfig:
 def test_model_config_rejects_bad_pair_order_and_restorer_count() -> None:
     common = dict(
         value_count=64,
-        energizer_blocks=1,
-        renderer_blocks=1,
+        transform_blocks=1,
         resmlp_d_ff=128,
         surrogate=SurrogateConfig(),
         resolver=ResolverConfig(hidden_dim=16, layer_count=1, head_count=2),
@@ -135,7 +133,7 @@ def test_continuation_loads_all_weights_and_checks_model(tmp_path: Path) -> None
     cfg = load(TrainConfig, "train", common_overrides)
     cont = LPAPTask(model_a, cfg, ImageSet(raw, device), init_weights=saved, device=device)
     assert cont.step_count == 0
-    for key in ("energizer", "resolvers", "restorers", "renderer"):
+    for key in ("transform", "resolvers", "restorers"):
         for name, tensor in saved[key].items():
             assert torch.equal(cont.weights()[key][name], tensor), f"mismatch in {key}.{name}"
 
@@ -239,9 +237,9 @@ def test_ema_and_load_optimizer_branch(tmp_path: Path) -> None:
     last_ckpt = torch.load(tmp_path / "runs" / "run-stable" / "last.pt", map_location="cpu", weights_only=False)
     raw_w = last_ckpt["task"]["weights"]
     ema_w = last_ckpt["task"]["ema"]
-    key = next(iter(raw_w["energizer"]))
-    assert torch.equal(best_ckpt["weights"]["energizer"][key], ema_w["energizer"][key])
-    assert not torch.equal(raw_w["energizer"][key], ema_w["energizer"][key])
+    key = "in_mix.skew_param"
+    assert torch.equal(best_ckpt["weights"]["transform"][key], ema_w["transform"][key])
+    assert not torch.equal(raw_w["transform"][key], ema_w["transform"][key])
 
     with pytest.raises(ValueError, match="no optimizer state"):
         train(
@@ -281,8 +279,8 @@ def test_ema_and_load_optimizer_branch(tmp_path: Path) -> None:
     assert cool_task.optimizer.param_groups[1]["lr"] == pytest.approx(5e-4)
     first_param = cool_task.all_params[0]
     assert cool_task.optimizer.state[first_param]["step"] == 4
-    assert torch.equal(cool_task.weights()["energizer"][key], ema_w["energizer"][key])
-    assert torch.equal(cool_task.state_dict()["weights"]["energizer"][key], raw_w["energizer"][key])
+    assert torch.equal(cool_task.weights()["transform"][key], ema_w["transform"][key])
+    assert torch.equal(cool_task.state_dict()["weights"]["transform"][key], raw_w["transform"][key])
 
     res_cool = train(
         tmp_path,
@@ -321,11 +319,11 @@ def test_scratch_init_starts_with_matched_orthogonal_identity() -> None:
 
     cfg = load(TrainConfig, "train", {"batch_size": 8, "compile": False, "seed": 42})
     task = LPAPTask(model, cfg, ds, device=device)
-    e = task.energizer(x)
+    e = task.transform(x)
     assert not torch.allclose(e, x, atol=1e-2)
-    assert torch.allclose(task.renderer(e), x, atol=1e-5)
-    _, metrics = task.compute_batch_loss(x)
-    assert float(metrics["rec/lossless"]) < 1e-10
+    assert torch.allclose(task.transform.inverse(e), x, atol=1e-5)
+    val_metrics = task.validate()
+    assert float(val_metrics["rec/lossless"]) < 1e-10
 
 
 def test_run_and_train_config_numeric_validation() -> None:
@@ -353,7 +351,10 @@ def test_run_and_train_config_numeric_validation() -> None:
         ({"min_lr_ratio": 1.5}, "min_lr_ratio"),
         ({"min_lr_ratio": -0.1}, "min_lr_ratio"),
         ({"weight_decay": -0.01}, "weight_decay"),
-        ({"grad_clip.rec": -0.05}, "grad_clip.rec"),
+        ({"beta2": 1.0}, "beta2"),
+        ({"beta2": 0.0}, "beta2"),
+        ({"grad_clip.transform": -0.05}, "grad_clip.transform"),
+        ({"grad_clip.restorer": -0.2}, "grad_clip.restorer"),
         ({"grad_clip.surr": -0.2}, "grad_clip.surr"),
         ({"grad_clip.res": -0.2}, "grad_clip.res"),
         ({"validation_batches": 0}, "validation_batches"),
@@ -364,7 +365,8 @@ def test_run_and_train_config_numeric_validation() -> None:
 
     default_train = load(TrainConfig, "train")
     assert default_train.learning_rate == pytest.approx(1e-5)
-    assert default_train.grad_clip == GradClipConfig(rec=0.05, surr=0.2, res=0.2)
+    assert default_train.beta2 == pytest.approx(0.95)
+    assert default_train.grad_clip == GradClipConfig(transform=0.05, restorer=0.2, surr=0.2, res=0.2)
 
 
 def test_scratch_init_is_reproducible_from_config_seed() -> None:
@@ -380,7 +382,7 @@ def test_scratch_init_is_reproducible_from_config_seed() -> None:
     task_b = LPAPTask(model, cfg, ds, device=device)
 
     wa, wb = task_a.weights(), task_b.weights()
-    for section in ("energizer", "surrogates", "resolvers", "restorers", "renderer"):
+    for section in ("transform", "surrogates", "resolvers", "restorers"):
         for name, tensor in wa[section].items():
             assert torch.equal(tensor, wb[section][name]), f"seed mismatch in {section}.{name}"
     assert float(task_a.train_step()["loss/total"]) == pytest.approx(
@@ -542,8 +544,9 @@ def test_optimizer_decay_split_and_legacy_1group_migration() -> None:
         assert id(res.log_temp) in no_decay_ids
         assert id(res.probe_head.bias) in no_decay_ids
         assert id(res.probe_head.weight) in decay_ids
-    assert id(task.energizer.in_proj.weight) in decay_ids
-    assert id(task.energizer.in_proj.bias) in no_decay_ids
+    assert task.transform.in_mix.skew_param is not None
+    assert id(task.transform.in_mix.skew_param) in decay_ids
+    assert id(task.transform.bias) in no_decay_ids
 
     # Simulate loading a legacy 1-group AdamW state dict into a fresh 2-group task.
     legacy_opt = make_optimizer(task.all_params, lr=cfg.learning_rate, weight_decay=cfg.weight_decay)

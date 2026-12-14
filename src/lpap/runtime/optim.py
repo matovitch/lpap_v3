@@ -52,6 +52,7 @@ def make_grouped_optimizer(
     *,
     lr: float,
     weight_decay: float = 0.01,
+    betas: tuple[float, float] = (0.9, 0.999),
 ) -> torch.optim.AdamW:
     """Build AdamW with separate decay and no-decay parameter groups."""
     decay, no_decay = split_decay_params(modules)
@@ -60,7 +61,7 @@ def make_grouped_optimizer(
         groups.append({"params": decay, "weight_decay": weight_decay, "decay": True})
     if no_decay:
         groups.append({"params": no_decay, "weight_decay": 0.0, "decay": False})
-    return torch.optim.AdamW(groups, lr=lr)
+    return torch.optim.AdamW(groups, lr=lr, betas=betas)
 
 
 def apply_weight_decay(optimizer: torch.optim.Optimizer, weight_decay: float) -> None:

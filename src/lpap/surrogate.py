@@ -25,16 +25,21 @@ _COMPILED_ROLL_STEP: Callable[..., tuple[torch.Tensor, ...]] | None = None
 
 @dataclass(frozen=True)
 class SurrogateConfig:
-    """SoftLPAP knobs. ``tau`` is per lossy pair (or length-1 to broadcast) used as init for learnable τ."""
+    """SoftLPAP knobs. ``tau`` (and optional ``tau_min`` floor) are per lossy pair or length-1 broadcast."""
 
     tau: tuple[float, ...] = (0.05,)
     grad_scale: float = 0.2
+    tau_min: tuple[float, ...] = (0.0,)
 
     def __post_init__(self) -> None:
         if not self.tau:
             raise ValueError("surrogate.tau must be a non-empty list")
         if any(t <= 0.0 for t in self.tau):
             raise ValueError(f"surrogate.tau entries must be positive, got {self.tau!r}")
+        if not self.tau_min:
+            raise ValueError("surrogate.tau_min must be a non-empty list")
+        if any(t < 0.0 for t in self.tau_min):
+            raise ValueError(f"surrogate.tau_min entries must be non-negative, got {self.tau_min!r}")
         if self.grad_scale < 0.0:
             raise ValueError(f"surrogate.grad_scale must be non-negative, got {self.grad_scale!r}")
 
@@ -45,6 +50,14 @@ class SurrogateConfig:
         if not 0 <= pair_index < len(self.tau):
             raise ValueError(f"pair_index {pair_index} out of range for surrogate.tau (len {len(self.tau)})")
         return self.tau[pair_index]
+
+    def tau_min_for(self, pair_index: int) -> float:
+        """Resolve SoftLPAP temperature floor for lossy pair ``pair_index`` (``0.0`` disables clamping)."""
+        if len(self.tau_min) == 1:
+            return self.tau_min[0]
+        if not 0 <= pair_index < len(self.tau_min):
+            raise ValueError(f"pair_index {pair_index} out of range for surrogate.tau_min (len {len(self.tau_min)})")
+        return self.tau_min[pair_index]
 
 
 def _soft_lpap_roll_step(
@@ -190,15 +203,22 @@ class SoftLPAPSurrogate(nn.Module):
         self.k_max = geometry.k_max
         self.probe_count = geometry.probe_count
         tau0 = float(config.tau_for(pair_index))
+        tau_min = float(config.tau_min_for(pair_index))
+        if tau_min > tau0:
+            raise ValueError(f"surrogate.tau_min ({tau_min}) must not exceed surrogate.tau ({tau0})")
+        self._min_log_tau: float | None = math.log(tau_min) if tau_min > 0.0 else None
         self.log_tau = nn.Parameter(torch.tensor(math.log(tau0), dtype=torch.float32))
         self.grad_scale = config.grad_scale
         self.compile_step = compile_step
         self.register_buffer("_eye_p", torch.eye(geometry.probe_count, dtype=torch.float32), persistent=False)
 
+    def _effective_log_tau(self, log_tau: torch.Tensor) -> torch.Tensor:
+        return log_tau.clamp_min(self._min_log_tau) if self._min_log_tau is not None else log_tau
+
     @property
     def tau(self) -> torch.Tensor:
-        """Positive SoftLPAP temperature (0-dim)."""
-        return self.log_tau.exp()
+        """Positive SoftLPAP temperature (0-dim), respecting ``tau_min`` when configured."""
+        return self._effective_log_tau(self.log_tau).exp()
 
     def _run_step(
         self,
@@ -233,7 +253,7 @@ class SoftLPAPSurrogate(nn.Module):
         use_compiled: bool,
     ) -> Float[torch.Tensor, "batch c classes"]:
         batch, buckets, probes = tokens.shape
-        inv_tau = 1.0 / log_tau.exp()
+        inv_tau = 1.0 / self._effective_log_tau(log_tau).exp()
         with torch.amp.autocast(device_type=tokens.device.type, enabled=False):
             tokens_f = tokens.float()
             rms = tokens_f.square().mean(dim=(-2, -1), keepdim=True).add(RMS_EPS).sqrt()

@@ -12,9 +12,8 @@ from lpap.train import train
 def _tiny_model_overrides() -> dict[str, object]:
     return {
         "value_count": 64,
-        "energizer_blocks": 2,
+        "transform_blocks": 2,
         "restorer_blocks": [1, 1, 1],
-        "renderer_blocks": 1,
         "resmlp_d_ff": 128,
         "resolver.hidden_dim": 16,
         "resolver.layer_count": 1,

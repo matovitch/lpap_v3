@@ -24,6 +24,7 @@ class ResolverConfig:
     layer_count: int
     head_count: int
     sinkhorn_iters: int = 8
+    min_log_sig: float = -2.5
 
     def __post_init__(self) -> None:
         if self.hidden_dim <= 0:
@@ -34,6 +35,8 @@ class ResolverConfig:
             raise ValueError(f"head_count={self.head_count} must evenly divide hidden_dim={self.hidden_dim}")
         if self.sinkhorn_iters < 0:
             raise ValueError(f"sinkhorn_iters must be non-negative, got {self.sinkhorn_iters}")
+        if not math.isfinite(self.min_log_sig) or self.min_log_sig >= 2.0:
+            raise ValueError(f"min_log_sig must be finite and < 2.0, got {self.min_log_sig}")
 
 
 def log_evict_prob(M: torch.Tensor, mu: torch.Tensor, sigma: torch.Tensor) -> torch.Tensor:
@@ -159,6 +162,7 @@ class Resolver(nn.Module):
         self.probe_count = probe_count
         self.k_max = k_max
         self.sinkhorn_iters = config.sinkhorn_iters
+        self.min_log_sig = float(config.min_log_sig)
 
         self.amp_proj = nn.Linear(2, hidden)
         self.source_lane = nn.Embedding(bucket_count, hidden)
@@ -268,7 +272,7 @@ class Resolver(nn.Module):
             rich, m_b = self._compute_features(amp_f, a_sq, rms, normed_f, w_f)
 
         mu_b = torch.einsum("bck,ckp->bcp", w_f, self.mu0[self.source_lanes])
-        sig_b = torch.einsum("bck,ckp->bcp", w_f, self.log_sig0.clamp(-4.0, 2.0).exp()[self.source_lanes])
+        sig_b = torch.einsum("bck,ckp->bcp", w_f, self.log_sig0.clamp(self.min_log_sig, 2.0).exp()[self.source_lanes])
         s_keep0 = (-0.5 * ((amp_f.unsqueeze(-1) - mu_b) / sig_b).square() - sig_b.log()).clamp(-50.0, 10.0)
         s_drop0 = log_evict_prob(m_b.unsqueeze(-1), mu_b, sig_b)
         bayes_skip = s_keep0 - self.evict_scale * s_drop0
