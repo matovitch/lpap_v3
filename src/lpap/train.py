@@ -295,7 +295,7 @@ def verify_model_match(payload: dict[str, Any], model: ModelConfig, *, label: st
         diffs = [k for k in cur if cur[k] != prev.get(k)]
         raise ConfigError(f"{label} model config mismatch on {diffs}: checkpoint={prev}, current={cur}")
     saved_hashes = payload.get("lane_hashes")
-    if not model.is_matryoshka and isinstance(saved_hashes, dict):
+    if model.bottleneck == "lpap" and isinstance(saved_hashes, dict):
         expected_hashes = {
             spec.name: PairGeometry(spec, model.value_count).lane_table_hash() for spec in model.lossy_pairs
         }

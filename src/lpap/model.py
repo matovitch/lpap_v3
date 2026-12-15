@@ -8,7 +8,7 @@ from typing import Any
 import torch
 from torch import nn
 
-from lpap.bottleneck import LPAPBottleneck, MatryoshkaBottleneck, build_bottleneck
+from lpap.bottleneck import LPAPBottleneck, MatryoshkaBottleneck, TopKBottleneck, build_bottleneck
 from lpap.geometry import PairGeometry
 from lpap.resmlp import ResMLP
 from lpap.reversible import ReversibleTransform
@@ -20,10 +20,10 @@ REQUIRED_WEIGHT_KEYS: frozenset[str] = frozenset({"model", "transform", "restore
 
 @dataclass
 class ModelModules:
-    """Single source of truth for the reversible LPAP / Matryoshka module family."""
+    """Single source of truth for the reversible LPAP / Matryoshka / Top-K module family."""
 
     transform: ReversibleTransform
-    bottleneck: LPAPBottleneck | MatryoshkaBottleneck
+    bottleneck: LPAPBottleneck | MatryoshkaBottleneck | TopKBottleneck
     restorers: nn.ModuleDict
 
     @property

@@ -19,7 +19,7 @@ surr = 0.2
 res = 0.2
 
 [run]
-name = "lpap-rev-mat-s1"
+name = "lpap-rev-topk-s1"
 steps = 50000
 budget_minutes = 300.0
 log_every = 100

@@ -59,34 +59,36 @@ def test_matryoshka_cutoff_forward_and_gradients() -> None:
 
 def test_model_config_matryoshka_validation_and_lpap_backcompat() -> None:
     # Explicit LPAP and Matryoshka (non-divisor C_eff cutoffs) configs both validate cleanly.
-    lpap_cfg = load_model({"bottleneck": "lpap", "matryoshka_cutoffs": None})
+    lpap_cfg = load_model({"bottleneck": "lpap", "matryoshka_cutoffs": None, "topk_ks": None})
     assert lpap_cfg.bottleneck == "lpap"
     assert not lpap_cfg.is_matryoshka
+    assert not lpap_cfg.is_topk
     assert lpap_cfg.lossy_tier_names == ("c128_k16", "c256_k24", "c512_k32")
 
-    mat_cfg = load_model({"bottleneck": "matryoshka", "matryoshka_cutoffs": [151, 294, 577]})
+    mat_cfg = load_model({"bottleneck": "matryoshka", "matryoshka_cutoffs": [151, 294, 577], "topk_ks": None})
     assert mat_cfg.is_matryoshka
     assert mat_cfg.matryoshka_specs == (("m151", 151), ("m294", 294), ("m577", 577))
     assert mat_cfg.lossy_tier_names == ("m151", "m294", "m577")
 
-    # Backwards compatibility: legacy reversible_v1 checkpoint dicts omit bottleneck & matryoshka_cutoffs.
+    # Backwards compatibility: legacy reversible_v1 checkpoint dicts omit bottleneck & cutoff keys.
     legacy_dict = to_dict(lpap_cfg)
     legacy_dict.pop("bottleneck")
     legacy_dict.pop("matryoshka_cutoffs")
+    legacy_dict.pop("topk_ks")
     restored = from_dict(ModelConfig, legacy_dict)
     assert restored == lpap_cfg
 
     # Reject invalid combinations.
     with pytest.raises(ConfigError, match="bottleneck"):
-        load_model({"bottleneck": "bogus"})
+        load_model({"bottleneck": "bogus", "matryoshka_cutoffs": None, "topk_ks": None})
     with pytest.raises(ConfigError, match="matryoshka_cutoffs"):
-        load_model({"bottleneck": "matryoshka", "matryoshka_cutoffs": None})
+        load_model({"bottleneck": "matryoshka", "matryoshka_cutoffs": None, "topk_ks": None})
     with pytest.raises(ConfigError, match="matryoshka_cutoffs"):
-        load_model({"bottleneck": "lpap", "matryoshka_cutoffs": [151, 294, 577]})
+        load_model({"bottleneck": "lpap", "matryoshka_cutoffs": [151, 294, 577], "topk_ks": None})
     with pytest.raises(ConfigError, match="strictly increasing"):
-        load_model({"bottleneck": "matryoshka", "matryoshka_cutoffs": [200, 200, 500]})
+        load_model({"bottleneck": "matryoshka", "matryoshka_cutoffs": [200, 200, 500], "topk_ks": None})
     with pytest.raises(ConfigError, match="restorer_blocks"):
-        load_model({"bottleneck": "matryoshka", "matryoshka_cutoffs": [151, 294]})
+        load_model({"bottleneck": "matryoshka", "matryoshka_cutoffs": [151, 294], "topk_ks": None})
 
 
 def test_matryoshka_modules_training_resume_and_inspector(tmp_path: Path) -> None:
@@ -160,6 +162,7 @@ def test_matryoshka_modules_training_resume_and_inspector(tmp_path: Path) -> Non
             "resmlp_d_ff": 64,
             "bottleneck": "matryoshka",
             "matryoshka_cutoffs": [11, 23, 37],
+            "topk_ks": None,
             "pairs": [{"name": "lossless", "bucket_count": 64, "k_max": 1, "permutation_seed": None}],
         },
         overrides={

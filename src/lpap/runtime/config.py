@@ -37,6 +37,7 @@ class ModelConfig:
     pairs: tuple[PairSpec, ...]
     bottleneck: str | None = None
     matryoshka_cutoffs: tuple[int, ...] | None = None
+    topk_ks: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
         if self.bottleneck is None:
@@ -57,23 +58,21 @@ class ModelConfig:
             )
 
         if self.bottleneck == "matryoshka":
-            if not self.matryoshka_cutoffs:
-                raise ConfigError("matryoshka_cutoffs must be a non-empty list when bottleneck='matryoshka'")
-            if any(c <= 0 or c >= self.value_count for c in self.matryoshka_cutoffs):
-                raise ConfigError(
-                    f"matryoshka_cutoffs must lie in [1, {self.value_count - 1}], got {self.matryoshka_cutoffs}"
-                )
-            if any(a >= b for a, b in zip(self.matryoshka_cutoffs, self.matryoshka_cutoffs[1:], strict=False)):
-                raise ConfigError(f"matryoshka_cutoffs must be strictly increasing, got {self.matryoshka_cutoffs}")
-            if len(self.restorer_blocks) != len(self.matryoshka_cutoffs):
-                raise ConfigError(
-                    f"restorer_blocks length ({len(self.restorer_blocks)}) must match "
-                    f"matryoshka_cutoffs length ({len(self.matryoshka_cutoffs)})"
-                )
+            if self.topk_ks is not None:
+                raise ConfigError("topk_ks is only valid when bottleneck='topk'")
+            self._validate_cutoff_list("matryoshka_cutoffs", self.matryoshka_cutoffs)
+            return
+
+        if self.bottleneck == "topk":
+            if self.matryoshka_cutoffs is not None:
+                raise ConfigError("matryoshka_cutoffs is only valid when bottleneck='matryoshka'")
+            self._validate_cutoff_list("topk_ks", self.topk_ks)
             return
 
         if self.matryoshka_cutoffs is not None:
             raise ConfigError("matryoshka_cutoffs is only valid when bottleneck='matryoshka'")
+        if self.topk_ks is not None:
+            raise ConfigError("topk_ks is only valid when bottleneck='topk'")
         for spec in self.pairs[:-1]:
             if spec.bucket_count >= self.value_count or self.value_count % spec.bucket_count != 0:
                 raise ConfigError(
@@ -100,9 +99,25 @@ class ModelConfig:
                     f"surrogate.tau[{i}] ({self.surrogate.tau_for(i)})"
                 )
 
+    def _validate_cutoff_list(self, field_name: str, values: tuple[int, ...] | None) -> None:
+        if not values:
+            raise ConfigError(f"{field_name} must be a non-empty list when bottleneck={self.bottleneck!r}")
+        if any(c <= 0 or c >= self.value_count for c in values):
+            raise ConfigError(f"{field_name} must lie in [1, {self.value_count - 1}], got {values}")
+        if any(a >= b for a, b in zip(values, values[1:], strict=False)):
+            raise ConfigError(f"{field_name} must be strictly increasing, got {values}")
+        if len(self.restorer_blocks) != len(values):
+            raise ConfigError(
+                f"restorer_blocks length ({len(self.restorer_blocks)}) must match {field_name} length ({len(values)})"
+            )
+
     @property
     def is_matryoshka(self) -> bool:
         return self.bottleneck == "matryoshka"
+
+    @property
+    def is_topk(self) -> bool:
+        return self.bottleneck == "topk"
 
     @property
     def matryoshka_specs(self) -> tuple[tuple[str, int], ...]:
@@ -111,9 +126,17 @@ class ModelConfig:
         return tuple((f"m{cutoff}", cutoff) for cutoff in self.matryoshka_cutoffs)
 
     @property
+    def topk_specs(self) -> tuple[tuple[str, int], ...]:
+        if not self.is_topk or self.topk_ks is None:
+            return ()
+        return tuple((f"k{k}", k) for k in self.topk_ks)
+
+    @property
     def lossy_tier_names(self) -> tuple[str, ...]:
         if self.is_matryoshka:
             return tuple(name for name, _ in self.matryoshka_specs)
+        if self.is_topk:
+            return tuple(name for name, _ in self.topk_specs)
         return tuple(spec.name for spec in self.lossy_pairs)
 
     @property

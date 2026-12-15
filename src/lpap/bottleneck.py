@@ -3,15 +3,17 @@
 Supported bottlenecks:
 - ``"lpap"``: exact Robin Hood LPAP + ``SoftLPAPSurrogate`` STE + Reverse-Cascade ``Resolver``.
 - ``"matryoshka"``: deterministic fp32 prefix truncation at fixed ``C_eff`` cutoffs (zero aux params/losses).
+- ``"topk"``: exact fp32 hard Top-K magnitude selection (zero aux params/losses; logs marginal & combinatorial ``C_eff``).
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
 import torch
-from jaxtyping import Float
+from jaxtyping import Float, Int
 from torch import nn
 from torch.nn import functional as F
 
@@ -25,7 +27,7 @@ from lpap.surrogate import SoftLPAPSurrogate
 if TYPE_CHECKING:
     from lpap.runtime.config import ModelConfig
 
-VALID_BOTTLENECKS: tuple[str, ...] = ("lpap", "matryoshka")
+VALID_BOTTLENECKS: tuple[str, ...] = ("lpap", "matryoshka", "topk")
 
 
 def matryoshka_cutoff(energy: Float[torch.Tensor, "batch n"], cutoff: int) -> Float[torch.Tensor, "batch n"]:
@@ -38,6 +40,44 @@ def matryoshka_cutoff(energy: Float[torch.Tensor, "batch n"], cutoff: int) -> Fl
         if cutoff == n:
             return e
         return F.pad(e[..., :cutoff], (0, n - cutoff))
+
+
+def topk_cutoff(
+    energy: Float[torch.Tensor, "batch n"],
+    k: int,
+) -> tuple[Float[torch.Tensor, "batch n"], Int[torch.Tensor, "batch k"]]:
+    """Exact fp32 hard Top-K by ``|energy|``: keep the largest ``k`` entries, zero the rest.
+
+    Gradients flow directly through the selected ``k`` coordinates and are identically zero elsewhere.
+    """
+    with torch.amp.autocast(device_type=energy.device.type, enabled=False):
+        e = energy.float()
+        n = e.shape[-1]
+        if not 1 <= k <= n:
+            raise ValueError(f"topk k must lie in [1, {n}], got {k}")
+        if k == n:
+            indices = torch.arange(n, device=e.device).expand_as(e)
+            return e, indices
+        indices = torch.topk(e.abs(), k, dim=-1, largest=True, sorted=False).indices
+        kept = e.gather(-1, indices)
+        out = e.new_zeros(e.shape).scatter(-1, indices, kept)
+        return out, indices
+
+
+def topk_comb_mask_bits(value_count: int, k: int) -> float:
+    """Exact combinatorial subset-coding cost ``log2(C(N, k))`` in bits."""
+    if not 0 <= k <= value_count:
+        raise ValueError(f"k must lie in [0, {value_count}], got {k}")
+    return (math.lgamma(value_count + 1) - math.lgamma(k + 1) - math.lgamma(value_count - k + 1)) / math.log(2.0)
+
+
+def bernoulli_mask_entropy_bits(keep_probs: torch.Tensor) -> torch.Tensor:
+    """0-order per-coordinate binary entropy ``sum_i H_2(p_i)`` in bits."""
+    p = keep_probs.detach().float().clamp(0.0, 1.0)
+    q = 1.0 - p
+    h_p = torch.where(p > 0.0, -p * p.clamp_min(1e-12).log2(), torch.zeros_like(p))
+    h_q = torch.where(q > 0.0, -q * q.clamp_min(1e-12).log2(), torch.zeros_like(q))
+    return (h_p + h_q).sum()
 
 
 def kept_energy_share_amplitudes(amplitudes: torch.Tensor, energy: torch.Tensor) -> torch.Tensor:
@@ -299,13 +339,89 @@ class MatryoshkaBottleneck:
         return matryoshka_cutoff(energy, cutoff), self._metrics(energy, cutoff)
 
 
+class TopKBottleneck:
+    """Parameter-free hard Top-K magnitude selection with entropy-fair rate accounting."""
+
+    def __init__(self, model: ModelConfig, *, device: torch.device) -> None:
+        self.device = device
+        self.value_count = model.value_count
+        specs = model.topk_specs
+        self.tier_names: tuple[str, ...] = tuple(name for name, _ in specs)
+        self.ks: dict[str, int] = dict(specs)
+        self._comb_c_eff: dict[str, float] = {
+            name: float(k) + topk_comb_mask_bits(model.value_count, k) / 16.0 for name, k in specs
+        }
+        self.geometries: dict[str, PairGeometry] = {}
+        self.surrogates = nn.ModuleDict()
+        self.resolvers = nn.ModuleDict()
+
+    def trainable_modules(self) -> tuple[nn.Module, ...]:
+        return ()
+
+    def clip_groups(self) -> dict[str, list[nn.Parameter]]:
+        return {}
+
+    def state_weights(self) -> dict[str, Any]:
+        return {}
+
+    def load_weights(self, weights: dict[str, Any]) -> None:
+        return None
+
+    def compile(self, *, enabled: bool, device: torch.device) -> None:
+        return None
+
+    def _metrics(
+        self, energy: torch.Tensor, dec_e: torch.Tensor, indices: torch.Tensor, name: str
+    ) -> dict[str, torch.Tensor]:
+        k = self.ks[name]
+        batch = max(int(energy.shape[0]), 1)
+        counts = torch.bincount(indices.detach().flatten(), minlength=self.value_count)
+        keep_probs = counts.float() / batch
+        mask_bits = bernoulli_mask_entropy_bits(keep_probs)
+        c_eff = float(k) + mask_bits / 16.0
+        return {
+            "kept_share": kept_energy_share_amplitudes(dec_e, energy),
+            "support_entropy": normalized_entropy(counts),
+            "active_coords": (counts > 0).float().mean(),
+            "mask_bits": mask_bits,
+            "mask_bits_per_val": mask_bits / float(k),
+            "c_eff": c_eff,
+            "c_eff_comb": energy.new_tensor(self._comb_c_eff[name], dtype=torch.float32),
+        }
+
+    def train_tier(
+        self,
+        name: str,
+        energy: torch.Tensor,
+        *,
+        enc_res_ce_weight: float,
+    ) -> TierStepResult:
+        del enc_res_ce_weight
+        dec_e, indices = topk_cutoff(energy, self.ks[name])
+        return TierStepResult(decoded_energy=dec_e, metrics=self._metrics(energy, dec_e, indices, name))
+
+    @torch.no_grad()
+    def eval_tier(
+        self,
+        name: str,
+        energy: torch.Tensor,
+        *,
+        include_surrogate: bool = True,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        del include_surrogate
+        dec_e, indices = topk_cutoff(energy, self.ks[name])
+        return dec_e, self._metrics(energy, dec_e, indices, name)
+
+
 def build_bottleneck(
     model: ModelConfig,
     *,
     device: torch.device,
     compile_surrogate_step: bool = False,
-) -> LPAPBottleneck | MatryoshkaBottleneck:
+) -> LPAPBottleneck | MatryoshkaBottleneck | TopKBottleneck:
     """Instantiate the configured energy bottleneck."""
     if model.is_matryoshka:
         return MatryoshkaBottleneck(model, device=device)
+    if model.is_topk:
+        return TopKBottleneck(model, device=device)
     return LPAPBottleneck(model, device=device, compile_surrogate_step=compile_surrogate_step)

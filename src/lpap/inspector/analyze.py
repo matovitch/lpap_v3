@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from lpap.bottleneck import matryoshka_cutoff
+from lpap.bottleneck import bernoulli_mask_entropy_bits, matryoshka_cutoff, topk_cutoff
 from lpap.codec import decoded_energy, frontend
 from lpap.data import ImageSet, hilbert_unflatten
 from lpap.inspector.load import LoadedRun, RunLogData, read_run_log
@@ -265,7 +265,90 @@ def analyze_run(
                 oracle_recons=recons,
             )
 
-    lpap_specs = () if getattr(run.model_config, "is_matryoshka", False) else run.model_config.lossy_pairs
+    if getattr(run.model_config, "is_topk", False):
+        for name, k_val in run.model_config.topk_specs:
+            recons_list = []
+            mse_list = []
+            raw_mse_list = []
+            kept_list = []
+            source_counts = torch.zeros(n_dim, dtype=torch.int64)
+            for start in range(0, count, batch_size):
+                x = signals[start : start + batch_size].to(run.device)
+                e = energies[start : start + batch_size].to(run.device)
+                dec_e, indices = topk_cutoff(e, k_val)
+                raw_recon = run.renderer(dec_e).float()
+                recon = run.renderer(run.restorers[name](dec_e)).float()
+                recons_list.append(recon.cpu())
+                mse_list.append((recon - x).square().mean(dim=-1).cpu().numpy())
+                raw_mse_list.append((raw_recon - x).square().mean(dim=-1).cpu().numpy())
+                kept_sq = dec_e.float().square().sum(dim=-1)
+                total_sq = e.float().square().sum(dim=-1).clamp_min(1e-12)
+                kept_list.append((kept_sq / total_sq).cpu().numpy())
+                source_counts += torch.bincount(indices.cpu().flatten(), minlength=n_dim)
+
+            recons = torch.cat(recons_list, dim=0)
+            mse_arr = np.concatenate(mse_list)
+            raw_mse_arr = np.concatenate(raw_mse_list)
+            kept_arr = np.concatenate(kept_list)
+
+            keep_probs = source_counts.float() / max(count, 1)
+            mask_bits = float(bernoulli_mask_entropy_bits(keep_probs).item())
+            bits_per_val = mask_bits / float(k_val)
+            mean_c_eff = float(k_val) + mask_bits / 16.0
+            k_pca = max(1, min(n_dim, int(round(mean_c_eff))))
+            pca_at_ceff = float(pca_curve[k_pca - 1])
+            pca_recons = pca_ref.reconstruct(signals, k_pca)
+            pca_ceff_mse_arr = (pca_recons - signals).square().mean(dim=-1).numpy()
+            mean_mse = float(mse_arr.mean())
+            delta_vs_pca_pct = 100.0 * (mean_mse - pca_at_ceff) / max(pca_at_ceff, 1e-12)
+
+            ones = np.ones(count, dtype=np.float64)
+            tiers[name] = TierEval(
+                name=name,
+                bucket_count=k_val,
+                k_max=1,
+                probe_count=1,
+                mse=mse_arr,
+                oracle_mse=mse_arr.copy(),
+                raw_scatter_mse=raw_mse_arr,
+                pca_ceff_mse=pca_ceff_mse_arr,
+                dib_bits=np.full(count, bits_per_val, dtype=np.float64),
+                c_eff=np.full(count, mean_c_eff, dtype=np.float64),
+                res_acc=ones,
+                res_wacc=ones,
+                surr_acc=ones,
+                surr_wacc=ones,
+                kept_share=kept_arr,
+                mean_mse=mean_mse,
+                psnr_db=_psnr_from_mse(mean_mse),
+                mean_oracle_mse=mean_mse,
+                mean_raw_scatter_mse=float(raw_mse_arr.mean()),
+                mean_dib_bits=bits_per_val,
+                mean_c_eff=mean_c_eff,
+                pca_at_mean_ceff_mse=pca_at_ceff,
+                delta_vs_pca_pct=delta_vs_pca_pct,
+                mean_res_acc=1.0,
+                mean_res_wacc=1.0,
+                mean_surr_acc=1.0,
+                mean_surr_wacc=1.0,
+                mean_kept_share=float(kept_arr.mean()),
+                support_entropy=float(normalized_entropy(source_counts)),
+                dib_hist=np.array([count * k_val], dtype=np.int64),
+                dib_err_rate=np.zeros(1, dtype=np.float64),
+                occ_hist=np.array([0, count * k_val], dtype=np.int64),
+                occ_err_rate=np.zeros(2, dtype=np.float64),
+                dup_collision_rate=0.0,
+                rank_decile_err_rate=np.zeros(10, dtype=np.float64),
+                rank_decile_err_energy_share=np.zeros(10, dtype=np.float64),
+                conf_correct_hist=np.zeros(20, dtype=np.int64),
+                conf_wrong_hist=np.zeros(20, dtype=np.int64),
+                coord_keep_rate=keep_probs.numpy().astype(np.float64),
+                recons=recons,
+                oracle_recons=recons,
+            )
+
+    is_lpap = getattr(run.model_config, "bottleneck", "lpap") == "lpap"
+    lpap_specs = run.model_config.lossy_pairs if is_lpap else ()
     for spec in lpap_specs:
         name = spec.name
         geom = run.geometries[name]
@@ -580,12 +663,22 @@ def inspect_single_image(
     x = bundle.signals[sample_pos : sample_pos + 1].to(run.device)
     e = bundle.energies[sample_pos : sample_pos + 1].to(run.device)
 
-    if getattr(run.model_config, "is_matryoshka", False):
-        cutoff = dict(run.model_config.matryoshka_specs)[tier_name]
-        dec_e = matryoshka_cutoff(e, cutoff)
+    if getattr(run.model_config, "is_matryoshka", False) or getattr(run.model_config, "is_topk", False):
+        if getattr(run.model_config, "is_matryoshka", False):
+            cutoff = dict(run.model_config.matryoshka_specs)[tier_name]
+            dec_e = matryoshka_cutoff(e, cutoff)
+            c_eff = float(cutoff)
+            dib_bits = 0.0
+            k_count = cutoff
+        else:
+            k_count = dict(run.model_config.topk_specs)[tier_name]
+            dec_e, _ = topk_cutoff(e, k_count)
+            tier_eval = bundle.tiers.get(tier_name)
+            c_eff = tier_eval.mean_c_eff if tier_eval is not None else float(k_count)
+            dib_bits = tier_eval.mean_dib_bits if tier_eval is not None else 0.0
         raw_recon = run.renderer(dec_e).float()
         lpap_recon = run.renderer(run.restorers[tier_name](dec_e)).float()
-        k_pca = max(1, min(e.shape[-1], cutoff))
+        k_pca = max(1, min(e.shape[-1], int(round(c_eff))))
         pca_recon = bundle.pca_ref.reconstruct(bundle.signals[sample_pos : sample_pos + 1], k_pca)
         mse_lpap = float((lpap_recon - x).square().mean())
         mse_raw = float((raw_recon - x).square().mean())
@@ -604,10 +697,10 @@ def inspect_single_image(
             mse_oracle=mse_lpap,
             mse_raw_scatter=mse_raw,
             mse_pca_ceff=mse_pca,
-            c_eff=float(cutoff),
-            dib_bits=0.0,
+            c_eff=c_eff,
+            dib_bits=dib_bits,
             max_dib=0,
-            dib_hist=np.array([cutoff], dtype=np.int64),
+            dib_hist=np.array([k_count], dtype=np.int64),
             res_errors=0,
             res_acc=1.0,
             res_wacc=1.0,

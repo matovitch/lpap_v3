@@ -67,9 +67,9 @@ def session(os):
     _hf_token = load_hf_token()
     store = ArtifactStore(root, storage.artifacts_repo if _hf_token else None, token=_hf_token)
     geometries = (
-        {}
-        if model_config.is_matryoshka
-        else {spec.name: PairGeometry(spec, model_config.value_count).to(device) for spec in model_config.pairs}
+        {spec.name: PairGeometry(spec, model_config.value_count).to(device) for spec in model_config.pairs}
+        if model_config.bottleneck == "lpap"
+        else {}
     )
     environment = {
         "torch": torch.__version__,
@@ -87,7 +87,7 @@ def session(os):
 @app.cell
 def smoke(device, geometries, model_config, torch):
     # Verify exact bottleneck forward on random energies, for every configured tier.
-    from lpap.bottleneck import matryoshka_cutoff
+    from lpap.bottleneck import matryoshka_cutoff, topk_cutoff
     from lpap.codec import decoded_energy, frontend
     from lpap.lpap import exact_code
 
@@ -98,6 +98,13 @@ def smoke(device, geometries, model_config, torch):
             _cut = matryoshka_cutoff(_energy, _cutoff)
             smoke_results[_name] = bool(
                 torch.equal(_cut[:, :_cutoff], _energy[:, :_cutoff]) and torch.all(_cut[:, _cutoff:] == 0)
+            )
+        smoke_results[model_config.lossless_pair.name] = True
+    elif model_config.is_topk:
+        for _name, _k in model_config.topk_specs:
+            _cut, _idx = topk_cutoff(_energy, _k)
+            smoke_results[_name] = bool(
+                torch.equal(_cut.gather(-1, _idx), _energy.gather(-1, _idx)) and (_cut != 0).sum(dim=-1).eq(_k).all()
             )
         smoke_results[model_config.lossless_pair.name] = True
     else:

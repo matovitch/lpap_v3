@@ -1,7 +1,10 @@
 value_count = 1024
-# Energy bottleneck: "lpap" (default) or "matryoshka" (nested fp32 prefix cutoff at C_eff).
-bottleneck = "matryoshka"
-matryoshka_cutoffs = [151, 294, 577]
+# Energy bottleneck:
+#   - "lpap"       : exact Robin Hood LPAP + SoftLPAPSurrogate + Resolver (uses [[pairs]])
+#   - "matryoshka" : deterministic fp32 prefix cutoff (set matryoshka_cutoffs = [151, 294, 577])
+#   - "topk"       : exact fp32 hard Top-K by |e|     (set topk_ks = [118, 243, 513])
+bottleneck = "topk"
+topk_ks = [118, 243, 513]
 transform_blocks = 6
 restorer_blocks = [4, 3, 2]
 resmlp_d_ff = 2048
