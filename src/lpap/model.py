@@ -8,46 +8,52 @@ from typing import Any
 import torch
 from torch import nn
 
+from lpap.bottleneck import LPAPBottleneck, MatryoshkaBottleneck, build_bottleneck
 from lpap.geometry import PairGeometry
 from lpap.resmlp import ResMLP
-from lpap.resolver import Resolver
 from lpap.reversible import ReversibleTransform
 from lpap.runtime.config import ModelConfig, to_dict
-from lpap.surrogate import SoftLPAPSurrogate
 
 CHECKPOINT_FORMAT = "reversible_v1"
-REQUIRED_WEIGHT_KEYS: frozenset[str] = frozenset({"model", "transform", "resolvers", "restorers"})
+REQUIRED_WEIGHT_KEYS: frozenset[str] = frozenset({"model", "transform", "restorers"})
 
 
 @dataclass
 class ModelModules:
-    """Single source of truth for the reversible LPAP module family."""
+    """Single source of truth for the reversible LPAP / Matryoshka module family."""
 
-    geometries: dict[str, PairGeometry]
     transform: ReversibleTransform
-    surrogates: nn.ModuleDict
-    resolvers: nn.ModuleDict
+    bottleneck: LPAPBottleneck | MatryoshkaBottleneck
     restorers: nn.ModuleDict
 
+    @property
+    def geometries(self) -> dict[str, PairGeometry]:
+        return self.bottleneck.geometries
+
+    @property
+    def surrogates(self) -> nn.ModuleDict:
+        return self.bottleneck.surrogates
+
+    @property
+    def resolvers(self) -> nn.ModuleDict:
+        return self.bottleneck.resolvers
+
     def trainable_tuple(self) -> tuple[nn.Module, ...]:
-        return (self.transform, self.surrogates, self.resolvers, self.restorers)
+        return (self.transform, *self.bottleneck.trainable_modules(), self.restorers)
 
     def state_weights(self, model: ModelConfig) -> dict[str, Any]:
-        return {
+        weights: dict[str, Any] = {
             "format": CHECKPOINT_FORMAT,
             "model": to_dict(model),
-            "lane_hashes": {name: geom.lane_table_hash() for name, geom in self.geometries.items()},
             "transform": {k: v.detach().cpu().clone() for k, v in self.transform.state_dict().items()},
-            "surrogates": {k: v.detach().cpu().clone() for k, v in self.surrogates.state_dict().items()},
-            "resolvers": {k: v.detach().cpu().clone() for k, v in self.resolvers.state_dict().items()},
             "restorers": {k: v.detach().cpu().clone() for k, v in self.restorers.state_dict().items()},
         }
+        weights.update(self.bottleneck.state_weights())
+        return weights
 
     def load_weights(self, weights: dict[str, Any]) -> None:
         self.transform.load_state_dict(weights["transform"])
-        if "surrogates" in weights:
-            self.surrogates.load_state_dict(weights["surrogates"])
-        self.resolvers.load_state_dict(weights["resolvers"])
+        self.bottleneck.load_weights(weights)
         self.restorers.load_state_dict(weights["restorers"])
 
 
@@ -57,34 +63,19 @@ def build_modules(
     device: torch.device | str,
     compile_surrogate_step: bool = False,
 ) -> ModelModules:
-    """Instantiate all reversible LPAP modules on ``device`` from ``ModelConfig``."""
+    """Instantiate all reversible modules on ``device`` from ``ModelConfig``."""
     dev = torch.device(device)
-    lossy_specs = model.lossy_pairs
-    geometries = {spec.name: PairGeometry(spec, model.value_count).to(dev) for spec in lossy_specs}
     transform = ReversibleTransform(model.value_count, model.transform_blocks, model.resmlp_d_ff).to(dev)
-    surrogates = nn.ModuleDict(
-        {
-            spec.name: SoftLPAPSurrogate(
-                geometries[spec.name],
-                model.surrogate,
-                pair_index=i,
-                compile_step=compile_surrogate_step,
-            ).to(dev)
-            for i, spec in enumerate(lossy_specs)
-        }
-    )
-    resolvers = nn.ModuleDict({name: Resolver(geom, model.resolver).to(dev) for name, geom in geometries.items()})
+    bottleneck = build_bottleneck(model, device=dev, compile_surrogate_step=compile_surrogate_step)
     restorers = nn.ModuleDict(
         {
-            spec.name: ResMLP(model.value_count, blocks, model.resmlp_d_ff).to(dev)
-            for spec, blocks in zip(lossy_specs, model.restorer_blocks, strict=True)
+            name: ResMLP(model.value_count, blocks, model.resmlp_d_ff).to(dev)
+            for name, blocks in zip(bottleneck.tier_names, model.restorer_blocks, strict=True)
         }
     )
     return ModelModules(
-        geometries=geometries,
         transform=transform,
-        surrogates=surrogates,
-        resolvers=resolvers,
+        bottleneck=bottleneck,
         restorers=restorers,
     )
 

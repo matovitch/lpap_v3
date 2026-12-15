@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from lpap.bottleneck import matryoshka_cutoff
 from lpap.codec import decoded_energy, frontend
 from lpap.data import ImageSet, hilbert_unflatten
 from lpap.inspector.load import LoadedRun, RunLogData, read_run_log
@@ -183,7 +184,89 @@ def analyze_run(
     tiers: dict[str, TierEval] = {}
     conf_edges = np.linspace(0.0, 1.0, 21)
 
-    for spec in run.model_config.lossy_pairs:
+    if getattr(run.model_config, "is_matryoshka", False):
+        for name, cutoff in run.model_config.matryoshka_specs:
+            recons_list: list[torch.Tensor] = []
+            mse_list: list[np.ndarray] = []
+            raw_mse_list: list[np.ndarray] = []
+            kept_list: list[np.ndarray] = []
+            for start in range(0, count, batch_size):
+                x = signals[start : start + batch_size].to(run.device)
+                e = energies[start : start + batch_size].to(run.device)
+                dec_e = matryoshka_cutoff(e, cutoff)
+                raw_recon = run.renderer(dec_e).float()
+                recon = run.renderer(run.restorers[name](dec_e)).float()
+                recons_list.append(recon.cpu())
+                mse_list.append((recon - x).square().mean(dim=-1).cpu().numpy())
+                raw_mse_list.append((raw_recon - x).square().mean(dim=-1).cpu().numpy())
+                kept_sq = e[..., :cutoff].float().square().sum(dim=-1)
+                total_sq = e.float().square().sum(dim=-1).clamp_min(1e-12)
+                kept_list.append((kept_sq / total_sq).cpu().numpy())
+
+            recons = torch.cat(recons_list, dim=0)
+            mse_arr = np.concatenate(mse_list)
+            raw_mse_arr = np.concatenate(raw_mse_list)
+            kept_arr = np.concatenate(kept_list)
+            mean_c_eff = float(cutoff)
+            k_pca = max(1, min(n_dim, cutoff))
+            pca_at_ceff = float(pca_curve[k_pca - 1])
+            pca_recons = pca_ref.reconstruct(signals, k_pca)
+            pca_ceff_mse_arr = (pca_recons - signals).square().mean(dim=-1).numpy()
+            mean_mse = float(mse_arr.mean())
+            delta_vs_pca_pct = 100.0 * (mean_mse - pca_at_ceff) / max(pca_at_ceff, 1e-12)
+
+            keep_rate = np.zeros(n_dim, dtype=np.float64)
+            keep_rate[:cutoff] = 1.0
+            support_counts = torch.zeros(n_dim, dtype=torch.int64)
+            support_counts[:cutoff] = count
+            ones = np.ones(count, dtype=np.float64)
+            zeros = np.zeros(count, dtype=np.float64)
+            tiers[name] = TierEval(
+                name=name,
+                bucket_count=cutoff,
+                k_max=1,
+                probe_count=1,
+                mse=mse_arr,
+                oracle_mse=mse_arr.copy(),
+                raw_scatter_mse=raw_mse_arr,
+                pca_ceff_mse=pca_ceff_mse_arr,
+                dib_bits=zeros,
+                c_eff=np.full(count, mean_c_eff, dtype=np.float64),
+                res_acc=ones,
+                res_wacc=ones,
+                surr_acc=ones,
+                surr_wacc=ones,
+                kept_share=kept_arr,
+                mean_mse=mean_mse,
+                psnr_db=_psnr_from_mse(mean_mse),
+                mean_oracle_mse=mean_mse,
+                mean_raw_scatter_mse=float(raw_mse_arr.mean()),
+                mean_dib_bits=0.0,
+                mean_c_eff=mean_c_eff,
+                pca_at_mean_ceff_mse=pca_at_ceff,
+                delta_vs_pca_pct=delta_vs_pca_pct,
+                mean_res_acc=1.0,
+                mean_res_wacc=1.0,
+                mean_surr_acc=1.0,
+                mean_surr_wacc=1.0,
+                mean_kept_share=float(kept_arr.mean()),
+                support_entropy=float(normalized_entropy(support_counts)),
+                dib_hist=np.array([count * cutoff], dtype=np.int64),
+                dib_err_rate=np.zeros(1, dtype=np.float64),
+                occ_hist=np.array([0, count * cutoff], dtype=np.int64),
+                occ_err_rate=np.zeros(2, dtype=np.float64),
+                dup_collision_rate=0.0,
+                rank_decile_err_rate=np.zeros(10, dtype=np.float64),
+                rank_decile_err_energy_share=np.zeros(10, dtype=np.float64),
+                conf_correct_hist=np.zeros(20, dtype=np.int64),
+                conf_wrong_hist=np.zeros(20, dtype=np.int64),
+                coord_keep_rate=keep_rate,
+                recons=recons,
+                oracle_recons=recons,
+            )
+
+    lpap_specs = () if getattr(run.model_config, "is_matryoshka", False) else run.model_config.lossy_pairs
+    for spec in lpap_specs:
         name = spec.name
         geom = run.geometries[name]
         k_max = geom.k_max
@@ -494,9 +577,47 @@ def inspect_single_image(
 ) -> SingleImageDeepDive:
     """Run exact bucket-level attribution for one image and one tier."""
     run = bundle.run
-    geom = run.geometries[tier_name]
     x = bundle.signals[sample_pos : sample_pos + 1].to(run.device)
     e = bundle.energies[sample_pos : sample_pos + 1].to(run.device)
+
+    if getattr(run.model_config, "is_matryoshka", False):
+        cutoff = dict(run.model_config.matryoshka_specs)[tier_name]
+        dec_e = matryoshka_cutoff(e, cutoff)
+        raw_recon = run.renderer(dec_e).float()
+        lpap_recon = run.renderer(run.restorers[tier_name](dec_e)).float()
+        k_pca = max(1, min(e.shape[-1], cutoff))
+        pca_recon = bundle.pca_ref.reconstruct(bundle.signals[sample_pos : sample_pos + 1], k_pca)
+        mse_lpap = float((lpap_recon - x).square().mean())
+        mse_raw = float((raw_recon - x).square().mean())
+        mse_pca = float((pca_recon - bundle.signals[sample_pos : sample_pos + 1]).square().mean())
+        recon_img = hilbert_unflatten(lpap_recon.cpu())[0].numpy()
+        return SingleImageDeepDive(
+            sample_pos=sample_pos,
+            dataset_idx=int(bundle.sample_indices[sample_pos]),
+            tier_name=tier_name,
+            signal=hilbert_unflatten(bundle.signals[sample_pos : sample_pos + 1])[0].numpy(),
+            lpap_recon=recon_img,
+            oracle_recon=recon_img,
+            raw_scatter_recon=hilbert_unflatten(raw_recon.cpu())[0].numpy(),
+            pca_recon=hilbert_unflatten(pca_recon.cpu())[0].numpy(),
+            mse_lpap=mse_lpap,
+            mse_oracle=mse_lpap,
+            mse_raw_scatter=mse_raw,
+            mse_pca_ceff=mse_pca,
+            c_eff=float(cutoff),
+            dib_bits=0.0,
+            max_dib=0,
+            dib_hist=np.array([cutoff], dtype=np.int64),
+            res_errors=0,
+            res_acc=1.0,
+            res_wacc=1.0,
+            surr_misses=0,
+            surr_acc=1.0,
+            surr_wacc=1.0,
+            top_mistakes=[],
+        )
+
+    geom = run.geometries[tier_name]
     tokens = geom.fold(e)
     code: ExactCode = exact_code(e, geom)
     inputs = frontend(tokens, code, geom, logits=None)

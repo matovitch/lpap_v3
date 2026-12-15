@@ -21,7 +21,6 @@ from lpap.losses import (
     accuracies,
     dib_entropy_bits,
     normalized_entropy,
-    probe_ce,
     signal_mse,
     soft_dib_entropy_bits,
     soft_lpap_ce,
@@ -296,7 +295,7 @@ def verify_model_match(payload: dict[str, Any], model: ModelConfig, *, label: st
         diffs = [k for k in cur if cur[k] != prev.get(k)]
         raise ConfigError(f"{label} model config mismatch on {diffs}: checkpoint={prev}, current={cur}")
     saved_hashes = payload.get("lane_hashes")
-    if isinstance(saved_hashes, dict):
+    if not model.is_matryoshka and isinstance(saved_hashes, dict):
         expected_hashes = {
             spec.name: PairGeometry(spec, model.value_count).lane_table_hash() for spec in model.lossy_pairs
         }
@@ -364,6 +363,7 @@ class LPAPTask:
         self.lossless_spec = model.lossless_pair
         use_compile = config.compile and device.type == "cuda"
         self.modules = build_modules(model, device=device, compile_surrogate_step=use_compile)
+        self.bottleneck = self.modules.bottleneck
         self.geometries = self.modules.geometries
         self.transform = self.modules.transform
         self.surrogates = self.modules.surrogates
@@ -375,9 +375,7 @@ class LPAPTask:
 
         self._run_transform_fwd = _maybe_compile(self.transform.forward, enabled=config.compile, device=device)
         self._run_transform_inv = _maybe_compile(self.transform.inverse, enabled=config.compile, device=device)
-        self._run_resolvers = {
-            name: _maybe_compile(mod, enabled=config.compile, device=device) for name, mod in self.resolvers.items()
-        }
+        self.bottleneck.compile(enabled=config.compile, device=device)
         self._run_restorers = {
             name: _maybe_compile(mod, enabled=config.compile, device=device) for name, mod in self.restorers.items()
         }
@@ -386,8 +384,7 @@ class LPAPTask:
         self._clip_groups: dict[str, list[nn.Parameter]] = {
             "transform": list(self.transform.parameters()),
             "restorer": list(self.restorers.parameters()),
-            "surr": list(self.surrogates.parameters()),
-            "res": list(self.resolvers.parameters()),
+            **self.bottleneck.clip_groups(),
         }
         self.all_params = [p for m in self.trainable_modules for p in m.parameters()]
         self.optimizer = make_grouped_optimizer(
@@ -427,56 +424,44 @@ class LPAPTask:
 
         rec_losses: list[torch.Tensor] = []
         surr_ces: list[torch.Tensor] = []
+        res_ces: list[torch.Tensor] = []
         enc_res_ces: list[torch.Tensor] = []
-        res_ce_total = signals.new_zeros((), dtype=torch.float32)
 
         def _inv(e: torch.Tensor) -> torch.Tensor:
             return self._run_transform_inv(e, mixes=mixes)
 
         with _autocast(self.device):
-            for spec in self.lossy_specs:
-                name = spec.name
-                geom = self.geometries[name]
-                out = lossy_tier_forward(
+            for name in self.bottleneck.tier_names:
+                out = self.bottleneck.train_tier(
+                    name,
                     energy,
-                    geom,
-                    surrogate=self.surrogates[name],
-                    resolver=self.resolvers[name],
-                    run_resolver=self._run_resolvers[name],
-                    run_restorer=self._run_restorers[name],
-                    run_inverse=_inv,
+                    enc_res_ce_weight=self.config.enc_res_ce_weight,
                 )
+                recon = _inv(self._run_restorers[name](out.decoded_energy))
 
-                mse = signal_mse(out.recon, signals)
+                mse = signal_mse(recon, signals)
                 rec_losses.append(mse)
                 metrics[f"rec/{name}"] = mse.detach()
-
-                surr_ces.append(out.surr_ce)
-                metrics[f"dib_bits/{name}"] = dib_entropy_bits(out.code, spec.k_max)
-                metrics[f"soft_dib_bits/{name}"] = out.soft_dib_bits.detach()
-                metrics[f"surr_ce/{name}"] = out.surr_ce.detach()
-                metrics[f"surr_tau/{name}"] = self.surrogates[name].tau.detach()
-
-                r_ce = probe_ce(out.res_logits_det, out.code)
-                res_ce_total = res_ce_total + r_ce
-                if self.config.enc_res_ce_weight > 0.0:
-                    enc_res_ces.append(probe_ce(out.res_logits_through, out.code))
-
-                energy_w = out.code.amplitudes.square()
-                s_acc, s_wacc = accuracies(out.surr_logits, out.code.local_classes, energy_w)
-                r_acc, r_wacc = accuracies(out.res_logits_det, out.code.probes, energy_w)
-                metrics[f"res_ce/{name}"] = r_ce.detach()
-                metrics[f"surr_acc/{name}"] = s_acc
-                metrics[f"surr_wacc/{name}"] = s_wacc
-                metrics[f"res_acc/{name}"] = r_acc
-                metrics[f"res_wacc/{name}"] = r_wacc
-                metrics[f"kept_share/{name}"] = _kept_energy_share(out.code, energy)
-                metrics[f"support_entropy/{name}"] = _support_entropy(out.code, self.model.value_count)
+                for key, val in out.metrics.items():
+                    metrics[f"{key}/{name}"] = val
+                if out.surr_ce is not None:
+                    surr_ces.append(out.surr_ce)
+                if out.res_ce is not None:
+                    res_ces.append(out.res_ce)
+                if out.enc_res_ce is not None:
+                    enc_res_ces.append(out.enc_res_ce)
 
             # Lossless round-trip T^-1(T(x)) == x identically: omit mse_ll from total loss.
             rec_mean = torch.stack(rec_losses).mean()
-            surr_ce = torch.stack(surr_ces).mean()
-            total = rec_mean + res_ce_total + surr_ce
+            total = rec_mean
+            if res_ces:
+                res_ce_total = torch.stack(res_ces).sum()
+                total = total + res_ce_total
+                metrics["loss/res_ce"] = res_ce_total.detach()
+            if surr_ces:
+                surr_ce = torch.stack(surr_ces).mean()
+                total = total + surr_ce
+                metrics["loss/surr_ce"] = surr_ce.detach()
             if enc_res_ces:
                 enc_res_ce = torch.stack(enc_res_ces).mean()
                 enc_res_ce_weighted = self.config.enc_res_ce_weight * enc_res_ce
@@ -486,11 +471,8 @@ class LPAPTask:
                 metrics["loss/enc_res_ce_weighted"] = enc_ce_w_det
                 metrics["loss/enc_res_ce_share"] = enc_ce_w_det / (rec_mean.detach() + enc_ce_w_det).clamp_min(1e-12)
 
-            metrics["loss/surr_ce"] = surr_ce.detach()
-
         metrics["loss/total"] = total.detach()
         metrics["loss/rec"] = rec_mean.detach()
-        metrics["loss/res_ce"] = res_ce_total.detach()
         metrics["rec/mean"] = rec_mean.detach()
         return total, metrics
 
@@ -567,18 +549,11 @@ class LPAPTask:
                 }
                 with _autocast(self.device):
                     tier_recs: list[torch.Tensor] = []
-                    for spec in self.lossy_specs:
-                        name = spec.name
-                        _, tier_m = evaluate_tier_exact(
-                            energy,
-                            signals,
-                            self.geometries[name],
-                            surrogate=self.surrogates[name],
-                            resolver=self.resolvers[name],
-                            restorer=self.restorers[name],
-                            inverse=_inv,
-                        )
-                        tier_recs.append(tier_m["rec"])
+                    for name in self.bottleneck.tier_names:
+                        dec_e, tier_m = self.bottleneck.eval_tier(name, energy, include_surrogate=True)
+                        rec = signal_mse(_inv(self.restorers[name](dec_e)), signals)
+                        tier_recs.append(rec)
+                        batch_metrics[f"rec/{name}"] = rec
                         for key, val in tier_m.items():
                             batch_metrics[f"{key}/{name}"] = val
                     # Conditioning canary (~1e-12 when healthy); excluded from rec/mean.
@@ -611,18 +586,9 @@ class LPAPTask:
             energy = self.transform(signals, mixes=mixes)
             with _autocast(self.device):
                 columns = [signals]
-                for spec in self.lossy_specs:
-                    name = spec.name
-                    recon, _ = evaluate_tier_exact(
-                        energy,
-                        signals,
-                        self.geometries[name],
-                        surrogate=None,
-                        resolver=self.resolvers[name],
-                        restorer=self.restorers[name],
-                        inverse=_inv,
-                    )
-                    columns.append(recon)
+                for name in self.bottleneck.tier_names:
+                    dec_e, _ = self.bottleneck.eval_tier(name, energy, include_surrogate=False)
+                    columns.append(_inv(self.restorers[name](dec_e)))
                 columns.append(_inv(energy))
         write_png(path, grid([signal_tiles(col) for col in columns]))
 

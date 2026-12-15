@@ -66,36 +66,50 @@ def session(os):
     storage = load_storage()
     _hf_token = load_hf_token()
     store = ArtifactStore(root, storage.artifacts_repo if _hf_token else None, token=_hf_token)
-    geometries = {spec.name: PairGeometry(spec, model_config.value_count).to(device) for spec in model_config.pairs}
+    geometries = (
+        {}
+        if model_config.is_matryoshka
+        else {spec.name: PairGeometry(spec, model_config.value_count).to(device) for spec in model_config.pairs}
+    )
     environment = {
         "torch": torch.__version__,
         "device": torch.cuda.get_device_name() if device.type == "cuda" else "cpu",
         "root": str(root),
         "artifacts": storage.artifacts_repo if store.remote else "local only (no HF_TOKEN)",
         "tocsin": notify_enabled(),
-        "pairs": list(geometries),
+        "bottleneck": model_config.bottleneck,
+        "tiers": [*model_config.lossy_tier_names, model_config.lossless_pair.name],
     }
     environment
     return device, geometries, load_hf_token, model_config, root, storage, store, torch
 
 
 @app.cell
-def smoke(device, geometries, torch):
-    # Exact code and §2 forward on random energies, for every pair.
+def smoke(device, geometries, model_config, torch):
+    # Verify exact bottleneck forward on random energies, for every configured tier.
+    from lpap.bottleneck import matryoshka_cutoff
     from lpap.codec import decoded_energy, frontend
     from lpap.lpap import exact_code
 
     smoke_results = {}
-    _energy = torch.randn(4, 1024, device=device)
-    for _name, _geometry in geometries.items():
-        _code = exact_code(_energy, _geometry)
-        if _geometry.is_lossless:
-            smoke_results[_name] = bool(torch.equal(_code.amplitudes, _energy))
-            continue
-        _inputs = frontend(_geometry.fold(_energy), _code, _geometry)
-        _oracle = torch.nn.functional.one_hot(_code.probes, _geometry.probe_count).float() * 1e3
-        _decoded = decoded_energy(_inputs, _oracle, _geometry)
-        smoke_results[_name] = bool(torch.allclose(_decoded.gather(1, _code.sources), _code.amplitudes, atol=1e-5))
+    _energy = torch.randn(4, model_config.value_count, device=device)
+    if model_config.is_matryoshka:
+        for _name, _cutoff in model_config.matryoshka_specs:
+            _cut = matryoshka_cutoff(_energy, _cutoff)
+            smoke_results[_name] = bool(
+                torch.equal(_cut[:, :_cutoff], _energy[:, :_cutoff]) and torch.all(_cut[:, _cutoff:] == 0)
+            )
+        smoke_results[model_config.lossless_pair.name] = True
+    else:
+        for _name, _geometry in geometries.items():
+            _code = exact_code(_energy, _geometry)
+            if _geometry.is_lossless:
+                smoke_results[_name] = bool(torch.equal(_code.amplitudes, _energy))
+                continue
+            _inputs = frontend(_geometry.fold(_energy), _code, _geometry)
+            _oracle = torch.nn.functional.one_hot(_code.probes, _geometry.probe_count).float() * 1e3
+            _decoded = decoded_energy(_inputs, _oracle, _geometry)
+            smoke_results[_name] = bool(torch.allclose(_decoded.gather(1, _code.sources), _code.amplitudes, atol=1e-5))
     smoke_results
     return
 
@@ -241,8 +255,6 @@ def run_train(device, images_path, load_hf_token, mo, progress_view, root, store
     train_result = train(
         root,
         run=run_name,
-        source="lpap-rev-s1-cd",
-        load_optimizer=True,
         upload=_will_upload,
         images_path=images_path,
         progress=progress_view(run_name),

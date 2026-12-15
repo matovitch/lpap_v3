@@ -11,6 +11,8 @@ from lpap.train import train
 
 def _tiny_model_overrides() -> dict[str, object]:
     return {
+        "bottleneck": "lpap",
+        "matryoshka_cutoffs": None,
         "value_count": 64,
         "transform_blocks": 2,
         "restorer_blocks": [1, 1, 1],

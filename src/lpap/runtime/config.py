@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from importlib import resources
 from typing import Any, TypeVar
 
+from lpap.bottleneck import VALID_BOTTLENECKS
 from lpap.geometry import PairSpec
 from lpap.resolver import ResolverConfig
 from lpap.surrogate import SurrogateConfig
@@ -34,18 +35,45 @@ class ModelConfig:
     surrogate: SurrogateConfig
     resolver: ResolverConfig
     pairs: tuple[PairSpec, ...]
+    bottleneck: str | None = None
+    matryoshka_cutoffs: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
+        if self.bottleneck is None:
+            object.__setattr__(self, "bottleneck", "lpap")
+        if self.bottleneck not in VALID_BOTTLENECKS:
+            raise ConfigError(f"bottleneck must be one of {VALID_BOTTLENECKS}, got {self.bottleneck!r}")
         if self.value_count <= 0 or self.value_count % 2 != 0:
             raise ConfigError(f"value_count must be a positive even integer, got {self.value_count}")
         if self.transform_blocks < 0:
             raise ConfigError(f"transform_blocks must be non-negative, got {self.transform_blocks}")
+        if self.resmlp_d_ff <= 0:
+            raise ConfigError(f"resmlp_d_ff must be positive, got {self.resmlp_d_ff}")
         if not self.pairs:
             raise ConfigError("pairs must not be empty")
         if self.pairs[-1].bucket_count != self.value_count or self.pairs[-1].k_max != 1:
             raise ConfigError(
                 f"last pair must be lossless (bucket_count={self.value_count}, k_max=1), got {self.pairs[-1]}"
             )
+
+        if self.bottleneck == "matryoshka":
+            if not self.matryoshka_cutoffs:
+                raise ConfigError("matryoshka_cutoffs must be a non-empty list when bottleneck='matryoshka'")
+            if any(c <= 0 or c >= self.value_count for c in self.matryoshka_cutoffs):
+                raise ConfigError(
+                    f"matryoshka_cutoffs must lie in [1, {self.value_count - 1}], got {self.matryoshka_cutoffs}"
+                )
+            if any(a >= b for a, b in zip(self.matryoshka_cutoffs, self.matryoshka_cutoffs[1:], strict=False)):
+                raise ConfigError(f"matryoshka_cutoffs must be strictly increasing, got {self.matryoshka_cutoffs}")
+            if len(self.restorer_blocks) != len(self.matryoshka_cutoffs):
+                raise ConfigError(
+                    f"restorer_blocks length ({len(self.restorer_blocks)}) must match "
+                    f"matryoshka_cutoffs length ({len(self.matryoshka_cutoffs)})"
+                )
+            return
+
+        if self.matryoshka_cutoffs is not None:
+            raise ConfigError("matryoshka_cutoffs is only valid when bottleneck='matryoshka'")
         for spec in self.pairs[:-1]:
             if spec.bucket_count >= self.value_count or self.value_count % spec.bucket_count != 0:
                 raise ConfigError(
@@ -71,8 +99,22 @@ class ModelConfig:
                     f"surrogate.tau_min[{i}] ({self.surrogate.tau_min_for(i)}) exceeds "
                     f"surrogate.tau[{i}] ({self.surrogate.tau_for(i)})"
                 )
-        if self.resmlp_d_ff <= 0:
-            raise ConfigError(f"resmlp_d_ff must be positive, got {self.resmlp_d_ff}")
+
+    @property
+    def is_matryoshka(self) -> bool:
+        return self.bottleneck == "matryoshka"
+
+    @property
+    def matryoshka_specs(self) -> tuple[tuple[str, int], ...]:
+        if not self.is_matryoshka or self.matryoshka_cutoffs is None:
+            return ()
+        return tuple((f"m{cutoff}", cutoff) for cutoff in self.matryoshka_cutoffs)
+
+    @property
+    def lossy_tier_names(self) -> tuple[str, ...]:
+        if self.is_matryoshka:
+            return tuple(name for name, _ in self.matryoshka_specs)
+        return tuple(spec.name for spec in self.lossy_pairs)
 
     @property
     def lossy_pairs(self) -> tuple[PairSpec, ...]:
