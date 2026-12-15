@@ -221,3 +221,116 @@ def test_topk_modules_training_resume_and_inspector(tmp_path: Path) -> None:
     dive = inspect_single_image(bundle, 0, "k19")
     assert dive.c_eff == pytest.approx(bundle.tiers["k19"].mean_c_eff)
     assert dive.res_errors == 0
+
+
+def test_cross_bottleneck_transform_transfer_and_freeze(tmp_path: Path) -> None:
+    device = torch.device("cpu")
+    raw = torch.randint(0, 256, (48, 1, 8, 8), dtype=torch.uint8, generator=torch.Generator().manual_seed(29))
+    img_path = tmp_path / "images.pt"
+    torch.save({"images": raw}, img_path)
+
+    # Stage 1: tiny Top-K run producing best.pt.
+    train(
+        tmp_path,
+        run="topk-src",
+        upload=False,
+        images_path=img_path,
+        device=device,
+        model_overrides={
+            "value_count": 64,
+            "transform_blocks": 2,
+            "restorer_blocks": [1, 1],
+            "resmlp_d_ff": 64,
+            "bottleneck": "topk",
+            "matryoshka_cutoffs": None,
+            "topk_ks": [9, 19],
+            "pairs": [{"name": "lossless", "bucket_count": 64, "k_max": 1, "permutation_seed": None}],
+        },
+        overrides={
+            "batch_size": 8,
+            "compile": False,
+            "validation_batches": 1,
+            "gallery_samples": 4,
+            "run.steps": 2,
+            "run.log_every": 2,
+            "run.validate_every": 2,
+            "run.checkpoint_every": 2,
+            "run.upload_every": 2,
+        },
+    )
+
+    src_ckpt = torch.load(tmp_path / "runs" / "topk-src" / "best.pt", map_location=device, weights_only=False)
+    src_transform_sd = {k: v.detach().clone() for k, v in src_ckpt["weights"]["transform"].items()}
+
+    # Stage 2: LPAP probe initializing only transform from Top-K and freezing it.
+    lpap_model_ov = {
+        "value_count": 64,
+        "transform_blocks": 2,
+        "restorer_blocks": [1, 1],
+        "resmlp_d_ff": 64,
+        "resolver.hidden_dim": 16,
+        "resolver.layer_count": 1,
+        "resolver.head_count": 2,
+        "surrogate.tau": [0.05, 0.03],
+        "surrogate.tau_min": [0.01, 0.01],
+        "bottleneck": "lpap",
+        "matryoshka_cutoffs": None,
+        "topk_ks": None,
+        "pairs": [
+            {"name": "c8_k4", "bucket_count": 8, "k_max": 4, "permutation_seed": 11},
+            {"name": "c16_k4", "bucket_count": 16, "k_max": 4, "permutation_seed": 22},
+            {"name": "lossless", "bucket_count": 64, "k_max": 1, "permutation_seed": None},
+        ],
+    }
+    probe_res = train(
+        tmp_path,
+        run="lpap-probe",
+        init_transform_from="topk-src",
+        upload=False,
+        images_path=img_path,
+        device=device,
+        model_overrides=lpap_model_ov,
+        overrides={
+            "batch_size": 8,
+            "compile": False,
+            "freeze_transform": True,
+            "validation_batches": 1,
+            "gallery_samples": 4,
+            "run.steps": 4,
+            "run.log_every": 2,
+            "run.validate_every": 2,
+            "run.checkpoint_every": 4,
+            "run.upload_every": 4,
+        },
+    )
+    assert probe_res.step == 4
+    assert "res_wacc/c8_k4" in probe_res.last_validation
+
+    # Transform weights must remain bit-for-bit identical to the Top-K source checkpoint.
+    probe_ckpt = torch.load(tmp_path / "runs" / "lpap-probe" / "best.pt", map_location=device, weights_only=False)
+    for k, v in probe_ckpt["weights"]["transform"].items():
+        assert torch.equal(v, src_transform_sd[k]), f"frozen transform param {k} changed"
+
+    # Mutually exclusive with source, and mismatched transform geometry is rejected.
+    with pytest.raises(ConfigError, match="mutually exclusive"):
+        train(
+            tmp_path,
+            run="bad-both",
+            source="lpap-probe",
+            init_transform_from="topk-src",
+            upload=False,
+            images_path=img_path,
+            device=device,
+            model_overrides=lpap_model_ov,
+        )
+    with pytest.raises(ConfigError, match="transform config mismatch"):
+        train(
+            tmp_path,
+            run="bad-dim",
+            init_transform_from="topk-src",
+            upload=False,
+            images_path=img_path,
+            device=device,
+            model_overrides={**lpap_model_ov, "transform_blocks": 3},
+            overrides={"batch_size": 8, "compile": False, "run.steps": 1},
+        )

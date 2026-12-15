@@ -3,8 +3,7 @@ value_count = 1024
 #   - "lpap"       : exact Robin Hood LPAP + SoftLPAPSurrogate + Resolver (uses [[pairs]])
 #   - "matryoshka" : deterministic fp32 prefix cutoff (set matryoshka_cutoffs = [151, 294, 577])
 #   - "topk"       : exact fp32 hard Top-K by |e|     (set topk_ks = [118, 243, 513])
-bottleneck = "topk"
-topk_ks = [118, 243, 513]
+bottleneck = "lpap"
 transform_blocks = 6
 restorer_blocks = [4, 3, 2]
 resmlp_d_ff = 2048

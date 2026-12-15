@@ -87,6 +87,7 @@ class TrainConfig:
     compile: bool
     gallery_samples: int
     run: RunConfig
+    freeze_transform: bool = False
 
     def __post_init__(self) -> None:
         if self.batch_size <= 0:
@@ -306,6 +307,24 @@ def verify_model_match(payload: dict[str, Any], model: ModelConfig, *, label: st
             )
 
 
+def verify_transform_match(payload: dict[str, Any], model: ModelConfig, *, label: str) -> None:
+    """Ensure a source checkpoint's ``ReversibleTransform`` geometry matches ``model`` (cross-bottleneck transfer)."""
+    raw = payload.get("model")
+    if raw is None:
+        raise ConfigError(f"{label} is missing embedded 'model' config")
+    saved = from_dict(ModelConfig, raw)
+    fields = ("value_count", "transform_blocks", "resmlp_d_ff")
+    diffs = [f for f in fields if getattr(saved, f) != getattr(model, f)]
+    if diffs:
+        raise ConfigError(
+            f"{label} transform config mismatch on {diffs}: "
+            f"checkpoint={ {f: getattr(saved, f) for f in fields} }, "
+            f"current={ {f: getattr(model, f) for f in fields} }"
+        )
+    if not isinstance(payload.get("transform"), dict):
+        raise ConfigError(f"{label} is missing 'transform' weights")
+
+
 def _fetch_checkpoint(store: ArtifactStore, source: str | Path, default_file: str = BEST) -> dict[str, Any]:
     path = Path(source)
     if path.is_file():
@@ -342,14 +361,19 @@ class LPAPTask:
         dataset: ImageSet,
         *,
         init_weights: dict[str, Any] | None = None,
+        init_transform_weights: dict[str, Any] | None = None,
         init_optimizer: dict[str, Any] | None = None,
         init_ema: dict[str, Any] | None = None,
         device: torch.device,
     ) -> None:
+        if init_weights is not None and init_transform_weights is not None:
+            raise ConfigError("init_weights and init_transform_weights are mutually exclusive")
         if (init_optimizer is not None or init_ema is not None) and init_weights is None:
             raise ValueError("init_optimizer and init_ema require init_weights")
         if init_weights is not None:
             verify_model_match(init_weights, model, label="init checkpoint")
+        if init_transform_weights is not None:
+            verify_transform_match(init_transform_weights, model, label="init_transform_from checkpoint")
 
         self.model = model
         self.config = config
@@ -372,6 +396,12 @@ class LPAPTask:
 
         if init_weights is not None:
             self._load_module_weights(init_weights)
+        elif init_transform_weights is not None:
+            self.transform.load_state_dict(init_transform_weights["transform"])
+
+        if config.freeze_transform:
+            self.transform.requires_grad_(False)
+            self.transform.eval()
 
         self._run_transform_fwd = _maybe_compile(self.transform.forward, enabled=config.compile, device=device)
         self._run_transform_inv = _maybe_compile(self.transform.inverse, enabled=config.compile, device=device)
@@ -380,13 +410,18 @@ class LPAPTask:
             name: _maybe_compile(mod, enabled=config.compile, device=device) for name, mod in self.restorers.items()
         }
 
-        self.trainable_modules: tuple[nn.Module, ...] = self.modules.trainable_tuple()
+        self._all_modules: tuple[nn.Module, ...] = self.modules.trainable_tuple()
+        self.trainable_modules: tuple[nn.Module, ...] = (
+            tuple(m for m in self._all_modules if m is not self.transform)
+            if config.freeze_transform
+            else self._all_modules
+        )
         self._clip_groups: dict[str, list[nn.Parameter]] = {
-            "transform": list(self.transform.parameters()),
+            **({} if config.freeze_transform else {"transform": list(self.transform.parameters())}),
             "restorer": list(self.restorers.parameters()),
             **self.bottleneck.clip_groups(),
         }
-        self.all_params = [p for m in self.trainable_modules for p in m.parameters()]
+        self.all_params = [p for m in self.trainable_modules for p in m.parameters() if p.requires_grad]
         self.optimizer = make_grouped_optimizer(
             self.trainable_modules,
             lr=config.learning_rate,
@@ -414,8 +449,13 @@ class LPAPTask:
 
     def compute_batch_loss(self, signals: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         # Materialize orthogonal mix matrices once in fp32 and reuse across forward + all lossy inverse calls.
-        mixes = self.transform.materialize_mixes()
-        energy = self._run_transform_fwd(signals, mixes=mixes)
+        if self.config.freeze_transform:
+            with torch.no_grad():
+                mixes = self.transform.materialize_mixes()
+                energy = self._run_transform_fwd(signals, mixes=mixes)
+        else:
+            mixes = self.transform.materialize_mixes()
+            energy = self._run_transform_fwd(signals, mixes=mixes)
         e_fp32 = energy.detach().float()
         metrics: dict[str, torch.Tensor] = {
             "energy_mean": e_fp32.mean(),
@@ -534,7 +574,7 @@ class LPAPTask:
         val_batches = self.dataset.validation_batches(self.config.batch_size, self.config.validation_batches)
         batches = max(len(val_batches), 1)
 
-        with _eval_context(self.trainable_modules):
+        with _eval_context(self._all_modules):
             mixes = self.transform.materialize_mixes()
 
             def _inv(e: torch.Tensor) -> torch.Tensor:
@@ -577,7 +617,7 @@ class LPAPTask:
     @torch.no_grad()
     def gallery(self, path: Path) -> None:
         signals = self.dataset.batch(self.dataset.validation[: self.config.gallery_samples])
-        with self._use_ema_weights(), _eval_context(self.trainable_modules):
+        with self._use_ema_weights(), _eval_context(self._all_modules):
             mixes = self.transform.materialize_mixes()
 
             def _inv(e: torch.Tensor) -> torch.Tensor:
@@ -633,6 +673,7 @@ def train(
     *,
     run: str | None = None,
     source: str | Path | None = None,
+    init_transform_from: str | Path | None = None,
     load_optimizer: bool = False,
     checkpoint_file: str | None = None,
     overrides: dict[str, Any] | None = None,
@@ -646,9 +687,13 @@ def train(
     """Train LPAP end-to-end from scratch (default) or initialized from ``source``.
 
     ``run`` defaults to ``train.toml`` ``[run].name`` when omitted.
+    ``init_transform_from`` loads only ``ReversibleTransform`` weights (for cross-bottleneck
+    transfer such as Top-K → LPAP) and is mutually exclusive with ``source``.
     """
     if load_optimizer and source is None:
         raise ValueError("load_optimizer=True requires source")
+    if source is not None and init_transform_from is not None:
+        raise ConfigError("train: source and init_transform_from are mutually exclusive")
 
     root = Path(root)
     device = device or default_device()
@@ -659,6 +704,7 @@ def train(
     store = ArtifactStore(root, storage.artifacts_repo if upload else None, token=load_hf_token() if upload else None)
 
     init_weights = None
+    init_transform_weights = None
     init_optimizer = None
     init_ema = None
     if source is not None:
@@ -672,6 +718,10 @@ def train(
                     f"load_optimizer=True requested, but checkpoint {source!r}/{default_ckpt} has no optimizer state"
                 )
             init_ema = _extract_task_field(payload, "ema")
+    elif init_transform_from is not None:
+        default_ckpt = checkpoint_file if checkpoint_file is not None else BEST
+        payload = _fetch_checkpoint(store, init_transform_from, default_file=default_ckpt)
+        init_transform_weights = extract_model_weights(payload, prefer_ema=True)[0]
 
     path = images_path or ensure_images(root, bucket=storage.images_bucket, remote=storage.images_remote)
     dataset = ImageSet(load_images(path), device)
@@ -680,6 +730,7 @@ def train(
         config,
         dataset,
         init_weights=init_weights,
+        init_transform_weights=init_transform_weights,
         init_optimizer=init_optimizer,
         init_ema=init_ema,
         device=device,
@@ -691,6 +742,7 @@ def train(
             "model": to_dict(model),
             "train": to_dict(config),
             "source": str(source) if source else None,
+            "init_transform_from": str(init_transform_from) if init_transform_from else None,
             "load_optimizer": load_optimizer,
         },
         run_config=config.run,

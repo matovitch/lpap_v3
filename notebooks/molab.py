@@ -262,6 +262,13 @@ def run_train(device, images_path, load_hf_token, mo, progress_view, root, store
     train_result = train(
         root,
         run=run_name,
+        init_transform_from="lpap-rev-topk-s1",
+        overrides={
+            "freeze_transform": True,
+            "learning_rate": 3e-4,
+            "grad_clip.restorer": 0.5,
+            "grad_clip.res": 0.5,
+        },
         upload=_will_upload,
         images_path=images_path,
         progress=progress_view(run_name),

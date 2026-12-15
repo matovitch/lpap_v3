@@ -214,13 +214,18 @@ class LPAPBottleneck:
         s_logits_ste, s_logits_tau = surrogate.forward_split(tokens)
         soft_h = soft_dib_entropy_bits(s_logits_ste.detach(), geom.k_max, geom.probe_count)
         surr_ce = soft_lpap_ce(s_logits_tau, code)
-        inputs = frontend(tokens, code, geom, s_logits_ste)
-        p_logits_through = resolver_through(resolver, inputs)
-        dec_e = decoded_energy(inputs, p_logits_through, geom)
+        live_energy = energy.requires_grad
+        inputs = frontend(tokens, code, geom, s_logits_ste if live_energy else None)
         p_logits_det = run_resolver(inputs.amplitudes.detach(), inputs.dib_weights.detach())
+        if live_energy:
+            p_logits_through = resolver_through(resolver, inputs)
+            dec_e = decoded_energy(inputs, p_logits_through, geom)
+            enc_r_ce = probe_ce(p_logits_through, code) if enc_res_ce_weight > 0.0 else None
+        else:
+            dec_e = decoded_energy(inputs, p_logits_det.detach(), geom)
+            enc_r_ce = None
 
         r_ce = probe_ce(p_logits_det, code)
-        enc_r_ce = probe_ce(p_logits_through, code) if enc_res_ce_weight > 0.0 else None
 
         energy_w = code.amplitudes.square()
         s_acc, s_wacc = accuracies(s_logits_ste.detach(), code.local_classes, energy_w)
