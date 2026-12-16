@@ -262,7 +262,7 @@ def run_train(device, images_path, load_hf_token, mo, progress_view, root, store
     train_result = train(
         root,
         run=run_name,
-        source="lpap-rev-from-topk-probe",
+        source="lpap-rev-from-topk-ft",
         upload=_will_upload,
         images_path=images_path,
         progress=progress_view(run_name),
