@@ -34,6 +34,7 @@ cells = [{"code": d.code, "name": d.name} for d in module.app._cell_manager.cell
 print(base64.b64encode(json.dumps(cells).encode()).decode())
 PY
 )"
+git_ref="${LPAP_GIT_REF:-$(git -C "$here/../.." rev-parse --abbrev-ref HEAD 2>/dev/null || echo main)}"
 "$here/exec.sh" -c "
 import base64, json, os
 import marimo._code_mode as cm
@@ -66,13 +67,14 @@ async with cm.get_context() as ctx:
 # Reinstall first so changed cells run against the new package.
 if ${reinstall}:
     os.environ['LPAP_FORCE_REINSTALL'] = '1'
+    os.environ['LPAP_GIT_REF'] = '${git_ref}'
     async with cm.get_context() as ctx:
         ctx.run_cell(next(c.id for c in ctx.cells if c.name == 'install'))
 if ${hot}:
     import subprocess, sys
     subprocess.run(
         [sys.executable, '-m', 'pip', 'install', '-q', '--force-reinstall', '--no-deps',
-         'git+https://github.com/matovitch/lpap_v3@main'],
+         'git+https://github.com/matovitch/lpap_v3@${git_ref}'],
         check=True,
     )
     for _module in [n for n in sys.modules if n == 'lpap' or n.startswith('lpap.')]:

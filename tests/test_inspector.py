@@ -1,4 +1,4 @@
-"""Focused tests for the clean-core LPAP inspector backend."""
+"""Focused tests for the clean-core LPAP inspector backend (reversible_v2)."""
 
 from __future__ import annotations
 
@@ -36,12 +36,13 @@ from lpap.runtime.hub import ArtifactStore
 from lpap.runtime.run import RunConfig
 from lpap.runtime.run import run as run_loop
 from lpap.surrogate import SurrogateConfig
-from lpap.train import GradClipConfig, LPAPTask, TrainConfig
+from lpap.train import GradClipConfig, LPAPTask, LRConfig, TrainConfig
 
 
 def _tiny_model() -> ModelConfig:
     return ModelConfig(
         value_count=64,
+        input_offset=0.5,
         pairs=(
             PairSpec("c8_k4", 8, 4),
             PairSpec("c16_k4", 16, 4),
@@ -51,7 +52,16 @@ def _tiny_model() -> ModelConfig:
         restorer_blocks=(1, 1),
         resmlp_d_ff=32,
         surrogate=SurrogateConfig(tau=(0.05,)),
-        resolver=ResolverConfig(hidden_dim=16, layer_count=1, head_count=2, sinkhorn_iters=4),
+        resolver=ResolverConfig(
+            hidden_dim=16,
+            layer_count=1,
+            head_count=2,
+            mp_before=1,
+            mp_after=1,
+            mp_hidden_dim=8,
+            sinkhorn_iters=4,
+            sinkhorn_mid_iters=2,
+        ),
     )
 
 
@@ -64,7 +74,7 @@ def _tiny_dataset() -> ImageSet:
 def _tiny_train_config() -> TrainConfig:
     return TrainConfig(
         batch_size=8,
-        learning_rate=1e-3,
+        lr=LRConfig.uniform(1e-3),
         warmup_steps=1,
         min_lr_ratio=0.1,
         schedule="constant",
@@ -72,7 +82,6 @@ def _tiny_train_config() -> TrainConfig:
         weight_decay=0.0,
         beta2=0.95,
         grad_clip=GradClipConfig.uniform(1.0),
-        enc_res_ce_weight=0.01,
         validation_batches=1,
         seed=0,
         compile=False,
@@ -125,7 +134,7 @@ def test_inspector_end_to_end_analysis_and_plots(tmp_path: Path) -> None:
     loaded = load_run(store, "tiny-core", checkpoint_name="best.pt", device="cpu")
     assert loaded.step == 2
     assert loaded.weights_kind == "eval"
-    assert loaded.format_name == "reversible_v1"
+    assert loaded.format_name == "reversible_v2"
     assert set(loaded.geometries) == {"c8_k4", "c16_k4"}
 
     loaded_last = load_run(store, "tiny-core", checkpoint_name="last.pt", device="cpu")
@@ -169,61 +178,6 @@ def test_inspector_end_to_end_analysis_and_plots(tmp_path: Path) -> None:
         assert len(fig.axes) >= 1
 
 
-def test_load_run_supports_archived_resmlp_v1_checkpoint(tmp_path: Path) -> None:
-    from lpap.geometry import PairGeometry
-    from lpap.resmlp import ResMLP, tie_orthogonal_init
-    from lpap.resolver import Resolver
-    from lpap.surrogate import SoftLPAPSurrogate
-
-    dataset = _tiny_dataset()
-    store = ArtifactStore(tmp_path, repo_id=None)
-    pairs = (PairSpec("c8_k4", 8, 4, 11), PairSpec("c16_k4", 16, 4, 22), PairSpec("lossless", 64, 1))
-    lossy = pairs[:-1]
-    geoms = {s.name: PairGeometry(s, 64) for s in lossy}
-    enc = ResMLP(64, 1, 64, projected=True)
-    dec = ResMLP(64, 1, 64, projected=True)
-    tie_orthogonal_init(enc, dec, seed=5)
-    surr_cfg = SurrogateConfig(tau=(0.05, 0.03), grad_scale=0.2)
-    res_cfg = ResolverConfig(hidden_dim=16, layer_count=1, head_count=2, sinkhorn_iters=4, min_log_sig=-4.0)
-    surrs = torch.nn.ModuleDict(
-        {s.name: SoftLPAPSurrogate(geoms[s.name], surr_cfg, pair_index=i) for i, s in enumerate(lossy)}
-    )
-    ress = torch.nn.ModuleDict({name: Resolver(g, res_cfg) for name, g in geoms.items()})
-    rests = torch.nn.ModuleDict({s.name: ResMLP(64, 1, 64) for s in lossy})
-
-    legacy_model_dict = {
-        "value_count": 64,
-        "energizer_blocks": 1,
-        "restorer_blocks": [1, 1],
-        "renderer_blocks": 1,
-        "resmlp_d_ff": 64,
-        "surrogate": {"tau": [0.05, 0.03], "grad_scale": 0.2},
-        "resolver": {"hidden_dim": 16, "layer_count": 1, "head_count": 2, "sinkhorn_iters": 4},
-        "pairs": [
-            {"name": "c8_k4", "bucket_count": 8, "k_max": 4, "permutation_seed": 11},
-            {"name": "c16_k4", "bucket_count": 16, "k_max": 4, "permutation_seed": 22},
-            {"name": "lossless", "bucket_count": 64, "k_max": 1, "permutation_seed": None},
-        ],
-    }
-    weights = {
-        "model": legacy_model_dict,
-        "energizer": enc.state_dict(),
-        "surrogates": surrs.state_dict(),
-        "resolvers": ress.state_dict(),
-        "restorers": rests.state_dict(),
-        "renderer": dec.state_dict(),
-    }
-    checkpoint.save({"step": 42, "value": 0.003, "weights": weights}, store.local("legacy-resmlp", "best.pt"))
-
-    loaded = load_run(store, "legacy-resmlp", checkpoint_name="best.pt", device="cpu")
-    assert loaded.format_name == "resmlp_v1"
-    assert loaded.step == 42
-    pca_ref = fit_or_load_pca_ref(dataset)
-    bundle = analyze_run(loaded, dataset, pca_ref, split="train", n_samples=8, batch_size=4)
-    assert bundle.lossless_mean_mse < 1e-10
-    assert set(bundle.tiers) == {"c8_k4", "c16_k4"}
-
-
 def test_load_run_rejects_unknown_checkpoint(tmp_path: Path) -> None:
     store = ArtifactStore(tmp_path, repo_id=None)
     legacy_path = store.local("legacy-phase1", "best.pt")
@@ -243,7 +197,6 @@ def test_vectorized_inspector_helpers_match_reference() -> None:
     wrong = rng.random((bsz, c_count)) < 0.25
     lanes = (np.arange(c_count, dtype=np.int64)[None, :] - dibs_np) % c_count
 
-    # Reference per-sample DIB entropy.
     ref_bits = []
     for row in dibs_np:
         cnts = np.bincount(row, minlength=k_max).astype(np.float64)
@@ -253,7 +206,6 @@ def test_vectorized_inspector_helpers_match_reference() -> None:
     got_bits = _per_sample_dib_bits(torch.from_numpy(dibs_np), k_max)
     assert np.allclose(got_bits, ref_bits, atol=1e-6)
 
-    # Reference lane occupancy + same-lane duplicate probe pairs.
     ref_occ_hist = np.zeros(p_count + 1, dtype=np.int64)
     ref_occ_err = np.zeros(p_count + 1, dtype=np.int64)
     ref_total = 0

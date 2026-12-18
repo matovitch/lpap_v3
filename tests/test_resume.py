@@ -14,12 +14,13 @@ from lpap.runtime import checkpoint
 from lpap.runtime.config import ModelConfig
 from lpap.runtime.run import RunConfig
 from lpap.surrogate import SurrogateConfig
-from lpap.train import GradClipConfig, LPAPTask, TrainConfig
+from lpap.train import GradClipConfig, LPAPTask, LRConfig, TrainConfig
 
 
 def _tiny_model() -> ModelConfig:
     return ModelConfig(
         value_count=64,
+        input_offset=0.5,
         pairs=(
             PairSpec("c8_k4", 8, 4, 11),
             PairSpec("c16_k4", 16, 4, 22),
@@ -29,7 +30,14 @@ def _tiny_model() -> ModelConfig:
         restorer_blocks=(1, 1),
         resmlp_d_ff=128,
         surrogate=SurrogateConfig(),
-        resolver=ResolverConfig(hidden_dim=16, layer_count=1, head_count=2),
+        resolver=ResolverConfig(
+            hidden_dim=16,
+            layer_count=1,
+            head_count=2,
+            mp_before=1,
+            mp_after=1,
+            mp_hidden_dim=8,
+        ),
     )
 
 
@@ -58,7 +66,7 @@ def test_resume_round_trip_exact(tmp_path: Path, ema_decay: float) -> None:
     dataset = _tiny_dataset(device)
     cfg = TrainConfig(
         batch_size=8,
-        learning_rate=1e-3,
+        lr=LRConfig(transform=3e-4, restorer=1e-3, surr=1e-3, res=3e-3),
         warmup_steps=2,
         min_lr_ratio=0.1,
         schedule="constant",
@@ -66,7 +74,6 @@ def test_resume_round_trip_exact(tmp_path: Path, ema_decay: float) -> None:
         weight_decay=0.01,
         beta2=0.95,
         grad_clip=GradClipConfig.uniform(1.0),
-        enc_res_ce_weight=0.01,
         validation_batches=1,
         seed=7,
         compile=False,

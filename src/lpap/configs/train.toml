@@ -1,17 +1,20 @@
-batch_size = 1024
-learning_rate = 1e-5
+batch_size = 512
 warmup_steps = 500
 min_lr_ratio = 0.1
-schedule = "cosine"
+schedule = "constant"
 ema_decay = 0.999
 weight_decay = 0.01
 beta2 = 0.95
-enc_res_ce_weight = 0.0
-validation_batches = 2
+validation_batches = 4
 seed = 0
 compile = true
-freeze_transform = false
 gallery_samples = 8
+
+[lr]
+transform = 3e-5
+restorer = 1e-4
+surr = 1e-4
+res = 3e-4
 
 [grad_clip]
 transform = 0.05
@@ -20,9 +23,9 @@ surr = 0.2
 res = 0.2
 
 [run]
-name = "lpap-rev-from-topk-ft2"
+name = "lpap-sudoku-s1"
 steps = 25000
-budget_minutes = 180.0
+budget_minutes = 240.0
 log_every = 100
 validate_every = 1000
 checkpoint_every = 2500

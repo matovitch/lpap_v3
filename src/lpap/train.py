@@ -1,10 +1,9 @@
-"""End-to-end LPAP training (reversible transform + SoftLPAP τ + resolvers + restorers)."""
+"""End-to-end LPAP training (ReversibleTransform + SoftLPAP τ + Sudoku-Hybrid Resolvers + Restorers)."""
 
 from __future__ import annotations
 
 import contextlib
 import math
-import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,6 +11,7 @@ from typing import Any
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 from lpap.codec import decoded_energy, frontend, resolver_through
 from lpap.data import ImageSet, ensure_images, load_images
@@ -20,10 +20,13 @@ from lpap.geometry import PairGeometry
 from lpap.losses import (
     accuracies,
     dib_entropy_bits,
-    normalized_entropy,
+    energy_eff_dim,
+    kept_energy_share,
+    probe_ce,
     signal_mse,
     soft_dib_entropy_bits,
     soft_lpap_ce,
+    support_entropy,
 )
 from lpap.lpap import ExactCode, exact_code
 from lpap.model import build_modules, extract_model_weights
@@ -32,13 +35,39 @@ from lpap.runtime.config import ConfigError, ModelConfig, from_dict, load, load_
 from lpap.runtime.hub import ArtifactStore, load_hf_token
 from lpap.runtime.optim import (
     VALID_SCHEDULES,
-    learning_rate,
     load_optimizer_state,
+    lr_scale,
     make_grouped_optimizer,
+    set_lr_scale,
 )
 from lpap.runtime.run import BEST, LAST, ProgressFn, RunConfig, RunResult, load_freshest_checkpoint
 from lpap.runtime.run import run as run_loop
 from lpap.surrogate import SoftLPAPSurrogate
+
+GROUP_NAMES: tuple[str, ...] = ("transform", "restorer", "surr", "res")
+
+
+@dataclass(frozen=True)
+class LRConfig:
+    """Per-module-group peak learning rates."""
+
+    transform: float
+    restorer: float
+    surr: float
+    res: float
+
+    def __post_init__(self) -> None:
+        for name in GROUP_NAMES:
+            value = getattr(self, name)
+            if not math.isfinite(value) or value <= 0.0:
+                raise ConfigError(f"train.lr.{name}: expected positive finite float, got {value!r}")
+
+    @classmethod
+    def uniform(cls, value: float) -> LRConfig:
+        return cls(transform=value, restorer=value, surr=value, res=value)
+
+    def as_dict(self) -> dict[str, float]:
+        return {name: float(getattr(self, name)) for name in GROUP_NAMES}
 
 
 @dataclass(frozen=True)
@@ -51,7 +80,7 @@ class GradClipConfig:
     res: float
 
     def __post_init__(self) -> None:
-        for name in ("transform", "restorer", "surr", "res"):
+        for name in GROUP_NAMES:
             value = getattr(self, name)
             if not math.isfinite(value) or value < 0.0:
                 raise ConfigError(f"train.grad_clip.{name}: expected non-negative finite float, got {value!r}")
@@ -62,10 +91,10 @@ class GradClipConfig:
 
     @property
     def any_enabled(self) -> bool:
-        return self.transform > 0.0 or self.restorer > 0.0 or self.surr > 0.0 or self.res > 0.0
+        return any(getattr(self, name) > 0.0 for name in GROUP_NAMES)
 
     def for_group(self, name: str) -> float:
-        if name not in ("transform", "restorer", "surr", "res"):
+        if name not in GROUP_NAMES:
             raise KeyError(f"unknown grad_clip group {name!r}")
         return float(getattr(self, name))
 
@@ -73,7 +102,7 @@ class GradClipConfig:
 @dataclass(frozen=True)
 class TrainConfig:
     batch_size: int
-    learning_rate: float
+    lr: LRConfig
     warmup_steps: int
     min_lr_ratio: float
     schedule: str
@@ -81,19 +110,15 @@ class TrainConfig:
     weight_decay: float
     beta2: float
     grad_clip: GradClipConfig
-    enc_res_ce_weight: float
     validation_batches: int
     seed: int
     compile: bool
     gallery_samples: int
     run: RunConfig
-    freeze_transform: bool = False
 
     def __post_init__(self) -> None:
         if self.batch_size <= 0:
             raise ConfigError(f"train.batch_size: expected positive int, got {self.batch_size!r}")
-        if not math.isfinite(self.learning_rate) or self.learning_rate <= 0.0:
-            raise ConfigError(f"train.learning_rate: expected positive finite float, got {self.learning_rate!r}")
         if self.warmup_steps < 0:
             raise ConfigError(f"train.warmup_steps: expected non-negative int, got {self.warmup_steps!r}")
         if not math.isfinite(self.min_lr_ratio) or not (0.0 <= self.min_lr_ratio <= 1.0):
@@ -106,16 +131,6 @@ class TrainConfig:
             raise ConfigError(f"train.validation_batches: expected positive int, got {self.validation_batches!r}")
         if self.gallery_samples <= 0:
             raise ConfigError(f"train.gallery_samples: expected positive int, got {self.gallery_samples!r}")
-        if not math.isfinite(self.enc_res_ce_weight) or self.enc_res_ce_weight < 0.0:
-            raise ConfigError(f"train.enc_res_ce_weight: expected non-negative float, got {self.enc_res_ce_weight!r}")
-        if self.enc_res_ce_weight > 0.02:
-            warnings.warn(
-                f"train.enc_res_ce_weight={self.enc_res_ce_weight!r} is large (> 0.02): "
-                "Resolver CE gradients into the Transform are ~10-20x larger than rec_mean and may collapse "
-                "probe diversity.",
-                UserWarning,
-                stacklevel=2,
-            )
         if self.schedule not in VALID_SCHEDULES:
             raise ConfigError(f"train.schedule: expected one of {VALID_SCHEDULES}, got {self.schedule!r}")
         if not math.isfinite(self.ema_decay) or not (0.0 <= self.ema_decay < 1.0):
@@ -173,11 +188,7 @@ def clip_param_groups(
     groups: Mapping[str, Sequence[nn.Parameter]],
     max_norm: float | Mapping[str, float] | GradClipConfig,
 ) -> dict[str, torch.Tensor]:
-    """Clip each disjoint parameter group independently and return per-group + combined pre-clip L2 norms.
-
-    ``max_norm`` may be a uniform float, a mapping keyed by group name, or a :class:`GradClipConfig`.
-    A threshold of ``0`` leaves that group's gradients unclipped while still reporting its L2 norm.
-    """
+    """Clip each disjoint parameter group independently and return per-group + combined pre-clip L2 norms."""
     metrics: dict[str, torch.Tensor] = {}
     sq_total: torch.Tensor | None = None
     for name, params in groups.items():
@@ -212,16 +223,14 @@ def lossy_tier_forward(
     """One lossy pair's FOUNDATION §2 forward (exact LPAP + SoftLPAP STE) and detached resolver CE head."""
     tokens = geometry.fold(energy)
     code = exact_code(energy, geometry)
-    # Single SoftLPAP forward with exact gradient isolation:
-    # s_logits_ste -> tokens only (scaled by grad_scale); s_logits_tau -> log_tau only (unscaled).
     s_logits_ste, s_logits_tau = surrogate.forward_split(tokens)
     soft_h = soft_dib_entropy_bits(s_logits_ste.detach(), geometry.k_max, geometry.probe_count)
     surr_ce = soft_lpap_ce(s_logits_tau, code)
     inputs = frontend(tokens, code, geometry, s_logits_ste)
+    p_logits_det = run_resolver(inputs.amplitudes.detach(), inputs.dib_weights.detach())
     p_logits_through = resolver_through(resolver, inputs)
     dec_e = decoded_energy(inputs, p_logits_through, geometry)
     recon = run_inverse(run_restorer(dec_e))
-    p_logits_det = run_resolver(inputs.amplitudes.detach(), inputs.dib_weights.detach())
     return TierTrainOutputs(
         recon=recon,
         code=code,
@@ -233,59 +242,8 @@ def lossy_tier_forward(
     )
 
 
-def _kept_energy_share(code: ExactCode, energy: torch.Tensor) -> torch.Tensor:
-    kept = code.amplitudes.detach().float().square().sum(dim=-1)
-    total = energy.detach().float().square().sum(dim=-1).clamp_min(1e-12)
-    return (kept / total).mean()
-
-
-def _support_entropy(code: ExactCode, value_count: int) -> torch.Tensor:
-    counts = torch.bincount(code.sources.detach().flatten(), minlength=value_count)
-    return normalized_entropy(counts)
-
-
-@torch.no_grad()
-def evaluate_tier_exact(
-    energy: torch.Tensor,
-    target: torch.Tensor,
-    geometry: PairGeometry,
-    *,
-    surrogate: nn.Module | None,
-    resolver: nn.Module,
-    restorer: nn.Module,
-    inverse: Callable[[torch.Tensor], torch.Tensor],
-) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """Run exact LPAP forward for one lossy pair and return ``(reconstruction, metrics)``."""
-    tokens = geometry.fold(energy)
-    code = exact_code(energy, geometry)
-    inputs = frontend(tokens, code, geometry, logits=None)
-    p_logits = resolver(inputs.amplitudes, inputs.dib_weights)
-    dec_e = decoded_energy(inputs, p_logits, geometry)
-    recon = inverse(restorer(dec_e))
-
-    energy_w = code.amplitudes.square()
-    res_acc, res_wacc = accuracies(p_logits, code.probes, energy_w)
-    dib_bits = dib_entropy_bits(code, geometry.spec.k_max)
-    c_eff = geometry.spec.bucket_count * (16.0 + dib_bits) / 16.0
-    metrics: dict[str, torch.Tensor] = {
-        "rec": signal_mse(recon, target),
-        "res_acc": res_acc,
-        "res_wacc": res_wacc,
-        "kept_share": _kept_energy_share(code, energy),
-        "support_entropy": _support_entropy(code, geometry.value_count),
-        "dib_bits": dib_bits,
-        "c_eff": c_eff,
-    }
-    if surrogate is not None:
-        s_logits = surrogate(tokens)
-        surr_acc, surr_wacc = accuracies(s_logits, code.local_classes, energy_w)
-        metrics["surr_acc"] = surr_acc
-        metrics["surr_wacc"] = surr_wacc
-    return recon, metrics
-
-
 def verify_model_match(payload: dict[str, Any], model: ModelConfig, *, label: str) -> None:
-    """Ensure a checkpoint's embedded ``model`` config (and optional lane hashes) match ``ModelConfig``."""
+    """Ensure a checkpoint's embedded ``model`` config and lane hashes match ``ModelConfig``."""
     raw = payload.get("model")
     if raw is None:
         raise ConfigError(f"{label} is missing embedded 'model' config")
@@ -296,7 +254,7 @@ def verify_model_match(payload: dict[str, Any], model: ModelConfig, *, label: st
         diffs = [k for k in cur if cur[k] != prev.get(k)]
         raise ConfigError(f"{label} model config mismatch on {diffs}: checkpoint={prev}, current={cur}")
     saved_hashes = payload.get("lane_hashes")
-    if model.bottleneck == "lpap" and isinstance(saved_hashes, dict):
+    if isinstance(saved_hashes, dict):
         expected_hashes = {
             spec.name: PairGeometry(spec, model.value_count).lane_table_hash() for spec in model.lossy_pairs
         }
@@ -305,24 +263,6 @@ def verify_model_match(payload: dict[str, Any], model: ModelConfig, *, label: st
                 f"{label} lane-table hash mismatch (permutation changed across PyTorch versions?): "
                 f"checkpoint={saved_hashes}, current={expected_hashes}"
             )
-
-
-def verify_transform_match(payload: dict[str, Any], model: ModelConfig, *, label: str) -> None:
-    """Ensure a source checkpoint's ``ReversibleTransform`` geometry matches ``model`` (cross-bottleneck transfer)."""
-    raw = payload.get("model")
-    if raw is None:
-        raise ConfigError(f"{label} is missing embedded 'model' config")
-    saved = from_dict(ModelConfig, raw)
-    fields = ("value_count", "transform_blocks", "resmlp_d_ff")
-    diffs = [f for f in fields if getattr(saved, f) != getattr(model, f)]
-    if diffs:
-        raise ConfigError(
-            f"{label} transform config mismatch on {diffs}: "
-            f"checkpoint={ {f: getattr(saved, f) for f in fields} }, "
-            f"current={ {f: getattr(model, f) for f in fields} }"
-        )
-    if not isinstance(payload.get("transform"), dict):
-        raise ConfigError(f"{label} is missing 'transform' weights")
 
 
 def _fetch_checkpoint(store: ArtifactStore, source: str | Path, default_file: str = BEST) -> dict[str, Any]:
@@ -350,7 +290,7 @@ def _extract_task_field(payload: dict[str, Any], key: str) -> dict[str, Any] | N
 
 
 class LPAPTask:
-    """End-to-end training: reversible transform + SoftLPAP τ + resolvers + restorers."""
+    """End-to-end training: ReversibleTransform + SoftLPAP τ + Sudoku-Hybrid Resolvers + Restorers."""
 
     best_metric = "rec/mean"
 
@@ -361,19 +301,14 @@ class LPAPTask:
         dataset: ImageSet,
         *,
         init_weights: dict[str, Any] | None = None,
-        init_transform_weights: dict[str, Any] | None = None,
         init_optimizer: dict[str, Any] | None = None,
         init_ema: dict[str, Any] | None = None,
         device: torch.device,
     ) -> None:
-        if init_weights is not None and init_transform_weights is not None:
-            raise ConfigError("init_weights and init_transform_weights are mutually exclusive")
         if (init_optimizer is not None or init_ema is not None) and init_weights is None:
             raise ValueError("init_optimizer and init_ema require init_weights")
         if init_weights is not None:
             verify_model_match(init_weights, model, label="init checkpoint")
-        if init_transform_weights is not None:
-            verify_transform_match(init_transform_weights, model, label="init_transform_from checkpoint")
 
         self.model = model
         self.config = config
@@ -386,8 +321,7 @@ class LPAPTask:
         self.lossy_specs = model.lossy_pairs
         self.lossless_spec = model.lossless_pair
         use_compile = config.compile and device.type == "cuda"
-        self.modules = build_modules(model, device=device, compile_surrogate_step=use_compile)
-        self.bottleneck = self.modules.bottleneck
+        self.modules = build_modules(model, device=device, compile_steps=use_compile)
         self.geometries = self.modules.geometries
         self.transform = self.modules.transform
         self.surrogates = self.modules.surrogates
@@ -396,35 +330,22 @@ class LPAPTask:
 
         if init_weights is not None:
             self._load_module_weights(init_weights)
-        elif init_transform_weights is not None:
-            self.transform.load_state_dict(init_transform_weights["transform"])
-
-        if config.freeze_transform:
-            self.transform.requires_grad_(False)
-            self.transform.eval()
 
         self._run_transform_fwd = _maybe_compile(self.transform.forward, enabled=config.compile, device=device)
         self._run_transform_inv = _maybe_compile(self.transform.inverse, enabled=config.compile, device=device)
-        self.bottleneck.compile(enabled=config.compile, device=device)
+        self._run_resolvers = {
+            name: _maybe_compile(mod, enabled=config.compile, device=device) for name, mod in self.resolvers.items()
+        }
         self._run_restorers = {
             name: _maybe_compile(mod, enabled=config.compile, device=device) for name, mod in self.restorers.items()
         }
 
         self._all_modules: tuple[nn.Module, ...] = self.modules.trainable_tuple()
-        self.trainable_modules: tuple[nn.Module, ...] = (
-            tuple(m for m in self._all_modules if m is not self.transform)
-            if config.freeze_transform
-            else self._all_modules
-        )
-        self._clip_groups: dict[str, list[nn.Parameter]] = {
-            **({} if config.freeze_transform else {"transform": list(self.transform.parameters())}),
-            "restorer": list(self.restorers.parameters()),
-            **self.bottleneck.clip_groups(),
-        }
-        self.all_params = [p for m in self.trainable_modules for p in m.parameters() if p.requires_grad]
+        self._clip_groups: dict[str, list[nn.Parameter]] = self.modules.clip_groups()
+        self.all_params: list[nn.Parameter] = self.modules.all_params()
         self.optimizer = make_grouped_optimizer(
-            self.trainable_modules,
-            lr=config.learning_rate,
+            self.modules.named_groups(),
+            config.lr.as_dict(),
             weight_decay=config.weight_decay,
             betas=(0.9, config.beta2),
         )
@@ -432,8 +353,7 @@ class LPAPTask:
             load_optimizer_state(
                 self.optimizer,
                 init_optimizer,
-                legacy_param_order=self.all_params,
-                lr=config.learning_rate,
+                lrs=config.lr.as_dict(),
                 weight_decay=config.weight_decay,
             )
 
@@ -448,71 +368,67 @@ class LPAPTask:
         self.rng = torch.Generator(device="cpu").manual_seed(config.seed)
 
     def compute_batch_loss(self, signals: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        # Materialize orthogonal mix matrices once in fp32 and reuse across forward + all lossy inverse calls.
-        if self.config.freeze_transform:
-            with torch.no_grad():
-                mixes = self.transform.materialize_mixes()
-                energy = self._run_transform_fwd(signals, mixes=mixes)
-        else:
-            mixes = self.transform.materialize_mixes()
-            energy = self._run_transform_fwd(signals, mixes=mixes)
+        mixes = self.transform.materialize_mixes()
+        energy = self._run_transform_fwd(signals, mixes=mixes)
         e_fp32 = energy.detach().float()
         metrics: dict[str, torch.Tensor] = {
             "energy_mean": e_fp32.mean(),
             "energy_std": e_fp32.std(unbiased=False),
+            "energy_mu_med": e_fp32.mean(dim=0).abs().median(),
+            "energy_eff_dim": energy_eff_dim(e_fp32),
         }
 
         rec_losses: list[torch.Tensor] = []
         surr_ces: list[torch.Tensor] = []
         res_ces: list[torch.Tensor] = []
-        enc_res_ces: list[torch.Tensor] = []
 
         def _inv(e: torch.Tensor) -> torch.Tensor:
             return self._run_transform_inv(e, mixes=mixes)
 
         with _autocast(self.device):
-            for name in self.bottleneck.tier_names:
-                out = self.bottleneck.train_tier(
-                    name,
+            for name in self.modules.tier_names:
+                geom = self.geometries[name]
+                surrogate: SoftLPAPSurrogate = self.surrogates[name]  # type: ignore[assignment]
+                out = lossy_tier_forward(
                     energy,
-                    enc_res_ce_weight=self.config.enc_res_ce_weight,
+                    geom,
+                    surrogate=surrogate,
+                    resolver=self.resolvers[name],
+                    run_resolver=self._run_resolvers[name],
+                    run_restorer=self._run_restorers[name],
+                    run_inverse=_inv,
                 )
-                recon = _inv(self._run_restorers[name](out.decoded_energy))
-
-                mse = signal_mse(recon, signals)
+                mse = signal_mse(out.recon, signals)
+                r_ce = probe_ce(out.res_logits_det, out.code)
                 rec_losses.append(mse)
-                metrics[f"rec/{name}"] = mse.detach()
-                for key, val in out.metrics.items():
-                    metrics[f"{key}/{name}"] = val
-                if out.surr_ce is not None:
-                    surr_ces.append(out.surr_ce)
-                if out.res_ce is not None:
-                    res_ces.append(out.res_ce)
-                if out.enc_res_ce is not None:
-                    enc_res_ces.append(out.enc_res_ce)
+                surr_ces.append(out.surr_ce)
+                res_ces.append(r_ce)
 
-            # Lossless round-trip T^-1(T(x)) == x identically: omit mse_ll from total loss.
+                energy_w = out.code.amplitudes.square()
+                s_acc, s_wacc = accuracies(out.surr_logits, out.code.local_classes, energy_w)
+                r_acc, r_wacc = accuracies(out.res_logits_det, out.code.probes, energy_w)
+                metrics[f"rec/{name}"] = mse.detach()
+                metrics[f"dib_bits/{name}"] = dib_entropy_bits(out.code, geom.k_max)
+                metrics[f"soft_dib_bits/{name}"] = out.soft_dib_bits.detach()
+                metrics[f"surr_ce/{name}"] = out.surr_ce.detach()
+                metrics[f"surr_tau/{name}"] = surrogate.tau.detach()
+                metrics[f"res_ce/{name}"] = r_ce.detach()
+                metrics[f"surr_acc/{name}"] = s_acc
+                metrics[f"surr_wacc/{name}"] = s_wacc
+                metrics[f"res_acc/{name}"] = r_acc
+                metrics[f"res_wacc/{name}"] = r_wacc
+                metrics[f"kept_share/{name}"] = kept_energy_share(out.code.amplitudes, energy)
+                metrics[f"support_entropy/{name}"] = support_entropy(out.code, self.model.value_count)
+
             rec_mean = torch.stack(rec_losses).mean()
-            total = rec_mean
-            if res_ces:
-                res_ce_total = torch.stack(res_ces).sum()
-                total = total + res_ce_total
-                metrics["loss/res_ce"] = res_ce_total.detach()
-            if surr_ces:
-                surr_ce = torch.stack(surr_ces).mean()
-                total = total + surr_ce
-                metrics["loss/surr_ce"] = surr_ce.detach()
-            if enc_res_ces:
-                enc_res_ce = torch.stack(enc_res_ces).mean()
-                enc_res_ce_weighted = self.config.enc_res_ce_weight * enc_res_ce
-                total = total + enc_res_ce_weighted
-                enc_ce_w_det = enc_res_ce_weighted.detach()
-                metrics["loss/enc_res_ce"] = enc_res_ce.detach()
-                metrics["loss/enc_res_ce_weighted"] = enc_ce_w_det
-                metrics["loss/enc_res_ce_share"] = enc_ce_w_det / (rec_mean.detach() + enc_ce_w_det).clamp_min(1e-12)
+            res_ce_total = torch.stack(res_ces).sum()
+            surr_ce = torch.stack(surr_ces).mean()
+            total = rec_mean + res_ce_total + surr_ce
 
         metrics["loss/total"] = total.detach()
         metrics["loss/rec"] = rec_mean.detach()
+        metrics["loss/res_ce"] = res_ce_total.detach()
+        metrics["loss/surr_ce"] = surr_ce.detach()
         metrics["rec/mean"] = rec_mean.detach()
         return total, metrics
 
@@ -553,9 +469,8 @@ class LPAPTask:
                 torch._foreach_copy_(self.all_params, backup)
 
     def train_step(self) -> Mapping[str, torch.Tensor | float]:
-        lr = learning_rate(self.config, self.step_count)
-        for group in self.optimizer.param_groups:
-            group["lr"] = lr
+        scale = lr_scale(self.config, self.step_count)
+        set_lr_scale(self.optimizer, scale)
         signals = self.dataset.sample_train(self.config.batch_size, self.rng)
         self.optimizer.zero_grad(set_to_none=True)
         loss, metrics = self.compute_batch_loss(signals)
@@ -565,14 +480,18 @@ class LPAPTask:
         self.optimizer.step()
         self._update_ema()
         self.step_count += 1
-        metrics["lr"] = float(lr)
-        return metrics
+        out: dict[str, torch.Tensor | float] = dict(metrics)
+        out["lr_scale"] = float(scale)
+        for name, base_lr in self.config.lr.as_dict().items():
+            out[f"lr/{name}"] = float(base_lr * scale)
+        return out
 
     @torch.no_grad()
     def _validate_current(self) -> dict[str, float]:
         totals: dict[str, float] = {}
         val_batches = self.dataset.validation_batches(self.config.batch_size, self.config.validation_batches)
         batches = max(len(val_batches), 1)
+        all_energies: list[torch.Tensor] = []
 
         with _eval_context(self._all_modules):
             mixes = self.transform.materialize_mixes()
@@ -583,25 +502,64 @@ class LPAPTask:
             for signals in val_batches:
                 energy = self.transform(signals, mixes=mixes)
                 e_fp32 = energy.float()
+                all_energies.append(e_fp32)
                 batch_metrics: dict[str, torch.Tensor] = {
                     "energy_mean": e_fp32.mean(),
                     "energy_std": e_fp32.std(unbiased=False),
                 }
                 with _autocast(self.device):
                     tier_recs: list[torch.Tensor] = []
-                    for name in self.bottleneck.tier_names:
-                        dec_e, tier_m = self.bottleneck.eval_tier(name, energy, include_surrogate=True)
+                    tier_ora_recs: list[torch.Tensor] = []
+                    for name in self.modules.tier_names:
+                        geom = self.geometries[name]
+                        tokens = geom.fold(energy)
+                        code = exact_code(energy, geom)
+                        inputs = frontend(tokens, code, geom, logits=None)
+                        p_logits = self.resolvers[name](inputs.amplitudes, inputs.dib_weights)
+                        dec_e = decoded_energy(inputs, p_logits, geom)
                         rec = signal_mse(_inv(self.restorers[name](dec_e)), signals)
+
+                        ora_logits = F.one_hot(code.probes, geom.probe_count).float() * 1e3
+                        ora_e = decoded_energy(inputs, ora_logits, geom)
+                        ora_rec = signal_mse(_inv(self.restorers[name](ora_e)), signals)
+
                         tier_recs.append(rec)
+                        tier_ora_recs.append(ora_rec)
+
+                        energy_w = code.amplitudes.square()
+                        res_acc, res_wacc = accuracies(p_logits, code.probes, energy_w)
+                        s_logits = self.surrogates[name](tokens)
+                        surr_acc, surr_wacc = accuracies(s_logits, code.local_classes, energy_w)
+                        dib_bits = dib_entropy_bits(code, geom.k_max)
+                        c_eff = geom.spec.bucket_count * (16.0 + dib_bits) / 16.0
+
                         batch_metrics[f"rec/{name}"] = rec
-                        for key, val in tier_m.items():
-                            batch_metrics[f"{key}/{name}"] = val
+                        batch_metrics[f"ora_rec/{name}"] = ora_rec
+                        batch_metrics[f"gap/{name}"] = rec - ora_rec
+                        batch_metrics[f"res_acc/{name}"] = res_acc
+                        batch_metrics[f"res_wacc/{name}"] = res_wacc
+                        batch_metrics[f"surr_acc/{name}"] = surr_acc
+                        batch_metrics[f"surr_wacc/{name}"] = surr_wacc
+                        batch_metrics[f"kept_share/{name}"] = kept_energy_share(code.amplitudes, energy)
+                        batch_metrics[f"support_entropy/{name}"] = support_entropy(code, self.model.value_count)
+                        batch_metrics[f"dib_bits/{name}"] = dib_bits
+                        batch_metrics[f"c_eff/{name}"] = c_eff
+
                     # Conditioning canary (~1e-12 when healthy); excluded from rec/mean.
                     batch_metrics[f"rec/{self.lossless_spec.name}"] = signal_mse(_inv(energy), signals)
-                    batch_metrics["rec/mean"] = torch.stack(tier_recs).mean()
+                    rec_mean = torch.stack(tier_recs).mean()
+                    ora_mean = torch.stack(tier_ora_recs).mean()
+                    batch_metrics["rec/mean"] = rec_mean
+                    batch_metrics["ora_rec/mean"] = ora_mean
+                    batch_metrics["gap/mean"] = rec_mean - ora_mean
 
                 for key, val in batch_metrics.items():
                     totals[key] = totals.get(key, 0.0) + float(val.item()) / batches
+
+        if all_energies:
+            full_e = torch.cat(all_energies, dim=0)
+            totals["energy_mu_med"] = float(full_e.mean(dim=0).abs().median().item())
+            totals["energy_eff_dim"] = float(energy_eff_dim(full_e).item())
         return totals
 
     @torch.no_grad()
@@ -626,8 +584,13 @@ class LPAPTask:
             energy = self.transform(signals, mixes=mixes)
             with _autocast(self.device):
                 columns = [signals]
-                for name in self.bottleneck.tier_names:
-                    dec_e, _ = self.bottleneck.eval_tier(name, energy, include_surrogate=False)
+                for name in self.modules.tier_names:
+                    geom = self.geometries[name]
+                    tokens = geom.fold(energy)
+                    code = exact_code(energy, geom)
+                    inputs = frontend(tokens, code, geom, logits=None)
+                    p_logits = self.resolvers[name](inputs.amplitudes, inputs.dib_weights)
+                    dec_e = decoded_energy(inputs, p_logits, geom)
                     columns.append(_inv(self.restorers[name](dec_e)))
                 columns.append(_inv(energy))
         write_png(path, grid([signal_tiles(col) for col in columns]))
@@ -655,7 +618,7 @@ class LPAPTask:
         load_optimizer_state(
             self.optimizer,
             state["optimizer"],
-            legacy_param_order=self.all_params,
+            lrs=self.config.lr.as_dict(),
             weight_decay=self.config.weight_decay,
         )
         if self._ema_params is not None:
@@ -673,7 +636,6 @@ def train(
     *,
     run: str | None = None,
     source: str | Path | None = None,
-    init_transform_from: str | Path | None = None,
     load_optimizer: bool = False,
     checkpoint_file: str | None = None,
     overrides: dict[str, Any] | None = None,
@@ -684,16 +646,9 @@ def train(
     progress: ProgressFn | None = None,
     device: torch.device | None = None,
 ) -> RunResult:
-    """Train LPAP end-to-end from scratch (default) or initialized from ``source``.
-
-    ``run`` defaults to ``train.toml`` ``[run].name`` when omitted.
-    ``init_transform_from`` loads only ``ReversibleTransform`` weights (for cross-bottleneck
-    transfer such as Top-K → LPAP) and is mutually exclusive with ``source``.
-    """
+    """Train LPAP end-to-end from scratch (default) or initialized from ``source``."""
     if load_optimizer and source is None:
         raise ValueError("load_optimizer=True requires source")
-    if source is not None and init_transform_from is not None:
-        raise ConfigError("train: source and init_transform_from are mutually exclusive")
 
     root = Path(root)
     device = device or default_device()
@@ -704,7 +659,6 @@ def train(
     store = ArtifactStore(root, storage.artifacts_repo if upload else None, token=load_hf_token() if upload else None)
 
     init_weights = None
-    init_transform_weights = None
     init_optimizer = None
     init_ema = None
     if source is not None:
@@ -718,10 +672,6 @@ def train(
                     f"load_optimizer=True requested, but checkpoint {source!r}/{default_ckpt} has no optimizer state"
                 )
             init_ema = _extract_task_field(payload, "ema")
-    elif init_transform_from is not None:
-        default_ckpt = checkpoint_file if checkpoint_file is not None else BEST
-        payload = _fetch_checkpoint(store, init_transform_from, default_file=default_ckpt)
-        init_transform_weights = extract_model_weights(payload, prefer_ema=True)[0]
 
     path = images_path or ensure_images(root, bucket=storage.images_bucket, remote=storage.images_remote)
     dataset = ImageSet(load_images(path), device)
@@ -730,7 +680,6 @@ def train(
         config,
         dataset,
         init_weights=init_weights,
-        init_transform_weights=init_transform_weights,
         init_optimizer=init_optimizer,
         init_ema=init_ema,
         device=device,
@@ -742,7 +691,6 @@ def train(
             "model": to_dict(model),
             "train": to_dict(config),
             "source": str(source) if source else None,
-            "init_transform_from": str(init_transform_from) if init_transform_from else None,
             "load_optimizer": load_optimizer,
         },
         run_config=config.run,

@@ -16,8 +16,7 @@ def _(mo):
     mo.md("""
     # LPAP v3
 
-    Layout-agnostic, end-to-end LPAP training (`ReversibleTransform + SoftLPAP τ + resolvers + restorers`)
-    using `SoftLPAPSurrogate` (learnable per-tier `τ`) and Reverse-Cascade Bayesian `Resolver`.
+    Layout-agnostic, end-to-end LPAP training (`ReversibleTransform + SoftLPAP τ + Sudoku-Hybrid Resolvers + Restorers`).
 
     Interrupting the training cell saves and uploads; re-running the cell resumes.
 
@@ -35,7 +34,7 @@ def install():
     import subprocess
     import sys
 
-    LPAP_GIT_REF = "main"
+    LPAP_GIT_REF = os.environ.get("LPAP_GIT_REF", "sudoku-lpap")
     _source = f"git+https://github.com/matovitch/lpap_v3@{LPAP_GIT_REF}"
     if importlib.util.find_spec("lpap") is None:
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", _source], check=True)
@@ -66,18 +65,13 @@ def session(os):
     storage = load_storage()
     _hf_token = load_hf_token()
     store = ArtifactStore(root, storage.artifacts_repo if _hf_token else None, token=_hf_token)
-    geometries = (
-        {spec.name: PairGeometry(spec, model_config.value_count).to(device) for spec in model_config.pairs}
-        if model_config.bottleneck == "lpap"
-        else {}
-    )
+    geometries = {spec.name: PairGeometry(spec, model_config.value_count).to(device) for spec in model_config.pairs}
     environment = {
         "torch": torch.__version__,
         "device": torch.cuda.get_device_name() if device.type == "cuda" else "cpu",
         "root": str(root),
         "artifacts": storage.artifacts_repo if store.remote else "local only (no HF_TOKEN)",
         "tocsin": notify_enabled(),
-        "bottleneck": model_config.bottleneck,
         "tiers": [*model_config.lossy_tier_names, model_config.lossless_pair.name],
     }
     environment
@@ -86,37 +80,21 @@ def session(os):
 
 @app.cell
 def smoke(device, geometries, model_config, torch):
-    # Verify exact bottleneck forward on random energies, for every configured tier.
-    from lpap.bottleneck import matryoshka_cutoff, topk_cutoff
+    # Verify exact LPAP round-trip on random energies, for every configured tier.
     from lpap.codec import decoded_energy, frontend
     from lpap.lpap import exact_code
 
     smoke_results = {}
     _energy = torch.randn(4, model_config.value_count, device=device)
-    if model_config.is_matryoshka:
-        for _name, _cutoff in model_config.matryoshka_specs:
-            _cut = matryoshka_cutoff(_energy, _cutoff)
-            smoke_results[_name] = bool(
-                torch.equal(_cut[:, :_cutoff], _energy[:, :_cutoff]) and torch.all(_cut[:, _cutoff:] == 0)
-            )
-        smoke_results[model_config.lossless_pair.name] = True
-    elif model_config.is_topk:
-        for _name, _k in model_config.topk_specs:
-            _cut, _idx = topk_cutoff(_energy, _k)
-            smoke_results[_name] = bool(
-                torch.equal(_cut.gather(-1, _idx), _energy.gather(-1, _idx)) and (_cut != 0).sum(dim=-1).eq(_k).all()
-            )
-        smoke_results[model_config.lossless_pair.name] = True
-    else:
-        for _name, _geometry in geometries.items():
-            _code = exact_code(_energy, _geometry)
-            if _geometry.is_lossless:
-                smoke_results[_name] = bool(torch.equal(_code.amplitudes, _energy))
-                continue
-            _inputs = frontend(_geometry.fold(_energy), _code, _geometry)
-            _oracle = torch.nn.functional.one_hot(_code.probes, _geometry.probe_count).float() * 1e3
-            _decoded = decoded_energy(_inputs, _oracle, _geometry)
-            smoke_results[_name] = bool(torch.allclose(_decoded.gather(1, _code.sources), _code.amplitudes, atol=1e-5))
+    for _name, _geometry in geometries.items():
+        _code = exact_code(_energy, _geometry)
+        if _geometry.is_lossless:
+            smoke_results[_name] = bool(torch.equal(_code.amplitudes, _energy))
+            continue
+        _inputs = frontend(_geometry.fold(_energy), _code, _geometry)
+        _oracle = torch.nn.functional.one_hot(_code.probes, _geometry.probe_count).float() * 1e3
+        _decoded = decoded_energy(_inputs, _oracle, _geometry)
+        smoke_results[_name] = bool(torch.allclose(_decoded.gather(1, _code.sources), _code.amplitudes, atol=1e-5))
     smoke_results
     return
 
@@ -262,7 +240,6 @@ def run_train(device, images_path, load_hf_token, mo, progress_view, root, store
     train_result = train(
         root,
         run=run_name,
-        source="lpap-rev-from-topk-ft",
         upload=_will_upload,
         images_path=images_path,
         progress=progress_view(run_name),

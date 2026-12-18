@@ -135,6 +135,7 @@ class ReversibleTransform(nn.Module):
         block_count: int,
         d_ff: int,
         *,
+        input_offset: float = 0.5,
         learnable_interior_mix: bool = False,
     ) -> None:
         super().__init__()
@@ -144,6 +145,7 @@ class ReversibleTransform(nn.Module):
             raise ValueError(f"block_count must be non-negative, got {block_count}")
         self.d_model = d_model
         self.block_count = block_count
+        self.input_offset = float(input_offset)
         self.in_mix = OrthogonalMix(d_model, learnable=True)
         self.pairs = nn.ModuleList(AdditiveCouplingPair(d_model, d_ff) for _ in range(block_count))
         self.mixes = nn.ModuleList(
@@ -164,7 +166,7 @@ class ReversibleTransform(nn.Module):
     ) -> Float[torch.Tensor, "batch d"]:
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
             q_in, qs = self.materialize_mixes() if mixes is None else mixes
-            h = self.in_mix(x.float(), q=q_in)
+            h = self.in_mix(x.float() - self.input_offset, q=q_in)
             for pair, mix, q in zip(self.pairs, self.mixes, qs, strict=True):
                 h = mix(pair(h), q=q)
             return h + self.bias.float()
@@ -180,4 +182,4 @@ class ReversibleTransform(nn.Module):
             h = e.float() - self.bias.float()
             for pair, mix, q in zip(reversed(self.pairs), reversed(self.mixes), reversed(qs), strict=True):
                 h = pair.inverse(mix.inverse(h, q=q))
-            return self.in_mix.inverse(h, q=q_in)
+            return self.in_mix.inverse(h, q=q_in) + self.input_offset

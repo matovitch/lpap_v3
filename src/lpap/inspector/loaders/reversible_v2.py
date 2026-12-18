@@ -1,4 +1,4 @@
-"""Loader for current reversible-transform checkpoints (``format == 'reversible_v1'``)."""
+"""Loader for current reversible LPAP checkpoints (``format == 'reversible_v2'``)."""
 
 from __future__ import annotations
 
@@ -12,15 +12,15 @@ from lpap.model import CHECKPOINT_FORMAT, REQUIRED_WEIGHT_KEYS, build_modules
 from lpap.runtime.config import ConfigError, ModelConfig, from_dict
 
 
-class ReversibleV1Loader:
-    """Instantiate current core ``ReversibleTransform`` LPAP checkpoints."""
+class ReversibleV2Loader:
+    """Instantiate ``ReversibleTransform`` + Sudoku-Hybrid ``Resolver`` LPAP checkpoints."""
 
     format_name = CHECKPOINT_FORMAT
 
     def matches(self, weights: dict[str, Any]) -> bool:
         if weights.get("format") == CHECKPOINT_FORMAT:
             return True
-        return REQUIRED_WEIGHT_KEYS <= set(weights.keys())
+        return "format" not in weights and REQUIRED_WEIGHT_KEYS <= set(weights.keys())
 
     def load(
         self,
@@ -41,7 +41,7 @@ class ReversibleV1Loader:
                 f"Run '{run_name}' ({checkpoint_name}) has an incompatible {self.format_name} ModelConfig: {exc}"
             ) from exc
 
-        modules = build_modules(model_cfg, device=device, compile_surrogate_step=False)
+        modules = build_modules(model_cfg, device=device, compile_steps=False)
         try:
             modules.load_weights(weights)
         except RuntimeError as exc:
@@ -52,7 +52,6 @@ class ReversibleV1Loader:
         for mod in modules.trainable_tuple():
             mod.eval()
 
-        # Pre-materialize orthogonal mix matrices once for frozen eval inference.
         with torch.no_grad():
             mixes = modules.transform.materialize_mixes()
 

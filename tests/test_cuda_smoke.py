@@ -15,12 +15,12 @@ import torch
 from lpap.data import ImageSet
 from lpap.geometry import PairGeometry, PairSpec
 from lpap.lpap import exact_code
-from lpap.resmlp import ResMLP
 from lpap.resolver import Resolver, ResolverConfig
+from lpap.reversible import ReversibleTransform
 from lpap.runtime.config import ModelConfig
 from lpap.runtime.run import RunConfig
 from lpap.surrogate import SoftLPAPSurrogate, SurrogateConfig
-from lpap.train import GradClipConfig, LPAPTask, TrainConfig
+from lpap.train import GradClipConfig, LPAPTask, LRConfig, TrainConfig
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for bf16 + compile smoke tests")
 
@@ -28,6 +28,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA requ
 def _small_cuda_model() -> ModelConfig:
     return ModelConfig(
         value_count=64,
+        input_offset=0.5,
         pairs=(
             PairSpec("c16_k4", 16, 4, 11),
             PairSpec("c32_k4", 32, 4, 22),
@@ -37,20 +38,30 @@ def _small_cuda_model() -> ModelConfig:
         restorer_blocks=(1, 1),
         resmlp_d_ff=128,
         surrogate=SurrogateConfig(),
-        resolver=ResolverConfig(hidden_dim=32, layer_count=1, head_count=2),
+        resolver=ResolverConfig(
+            hidden_dim=32,
+            layer_count=1,
+            head_count=2,
+            mp_before=1,
+            mp_after=1,
+            mp_hidden_dim=16,
+            sinkhorn_iters=6,
+            sinkhorn_mid_iters=2,
+        ),
     )
 
 
-def test_resmlp_fp32_energy_matches_exact_lpap_codes():
+def test_transform_fp32_energy_matches_exact_lpap_codes():
     device = torch.device("cuda")
     torch.manual_seed(0)
-    energizer = ResMLP(64, 2, 128, projected=True).to(device).eval()
+    transform = ReversibleTransform(64, 2, 128, input_offset=0.5).to(device).eval()
     geometry = PairGeometry(PairSpec("c16_k4", 16, 4, 11), 64).to(device)
-    x = torch.randn(16, 64, device=device)
+    x = torch.rand(16, 64, device=device)
 
     with torch.no_grad():
-        e_out = energizer(x)
+        e_out = transform(x)
         assert e_out.dtype == torch.float32
+        assert torch.allclose(transform.inverse(e_out), x, atol=1e-5)
 
         code_fp32 = exact_code(e_out, geometry)
         with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
@@ -67,7 +78,7 @@ def test_cuda_bf16_compile_train_smoke():
     dataset = ImageSet(raw, device)
     cfg = TrainConfig(
         batch_size=16,
-        learning_rate=3e-4,
+        lr=LRConfig(transform=1e-4, restorer=3e-4, surr=3e-4, res=3e-4),
         warmup_steps=1,
         min_lr_ratio=0.1,
         schedule="constant",
@@ -75,7 +86,6 @@ def test_cuda_bf16_compile_train_smoke():
         weight_decay=0.01,
         beta2=0.95,
         grad_clip=GradClipConfig.uniform(1.0),
-        enc_res_ce_weight=0.01,
         validation_batches=2,
         seed=0,
         compile=True,
@@ -96,6 +106,7 @@ def test_cuda_bf16_compile_train_smoke():
         assert math.isfinite(float(m["loss/total"]))
     val = task.validate()
     assert math.isfinite(val["rec/mean"])
+    assert math.isfinite(val["ora_rec/mean"])
     del task
     torch._dynamo.reset()
     gc.collect()
@@ -132,7 +143,6 @@ def test_soft_lpap_compiled_matches_eager_under_bf16_autocast():
         assert torch.isfinite(t_comp.grad).all()
         assert torch.allclose(t_comp.grad, t_eager.grad, atol=1e-4, rtol=1e-3)
 
-        # Also verify single-forward forward_split (STE + tau CE) under bf16 autocast.
         t_se = tokens.clone().requires_grad_(True)
         t_sc = tokens.clone().requires_grad_(True)
         eager.zero_grad(set_to_none=True)
@@ -157,14 +167,26 @@ def test_resolver_compiled_matches_eager_under_bf16_autocast():
     device = torch.device("cuda")
     torch.manual_seed(0)
     geom = PairGeometry(PairSpec("c16_k4", 16, 4, 11), 64).to(device)
-    cfg = ResolverConfig(hidden_dim=32, layer_count=1, head_count=2, sinkhorn_iters=8)
+    cfg = ResolverConfig(
+        hidden_dim=32,
+        layer_count=1,
+        head_count=2,
+        mp_before=1,
+        mp_after=1,
+        mp_hidden_dim=16,
+        sinkhorn_iters=8,
+        sinkhorn_mid_iters=4,
+    )
     eager = Resolver(geom, cfg).to(device)
-    compiled = torch.compile(eager)
+    # Prime EMA once identically so eager and compiled share identical initial EMA state.
+    compiled_mod = Resolver(geom, cfg).to(device)
+    compiled_mod.load_state_dict(eager.state_dict())
+    compiled = torch.compile(compiled_mod)
 
     energy = torch.randn(16, 64, device=device)
     code = exact_code(energy, geom)
     a_e = code.amplitudes.clone().requires_grad_(True)
-    w_e = torch.nn.functional.one_hot(code.dibs, geom.k_max).float().requires_grad_(True)
+    w_e = (torch.nn.functional.one_hot(code.dibs, geom.k_max).float() + 0.05).softmax(dim=-1).requires_grad_(True)
     a_c = a_e.detach().clone().requires_grad_(True)
     w_c = w_e.detach().clone().requires_grad_(True)
     grad_w = torch.randn(16, geom.bucket_count, geom.probe_count, device=device)
@@ -179,14 +201,13 @@ def test_resolver_compiled_matches_eager_under_bf16_autocast():
 
     (out_e * grad_w).sum().backward()
     g_params_e = [p.grad.detach().clone() for p in eager.parameters() if p.grad is not None]
-    eager.zero_grad(set_to_none=True)
     (out_c * grad_w).sum().backward()
-    g_params_c = [p.grad.detach().clone() for p in eager.parameters() if p.grad is not None]
-    eager.zero_grad(set_to_none=True)
+    g_params_c = [p.grad.detach().clone() for p in compiled_mod.parameters() if p.grad is not None]
 
-    assert a_c.grad is not None and torch.isfinite(a_c.grad).all()
-    assert w_c.grad is not None and torch.isfinite(w_c.grad).all()
-    assert torch.allclose(a_c.grad, a_e.grad, atol=5e-2, rtol=5e-2)
+    # Strict amplitude invariance holds under torch.compile + bf16 autocast too.
+    assert a_e.grad is None and a_c.grad is None
+    assert w_e.grad is not None and w_c.grad is not None and torch.isfinite(w_c.grad).all()
+    assert torch.allclose(w_c.grad, w_e.grad, atol=5e-2, rtol=5e-2)
     assert len(g_params_e) == len(g_params_c)
     for ge, gc_ in zip(g_params_e, g_params_c, strict=True):
         assert torch.isfinite(ge).all()

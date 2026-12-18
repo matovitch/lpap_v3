@@ -10,6 +10,7 @@ from typing import Any, Protocol
 import torch
 
 from lpap.geometry import PairGeometry
+from lpap.model import CHECKPOINT_FORMAT
 from lpap.resmlp import ResMLP
 from lpap.resolver import Resolver
 from lpap.surrogate import SoftLPAPSurrogate
@@ -37,7 +38,7 @@ class LoadedRun:
     log_path: Path | None
     device: torch.device
     weights_kind: str = "eval"
-    format_name: str = "reversible_v1"
+    format_name: str = CHECKPOINT_FORMAT
 
 
 class CheckpointLoader(Protocol):

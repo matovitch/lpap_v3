@@ -15,9 +15,9 @@ code and docs (bare "encoder", "decoder", and "autoencoder" are avoided).
 | Term | Meaning |
 | --- | --- |
 | **signal** `x` | raw input vector `ℝ^{B×N}` (`N = 1024`; images, embeddings, etc.) |
-| **energy** `e` | `N`-dim unconstrained latent produced by `energizer` and fed into LPAP (`ℝ^{B×N}`) |
+| **energy** `e` | `N`-dim unconstrained latent produced by `transform(x)` and fed into LPAP (`ℝ^{B×N}`) |
 | **decoded energy** `ê` | energy rebuilt from one pair's code via soft scatter (`ℝ^{B×N}`) |
-| **reconstructed signal** `x̂_C` | signal reconstructed by `restorer_C → renderer` (or `renderer` alone for lossless) |
+| **reconstructed signal** `x̂_C` | signal reconstructed by `transform.inverse(restorer_C(ê))` (lossless `T⁻¹(T(x)) == x` is exact) |
 | **tokens** | `e[..., G] ∈ ℝ^{B×C×P}`, energy folded by the lane table `G` |
 | **code** | per bucket: signed amplitude `a_b` and displacement `d_b` (DIB) |
 | **pair** (`C`) | `(C, k_max, seed)`; one compression level (`c128_k16`, `c256_k24`, `c512_k32`, `lossless`) |
@@ -27,19 +27,20 @@ code and docs (bare "encoder", "decoder", and "autoencoder" are avoided).
 
 | Term | Meaning |
 | --- | --- |
-| **energizer** | Pre-Norm ResMLP (projected orthogonal init; blocks per `model.toml`, default 6): raw signal `x` → energy `e` (`1024 → 1024`, layout-agnostic) |
-| **renderer** | shared Pre-Norm ResMLP (matched orthogonal inverse init; blocks per `model.toml`, default 4): restored energy → signal `x̂` (`1024 → 1024`, layout-agnostic) |
+| **transform** (`ReversibleTransform`) | `input_offset` (`0.5`) centering + additive coupling blocks + Cayley orthogonal mix (`1024 ↔ 1024`, layout-agnostic, exact inverse `T⁻¹(T(x)) == x`) |
 | **LPAP** | exact Robin Hood compression operator per pair, no params (`lpap_triton` / `lpap_tokens_torch`) |
 | **surrogate** (`SoftLPAPSurrogate`) | per lossy pair SoftLPAP with learnable positive `tau` (`k_max` soft displacement rolls in fp32 + shared `grad_scale`): tokens → local-class log-probs; `forward_split` isolates STE (`tokens` only) from hard-LPAP CE (`log_tau` only) |
 | **frontend** | per lossy pair, no params: exact LPAP forward + SoftLPAPSurrogate backward STE → `(a, w)` |
-| **resolver** | per lossy pair Reverse-Cascade Bayesian probe inference (eviction-ceiling prior + bucket Transformer per `model.toml`, default `4L/128d` + `PerLaneProbeHead` + Slack-0 Sinkhorn): code `(a, w)` → probe log-probs |
-| **restorer** | per lossy pair tapered Pre-Norm ResMLP (blocks per `model.toml`, default `3/2/1`, identity skip): scattered decoded energy `ê` → restored energy before shared `renderer` |
+| **CoordGraph** | learned `N`-coordinate signed/unsigned correlation graph (`adj_u`, `adj_s`, `coord_emb`), optionally shared across all lossy tiers (`share_graph = true`) |
+| **resolver** (`Resolver`) | per lossy pair Sudoku-Hybrid probe inference (`mp_before` CoordMP → `layer_count` Self-Masked Transformer blocks → `mp_after` CoordMP + Slack-0 Sinkhorn) using strictly detached rank+sign+DIB features (`∂ℓ/∂a = 0`) and exact Robin Hood eviction-window quiet evidence |
+| **restorer** | per lossy pair tapered Pre-Norm ResMLP (blocks per `model.toml`, default `3/2/1`, identity skip): scattered decoded energy `ê` → restored energy before `transform.inverse` |
 
 ### Deprecated / archived terms (historical reference only)
 
 | Term | Why archived | Where |
 | --- | --- | --- |
-| **Phase 1 / 2 / 3a / 3b**, **PCA ladder**, **LifterStack** | Superseded by single-stage scratch training (`lpap.train`) with `SoftLPAPSurrogate` + matched orthogonal init | branch `archive/phased-pipeline` |
+| **energizer / renderer** (`resmlp_v1`), **bottleneck** (`topk`, `matryoshka`), **`reversible_v1` Gaussian-prior Resolver** | Replaced by `reversible_v2`: `ReversibleTransform` + uniform LPAP + amplitude-invariant Sudoku-Hybrid `Resolver` | branch `main` |
+| **Phase 1 / 2 / 3a / 3b**, **PCA ladder**, **LifterStack** | Superseded by single-stage scratch training (`lpap.train`) with `SoftLPAPSurrogate` | branch `archive/phased-pipeline` |
 | **flow** `v_θ` | 4-step 1D-Hilbert ODE velocity field replaced by 1-pass layout-agnostic ResMLPs | `lpap_v2` |
 
 ---
@@ -47,7 +48,8 @@ code and docs (bare "encoder", "decoder", and "autoencoder" are avoided).
 ## §1. Problem, Notation, and Exact LPAP Invariants
 
 A signal `x ∈ ℝ^N` (`N = 1024`) is mapped to an unconstrained energy vector
-`e ∈ ℝ^N` by the layout-agnostic `energizer`. Each lossy compression **pair**
+`e ∈ ℝ^N` by the layout-agnostic `ReversibleTransform` (`transform`). Each lossy
+compression **pair**
 `(C, k_max, seed)` divides the `N` coordinates into `C` buckets of `P = N / C`
 probes via a fixed permutation `π`:
 
@@ -68,13 +70,14 @@ probes via a fixed permutation `π`:
   3. Emitted non-zero amplitudes plus remaining values form an exact multiset partition of `e`.
   4. `0 <= d*_b < k_max` and `c*_b == d*_b · P + p*_b`.
   5. For the lossless pair `(C = N, k_max = 1)`, LPAP is the identity (`a = e`).
-- **Precision invariant:** `energizer` always runs in **fp32 outside autocast**, and
-  `exact_code`, `SoftLPAPSurrogate`, `frontend`, and `decoded_energy` always
-  operate in **fp32**. This guarantees bit-consistent energies and discrete LPAP
+- **Precision invariant:** `transform` (forward and inverse) always runs in
+  **fp32 outside autocast**, and `exact_code`, `SoftLPAPSurrogate`, `frontend`,
+  and `decoded_energy` always operate in **fp32**. This guarantees bit-consistent
+  energies, exact lossless round-trips `T⁻¹(T(x)) == x`, and discrete LPAP
   bucket selections between CUDA training, validation, and fp32 inference (no
   bf16 rounding flips in LPAP argmax). The learned backend modules (`resolver`,
-  `restorer`, `renderer`) run under CUDA `bf16` autocast (with fp32 residual
-  accumulation inside `ResMLP`).
+  `restorer`) run under CUDA `bf16` autocast (with fp32 residual accumulation
+  inside `ResMLP`).
 
 ---
 
@@ -93,26 +96,30 @@ while keeping the **forward** pass strictly exact:
   unrolling `k_max` soft displacement rolls in fp32. LPAP STE into the energizer
   freezes `tau`; hard-LPAP class CE on detached tokens updates only `tau`.
   `grad_scale` (default `0.2`) scales STE grads into tokens only.
-- **Resolver (`Resolver`):** Reverse-Cascade Bayesian probe inference mapping
-  transmitted code `(a, w)` to fp32 probe log-probabilities `ℓ_p ∈ ℝ^{B×C×P}`
-  derived strictly from `(a, w)`. Combines:
-  1. a learnable per-coordinate Gaussian marginal + exact LPAP eviction-ceiling
-     prior `s_keep - λ·log P(|e| <= M_l)` (where `M_l = min_{j ∈ W(l)} |a_j|`),
-  2. a compact bucket Transformer (configured via `model.toml`, default `4L/128d`)
-     over raw & RMS-normalized amplitudes, source-lane / DIB / bucket embeddings,
-     and detached window/lane & Bayes features (so `resolver_through` keeps clean
-     input gradients into `e` while `res_ce` trains the feature projections
-     normally),
-  3. a per-lane batched-GEMM `PerLaneProbeHead` adding contextual residuals, and
-  4. differentiable Slack-0 Partial-Matching Sinkhorn enforcing per-lane mutual
-     exclusion while accounting for evicted probes.
+- **Resolver (`Resolver`):** Sudoku-Hybrid probe inference mapping transmitted
+  code `(a, w)` to fp32 probe log-probabilities `ℓ_p ∈ ℝ^{B×C×P}` with strict
+  amplitude invariance (`∂ℓ_p/∂a = 0`, all amplitude features detached and reduced
+  to within-sample quantile rank + sign). Combines:
+  1. a per-coordinate prior + rank-gated bias and per-probe `u/s` features from
+     `CoordGraph` (`adj_u`, `adj_s`, `coord_emb`, shared across tiers when
+     `share_graph = true`),
+  2. `mp_before` Coordinate Message-Passing rounds over `CoordGraph` (carrying
+     both kept-coordinate evidence and exact Robin Hood eviction-window quiet
+     evidence `q_i = min_{b ∈ W(l)} u_b`, with EMA-centered unsigned activity),
+  3. `layer_count` Self-Masked Transformer blocks (`SelfMaskedTransformerBlock`,
+     diagonal self-mask so bucket `b` reads context strictly from `b' ≠ b`),
+     bridged by mid-stage Slack-0 Sinkhorn when `sinkhorn_mid_iters > 0`,
+  4. `mp_after` Coordinate Message-Passing refinement rounds, and
+  5. final differentiable Slack-0 Partial-Matching Sinkhorn enforcing per-lane
+     mutual exclusion while accounting for evicted probes.
 - When computing a training step, `SoftLPAPSurrogate.forward_split(T)` runs a
   **single** unrolled fp32 forward pass returning `(ℓ_s_ste, ℓ_s_tau)` with
   exact gradient isolation (`ℓ_s_ste` routes gradients exclusively into `T`
   scaled by `grad_scale`; `ℓ_s_tau` routes gradients exclusively into `log_tau`
   unscaled), and `resolver` is evaluated via `torch.func.functional_call` with
   **detached parameters** (`resolver_through`): gradients flow *through*
-  `resolver` into `e` (via `T`), never *into* its weights.
+  `resolver` into `e` (via `w` only, since `∂ℓ_p/∂a = 0`), never *into* its
+  weights.
 
 ### §2.2 Frontend straight-through (`frontend`)
 
@@ -149,10 +156,7 @@ is plain autograd through `a`, `w`, and `ℓ_p`.
 `resolver` weights train **exclusively** on unweighted (L0) cross-entropy
 evaluated on **detached** inputs:
 
-- `probe_ce(resolver(a.detach(), w.detach()), code)` updates `resolver` only.
-
-When `enc_res_ce_weight > 0`, an additional `enc_res_ce_weight · probe_ce(resolver_through(resolver, inputs), code)`
-term routes gentle resolver-readability feedback into `energizer` without touching `resolver` parameters.
+- `probe_ce(resolver(a.detach(), w.detach()), code)` updates `resolver` (and shared `CoordGraph`) only.
 
 `SoftLPAPSurrogate` has one learnable positive scalar `tau` per lossy pair
 (`log_tau` parameter). Training uses `surrogate.forward_split(tokens)` to run a
@@ -162,18 +166,16 @@ single SoftLPAP forward pass while keeping gradients strictly isolated:
 - `frontend(..., s_logits_ste)` updates `tokens` only (scaled by `grad_scale`; `log_tau` receives zero reconstruction gradient).
 
 AdamW applies `weight_decay` only to multi-dimensional weight matrices and
-embeddings; scalars, 1-D norms/biases, 2-D `probe_head.bias`, and Gaussian
-prior parameters (`mu0`, `log_sig0`, `log_tau`, `evict_scale`, `log_temp`)
-use zero weight decay.
+embeddings (excluding scalars, 1-D norms/biases, and `log_tau`), with per-group
+learning rates configured in `train.toml` `[lr]` (`transform`, `restorer`,
+`surr`, `res`).
 
-The joint training objective `total = rec_mean + res_ce_total + surr_ce` (+ optional
-`enc_res_ce_weight · enc_res_ce`) sums these graph-isolated terms without extra
-loss weights, with per-term aggregations:
+The joint training objective `total = rec_mean + res_ce_total + surr_ce` sums
+these graph-isolated terms without extra loss weights or regularizers:
 
-- `rec_mean`: mean MSE over all pairs (all lossy tiers plus lossless).
+- `rec_mean`: mean MSE over all lossy tiers (lossless is exact by construction and logged on validation as `rec/lossless`).
 - `res_ce_total`: sum of `probe_ce` over lossy tiers.
 - `surr_ce`: mean of `soft_lpap_ce` over lossy tiers.
-- `enc_res_ce` (when `enc_res_ce_weight > 0`): mean of `probe_ce(resolver_through(...))` over lossy tiers.
 
 ---
 

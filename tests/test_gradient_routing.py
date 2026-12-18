@@ -1,30 +1,37 @@
-"""Tests for end-to-end gradient routing, per-group clipping, and enc_res_ce_weight."""
+"""Tests for end-to-end gradient routing, per-group clipping, and surrogate isolation."""
 
 from __future__ import annotations
-
-import copy
 
 import pytest
 import torch
 
 from lpap.data import ImageSet
 from lpap.geometry import PairSpec
-from lpap.losses import signal_mse
+from lpap.losses import probe_ce, signal_mse
 from lpap.resolver import ResolverConfig
-from lpap.runtime.config import ConfigError, ModelConfig, load
+from lpap.runtime.config import ModelConfig
 from lpap.runtime.run import RunConfig
 from lpap.surrogate import SurrogateConfig
-from lpap.train import GradClipConfig, LPAPTask, TrainConfig, clip_param_groups, lossy_tier_forward
+from lpap.train import GradClipConfig, LPAPTask, LRConfig, TrainConfig, clip_param_groups, lossy_tier_forward
 
 
-def _tiny_model() -> ModelConfig:
+def _tiny_model(*, share_graph: bool = True) -> ModelConfig:
     return ModelConfig(
         value_count=64,
+        input_offset=0.5,
         transform_blocks=2,
         restorer_blocks=(1, 1, 1),
         resmlp_d_ff=128,
         surrogate=SurrogateConfig(),
-        resolver=ResolverConfig(hidden_dim=16, layer_count=1, head_count=2),
+        resolver=ResolverConfig(
+            hidden_dim=16,
+            layer_count=1,
+            head_count=2,
+            mp_before=1,
+            mp_after=1,
+            mp_hidden_dim=8,
+            share_graph=share_graph,
+        ),
         pairs=(
             PairSpec("c8_k4", bucket_count=8, k_max=4, permutation_seed=11),
             PairSpec("c16_k4", bucket_count=16, k_max=4, permutation_seed=22),
@@ -52,6 +59,25 @@ def _tiny_run() -> RunConfig:
     )
 
 
+def _tiny_cfg() -> TrainConfig:
+    return TrainConfig(
+        batch_size=8,
+        lr=LRConfig.uniform(1e-3),
+        warmup_steps=0,
+        min_lr_ratio=0.1,
+        schedule="constant",
+        ema_decay=0.0,
+        weight_decay=0.0,
+        beta2=0.95,
+        grad_clip=GradClipConfig.uniform(0.0),
+        validation_batches=1,
+        seed=0,
+        compile=False,
+        gallery_samples=4,
+        run=_tiny_run(),
+    )
+
+
 def _has_nonzero_grad(module: torch.nn.Module) -> bool:
     return any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in module.parameters())
 
@@ -60,98 +86,63 @@ def _has_zero_or_no_grad(module: torch.nn.Module) -> bool:
     return all(p.grad is None or p.grad.abs().sum().item() == 0 for p in module.parameters())
 
 
-def test_gradient_routing_and_enc_res_ce() -> None:
+def test_gradient_routing_isolates_rec_res_and_surr() -> None:
     torch.manual_seed(1)
-    model = _tiny_model()
+    model = _tiny_model(share_graph=True)
     dataset = _tiny_dataset()
     signals = dataset.sample_train(8, torch.Generator().manual_seed(2))
+    task = LPAPTask(model, _tiny_cfg(), dataset, device=torch.device("cpu"))
+    shared_graph = task.modules.shared_graph
+    assert shared_graph is not None
 
-    cfg_base = TrainConfig(
-        batch_size=8,
-        learning_rate=1e-3,
-        warmup_steps=0,
-        min_lr_ratio=0.1,
-        schedule="constant",
-        ema_decay=0.0,
-        weight_decay=0.0,
-        beta2=0.95,
-        grad_clip=GradClipConfig.uniform(0.0),
-        enc_res_ce_weight=0.0,
-        validation_batches=1,
-        seed=0,
-        compile=False,
-        gallery_samples=4,
-        run=_tiny_run(),
-    )
-    task_base = LPAPTask(model, cfg_base, dataset, device=torch.device("cpu"))
-    assert list(task_base.surrogates.parameters())  # learnable τ
-
-    task_enc = LPAPTask(
-        model,
-        TrainConfig(**{**cfg_base.__dict__, "enc_res_ce_weight": 0.01}),
-        dataset,
-        init_weights=copy.deepcopy(task_base.weights()),
-        device=torch.device("cpu"),
-    )
-
-    # 1. L_rec alone must not leak any gradient into resolvers or SoftLPAP τ.
-    mixes = task_base.transform.materialize_mixes()
-    energy = task_base.transform(signals, mixes=mixes)
-    spec = task_base.lossy_specs[0]
+    # 1. L_rec alone must not leak any gradient into resolvers, shared_graph, or SoftLPAP τ.
+    mixes = task.transform.materialize_mixes()
+    energy = task.transform(signals, mixes=mixes)
+    spec = task.lossy_specs[0]
     out = lossy_tier_forward(
         energy,
-        task_base.geometries[spec.name],
-        surrogate=task_base.surrogates[spec.name],
-        resolver=task_base.resolvers[spec.name],
-        run_resolver=task_base.resolvers[spec.name],
-        run_restorer=task_base.restorers[spec.name],
-        run_inverse=lambda e: task_base.transform.inverse(e, mixes=mixes),
+        task.geometries[spec.name],
+        surrogate=task.surrogates[spec.name],
+        resolver=task.resolvers[spec.name],
+        run_resolver=task.resolvers[spec.name],
+        run_restorer=task.restorers[spec.name],
+        run_inverse=lambda e: task.transform.inverse(e, mixes=mixes),
     )
     signal_mse(out.recon, signals).backward()
-    assert _has_nonzero_grad(task_base.transform)
-    assert _has_nonzero_grad(task_base.restorers)
-    assert _has_zero_or_no_grad(task_base.resolvers)
-    assert _has_zero_or_no_grad(task_base.surrogates)
+    assert _has_nonzero_grad(task.transform)
+    assert _has_nonzero_grad(task.restorers)
+    assert _has_zero_or_no_grad(task.resolvers)
+    assert _has_zero_or_no_grad(shared_graph)
+    assert _has_zero_or_no_grad(task.surrogates)
 
-    # 2. Joint total trains all families; enc_res_ce_weight > 0 changes only transform grads.
-    task_base.optimizer.zero_grad(set_to_none=True)
-    loss_base, m_base = task_base.compute_batch_loss(signals)
-    loss_base.backward()
-    assert "loss/enc_res_ce" not in m_base
-    assert "loss/surr_ce" in m_base
-    for mod in (
-        task_base.transform,
-        task_base.surrogates,
-        task_base.resolvers,
-        task_base.restorers,
-    ):
+    # 2. res_ce alone trains only resolvers + shared_graph (not transform, restorers, or surrogates).
+    task.optimizer.zero_grad(set_to_none=True)
+    energy = task.transform(signals, mixes=mixes)
+    out = lossy_tier_forward(
+        energy,
+        task.geometries[spec.name],
+        surrogate=task.surrogates[spec.name],
+        resolver=task.resolvers[spec.name],
+        run_resolver=task.resolvers[spec.name],
+        run_restorer=task.restorers[spec.name],
+        run_inverse=lambda e: task.transform.inverse(e, mixes=mixes),
+    )
+    probe_ce(out.res_logits_det, out.code).backward()
+    assert _has_nonzero_grad(task.resolvers)
+    assert _has_nonzero_grad(shared_graph)
+    assert _has_zero_or_no_grad(task.transform)
+    assert _has_zero_or_no_grad(task.restorers)
+    assert _has_zero_or_no_grad(task.surrogates)
+
+    # 3. Joint total trains every module family cleanly with finite gradients.
+    task.optimizer.zero_grad(set_to_none=True)
+    loss, metrics = task.compute_batch_loss(signals)
+    loss.backward()
+    assert "loss/surr_ce" in metrics
+    assert "loss/res_ce" in metrics
+    for mod in (task.transform, task.surrogates, task.resolvers, shared_graph, task.restorers):
         assert _has_nonzero_grad(mod)
         assert all(torch.isfinite(p.grad).all() for p in mod.parameters() if p.grad is not None)
-
-    loss_enc, m_enc = task_enc.compute_batch_loss(signals)
-    loss_enc.backward()
-    assert "loss/enc_res_ce" in m_enc
-    assert float(m_enc["loss/enc_res_ce_weighted"]) == pytest.approx(0.01 * float(m_enc["loss/enc_res_ce"]), rel=1e-5)
-    expected_share = float(m_enc["loss/enc_res_ce_weighted"]) / (
-        float(m_enc["loss/rec"]) + float(m_enc["loss/enc_res_ce_weighted"])
-    )
-    assert float(m_enc["loss/enc_res_ce_share"]) == pytest.approx(expected_share, rel=1e-5)
-
-    tx_diff = sum(
-        (p1.grad - p2.grad).abs().sum().item()
-        for p1, p2 in zip(task_base.transform.parameters(), task_enc.transform.parameters(), strict=True)
-        if p1.grad is not None and p2.grad is not None
-    )
-    assert tx_diff > 0.0
-
-    for mod_base, mod_enc in (
-        (task_base.surrogates, task_enc.surrogates),
-        (task_base.resolvers, task_enc.resolvers),
-        (task_base.restorers, task_enc.restorers),
-    ):
-        for p1, p2 in zip(mod_base.parameters(), mod_enc.parameters(), strict=True):
-            assert p1.grad is not None and p2.grad is not None
-            assert torch.allclose(p1.grad, p2.grad, atol=1e-6, rtol=1e-5)
 
 
 def test_per_group_grad_clip_isolates_groups() -> None:
@@ -180,36 +171,12 @@ def test_per_group_grad_clip_isolates_groups() -> None:
     assert float(metrics["grad_norm"]) == pytest.approx((0.1**2 + 0.15**2 + 0.5**2 + 10.0**2) ** 0.5)
 
 
-def test_enc_res_ce_weight_validation() -> None:
-    with pytest.raises(ConfigError, match="enc_res_ce_weight"):
-        load(TrainConfig, "train", overrides={"enc_res_ce_weight": -0.001})
-    with pytest.warns(UserWarning, match="enc_res_ce_weight"):
-        load(TrainConfig, "train", overrides={"enc_res_ce_weight": 0.05})
-
-
-def test_surr_ce_updates_tau_not_energizer() -> None:
+def test_surr_ce_updates_tau_not_transform() -> None:
     torch.manual_seed(5)
     model = _tiny_model()
     dataset = _tiny_dataset()
     signals = dataset.sample_train(8, torch.Generator().manual_seed(6))
-    cfg = TrainConfig(
-        batch_size=8,
-        learning_rate=1e-3,
-        warmup_steps=0,
-        min_lr_ratio=0.1,
-        schedule="constant",
-        ema_decay=0.0,
-        weight_decay=0.0,
-        beta2=0.95,
-        grad_clip=GradClipConfig.uniform(0.0),
-        enc_res_ce_weight=0.0,
-        validation_batches=1,
-        seed=0,
-        compile=False,
-        gallery_samples=4,
-        run=_tiny_run(),
-    )
-    task = LPAPTask(model, cfg, dataset, device=torch.device("cpu"))
+    task = LPAPTask(model, _tiny_cfg(), dataset, device=torch.device("cpu"))
     mixes = task.transform.materialize_mixes()
     energy = task.transform(signals, mixes=mixes)
     spec = task.lossy_specs[0]

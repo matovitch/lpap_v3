@@ -171,8 +171,8 @@ def plot_training_curves(
     # 4. Train losses & grad norms.
     for key, lbl, color in [
         ("loss/res_ce", "res_ce", "#2563eb"),
-        ("loss/enc_res_ce", "enc_res_ce", "#7c3aed"),
-        ("grad_norm/rec", "grad_norm/rec", "#059669"),
+        ("loss/surr_ce", "surr_ce", "#7c3aed"),
+        ("grad_norm/transform", "grad_norm/transform", "#059669"),
         ("grad_norm/res", "grad_norm/res", "#d97706"),
     ]:
         s = log_data.get("train", key)

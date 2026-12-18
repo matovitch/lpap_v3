@@ -3,19 +3,14 @@
 from __future__ import annotations
 
 from lpap.inspector.loaders.base import CheckpointLoader, IncompatibleCheckpointError, LoadedRun
-from lpap.inspector.loaders.resmlp_v1 import ResMLPv1Loader
-from lpap.inspector.loaders.reversible_v1 import ReversibleV1Loader
+from lpap.inspector.loaders.reversible_v2 import ReversibleV2Loader
 
-LOADERS: tuple[CheckpointLoader, ...] = (
-    ReversibleV1Loader(),
-    ResMLPv1Loader(),
-)
+LOADERS: tuple[CheckpointLoader, ...] = (ReversibleV2Loader(),)
 
 __all__ = [
     "LOADERS",
     "CheckpointLoader",
     "IncompatibleCheckpointError",
     "LoadedRun",
-    "ResMLPv1Loader",
-    "ReversibleV1Loader",
+    "ReversibleV2Loader",
 ]

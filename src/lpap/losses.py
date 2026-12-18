@@ -40,6 +40,24 @@ def normalized_entropy(counts: Float[torch.Tensor, " n"]) -> torch.Tensor:
     return -(share * share.clamp_min(WEIGHT_EPS).log()).sum() / math.log(share.numel())
 
 
+def kept_energy_share(amplitudes: torch.Tensor, energy: torch.Tensor) -> torch.Tensor:
+    """Mean fraction of total L2 energy retained by ``amplitudes``."""
+    kept = amplitudes.detach().float().square().sum(dim=-1)
+    total = energy.detach().float().square().sum(dim=-1).clamp_min(WEIGHT_EPS)
+    return (kept / total).mean()
+
+
+def support_entropy(code: ExactCode, value_count: int) -> torch.Tensor:
+    counts = torch.bincount(code.sources.detach().flatten(), minlength=value_count)
+    return normalized_entropy(counts)
+
+
+def energy_eff_dim(energy: Float[torch.Tensor, "batch n"]) -> torch.Tensor:
+    """Coordinate-variance participation ratio ``(Σ var_i)^2 / Σ var_i^2`` (collapse canary)."""
+    var = energy.detach().float().var(dim=0, unbiased=False)
+    return var.sum().square() / var.square().sum().clamp_min(WEIGHT_EPS)
+
+
 def dib_entropy_bits(code: ExactCode, k_max: int) -> torch.Tensor:
     """Empirical Shannon entropy ``H(dib)`` in bits over the batch (``0 .. log2(k_max)``)."""
     counts = torch.bincount(code.dibs.detach().flatten(), minlength=k_max).float()

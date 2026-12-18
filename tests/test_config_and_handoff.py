@@ -1,4 +1,4 @@
-"""Config invariants, checkpoint↔ModelConfig consistency, EMA, and continuation tests."""
+"""Config invariants, checkpoint↔ModelConfig consistency, grouped LRs, EMA, and continuation tests."""
 
 from __future__ import annotations
 
@@ -16,16 +16,17 @@ from lpap.resolver import ResolverConfig
 from lpap.runtime import checkpoint
 from lpap.runtime.config import ConfigError, ModelConfig, load, to_dict
 from lpap.runtime.hub import ArtifactStore
-from lpap.runtime.optim import learning_rate
+from lpap.runtime.optim import lr_scale
 from lpap.runtime.run import RunConfig, load_freshest_checkpoint
 from lpap.runtime.run import run as run_loop
 from lpap.surrogate import SurrogateConfig
-from lpap.train import GradClipConfig, LPAPTask, TrainConfig, train, verify_model_match
+from lpap.train import GradClipConfig, LPAPTask, LRConfig, TrainConfig, train, verify_model_match
 
 
-def _base_model(*, d_ff: int = 128) -> ModelConfig:
+def _base_model(*, d_ff: int = 128, share_graph: bool = True) -> ModelConfig:
     return ModelConfig(
         value_count=64,
+        input_offset=0.5,
         pairs=(
             PairSpec("c8_k4", 8, 4, 11),
             PairSpec("c16_k4", 16, 4, 22),
@@ -35,13 +36,22 @@ def _base_model(*, d_ff: int = 128) -> ModelConfig:
         restorer_blocks=(1, 1),
         resmlp_d_ff=d_ff,
         surrogate=SurrogateConfig(),
-        resolver=ResolverConfig(hidden_dim=16, layer_count=1, head_count=2),
+        resolver=ResolverConfig(
+            hidden_dim=16,
+            layer_count=1,
+            head_count=2,
+            mp_before=1,
+            mp_after=1,
+            mp_hidden_dim=8,
+            share_graph=share_graph,
+        ),
     )
 
 
 def test_model_config_rejects_bad_pair_order_and_restorer_count() -> None:
     common = dict(
         value_count=64,
+        input_offset=0.5,
         transform_blocks=1,
         resmlp_d_ff=128,
         surrogate=SurrogateConfig(),
@@ -104,7 +114,7 @@ def test_continuation_loads_all_weights_and_checks_model(tmp_path: Path) -> None
 
     common_overrides = {
         "batch_size": 8,
-        "learning_rate": 1e-3,
+        "lr": {"transform": 1e-3, "restorer": 1e-3, "surr": 1e-3, "res": 1e-3},
         "warmup_steps": 1,
         "validation_batches": 1,
         "compile": False,
@@ -129,6 +139,7 @@ def test_continuation_loads_all_weights_and_checks_model(tmp_path: Path) -> None
         device=device,
     )
     saved = torch.load(tmp_path / "runs" / "run-s1" / "best.pt", map_location="cpu", weights_only=False)["weights"]
+    assert saved["format"] == "reversible_v2"
 
     cfg = load(TrainConfig, "train", common_overrides)
     cont = LPAPTask(model_a, cfg, ImageSet(raw, device), init_weights=saved, device=device)
@@ -158,41 +169,38 @@ def test_continuation_loads_all_weights_and_checks_model(tmp_path: Path) -> None
 
 
 def test_lr_schedules_and_config_validation() -> None:
-    def _cfg(schedule: str | None, *, lr: float = 1e-4, warmup: int = 10, steps: int = 110, min_ratio: float = 0.1):
+    def _cfg(schedule: str | None, *, warmup: int = 10, steps: int = 110, min_ratio: float = 0.1):
         return SimpleNamespace(
             schedule=schedule,
-            learning_rate=lr,
             warmup_steps=warmup,
             min_lr_ratio=min_ratio,
             run=SimpleNamespace(steps=steps),
         )
 
-    c_const = _cfg("constant", lr=4e-6, warmup=10, steps=50)
-    assert learning_rate(c_const, 0) == pytest.approx(4e-7)
-    assert learning_rate(c_const, 9) == pytest.approx(4e-6)
-    assert learning_rate(c_const, 10) == pytest.approx(4e-6)
-    assert learning_rate(c_const, 1000) == pytest.approx(4e-6)
+    c_const = _cfg("constant", warmup=10, steps=50)
+    assert lr_scale(c_const, 0) == pytest.approx(0.1)
+    assert lr_scale(c_const, 9) == pytest.approx(1.0)
+    assert lr_scale(c_const, 10) == pytest.approx(1.0)
+    assert lr_scale(c_const, 1000) == pytest.approx(1.0)
 
-    c_lin = _cfg("linear", lr=4e-6, warmup=0, steps=100, min_ratio=0.125)
-    assert learning_rate(c_lin, 0) == pytest.approx(4e-6)
-    assert learning_rate(c_lin, 50) == pytest.approx(4e-6 * (1.0 + 0.125) / 2.0)
-    assert learning_rate(c_lin, 100) == pytest.approx(5e-7)
-    assert learning_rate(c_lin, 200) == pytest.approx(5e-7)
+    c_lin = _cfg("linear", warmup=0, steps=100, min_ratio=0.125)
+    assert lr_scale(c_lin, 0) == pytest.approx(1.0)
+    assert lr_scale(c_lin, 50) == pytest.approx((1.0 + 0.125) / 2.0)
+    assert lr_scale(c_lin, 100) == pytest.approx(0.125)
+    assert lr_scale(c_lin, 200) == pytest.approx(0.125)
 
-    c_cos = _cfg("cosine", lr=1e-5, warmup=10, steps=110, min_ratio=0.1)
-    assert learning_rate(c_cos, 60) == pytest.approx(1e-5 * 0.55)
-    assert learning_rate(c_cos, 110) == pytest.approx(1e-6)
+    c_cos = _cfg("cosine", warmup=10, steps=110, min_ratio=0.1)
+    assert lr_scale(c_cos, 60) == pytest.approx(0.55)
+    assert lr_scale(c_cos, 110) == pytest.approx(0.1)
 
     with pytest.raises(ValueError, match="unknown LR schedule"):
-        learning_rate(_cfg("bogus"), 0)
+        lr_scale(_cfg("bogus"), 0)
     with pytest.raises(ConfigError, match="schedule"):
         load(TrainConfig, "train", {"schedule": "bogus"})
     with pytest.raises(ConfigError, match="ema_decay"):
         load(TrainConfig, "train", {"ema_decay": 1.0})
     with pytest.raises(ConfigError, match="ema_decay"):
         load(TrainConfig, "train", {"ema_decay": -0.1})
-    with pytest.raises(ConfigError, match="ce_weight_power"):
-        load(TrainConfig, "train", {"ce_weight_power": 1.0})
 
 
 def test_ema_and_load_optimizer_branch(tmp_path: Path) -> None:
@@ -204,7 +212,7 @@ def test_ema_and_load_optimizer_branch(tmp_path: Path) -> None:
 
     stable_overrides = {
         "batch_size": 8,
-        "learning_rate": 1e-3,
+        "lr": {"transform": 3e-4, "restorer": 1e-3, "surr": 1e-3, "res": 3e-3},
         "warmup_steps": 1,
         "schedule": "constant",
         "ema_decay": 0.5,
@@ -232,6 +240,9 @@ def test_ema_and_load_optimizer_branch(tmp_path: Path) -> None:
         device=device,
     )
     assert "raw/rec/mean" in res_stable.last_validation
+    assert "ora_rec/mean" in res_stable.last_validation
+    assert "gap/mean" in res_stable.last_validation
+    assert "energy_eff_dim" in res_stable.last_validation
 
     best_ckpt = torch.load(tmp_path / "runs" / "run-stable" / "best.pt", map_location="cpu", weights_only=False)
     last_ckpt = torch.load(tmp_path / "runs" / "run-stable" / "last.pt", map_location="cpu", weights_only=False)
@@ -257,7 +268,7 @@ def test_ema_and_load_optimizer_branch(tmp_path: Path) -> None:
 
     cool_overrides = {
         **stable_overrides,
-        "learning_rate": 5e-4,
+        "lr": {"transform": 1.5e-4, "restorer": 5e-4, "surr": 5e-4, "res": 1.5e-3},
         "warmup_steps": 0,
         "schedule": "linear",
         "weight_decay": 0.02,
@@ -273,10 +284,11 @@ def test_ema_and_load_optimizer_branch(tmp_path: Path) -> None:
         init_ema=ema_w,
         device=device,
     )
-    assert cool_task.optimizer.param_groups[0]["weight_decay"] == pytest.approx(0.02)
-    assert cool_task.optimizer.param_groups[1]["weight_decay"] == pytest.approx(0.0)
-    assert cool_task.optimizer.param_groups[0]["lr"] == pytest.approx(5e-4)
-    assert cool_task.optimizer.param_groups[1]["lr"] == pytest.approx(5e-4)
+    by_name = {(g["group"], g["decay"]): g for g in cool_task.optimizer.param_groups}
+    assert by_name[("transform", True)]["weight_decay"] == pytest.approx(0.02)
+    assert by_name[("transform", False)]["weight_decay"] == pytest.approx(0.0)
+    assert by_name[("transform", True)]["lr"] == pytest.approx(1.5e-4)
+    assert by_name[("res", True)]["lr"] == pytest.approx(1.5e-3)
     first_param = cool_task.all_params[0]
     assert cool_task.optimizer.state[first_param]["step"] == 4
     assert torch.equal(cool_task.weights()["transform"][key], ema_w["transform"][key])
@@ -346,7 +358,10 @@ def test_run_and_train_config_numeric_validation() -> None:
 
     for override, match in [
         ({"batch_size": 0}, "batch_size"),
-        ({"learning_rate": 0.0}, "learning_rate"),
+        ({"lr.transform": 0.0}, "lr.transform"),
+        ({"lr.restorer": -1e-4}, "lr.restorer"),
+        ({"lr.surr": 0.0}, "lr.surr"),
+        ({"lr.res": 0.0}, "lr.res"),
         ({"warmup_steps": -1}, "warmup_steps"),
         ({"min_lr_ratio": 1.5}, "min_lr_ratio"),
         ({"min_lr_ratio": -0.1}, "min_lr_ratio"),
@@ -364,9 +379,16 @@ def test_run_and_train_config_numeric_validation() -> None:
             load(TrainConfig, "train", override)
 
     default_train = load(TrainConfig, "train")
-    assert 0.0 < default_train.learning_rate <= 1e-4
+    assert default_train.lr == LRConfig(transform=3e-5, restorer=1e-4, surr=1e-4, res=3e-4)
     assert default_train.beta2 == pytest.approx(0.95)
     assert default_train.grad_clip == GradClipConfig(transform=0.05, restorer=0.2, surr=0.2, res=0.2)
+
+    default_model = load(ModelConfig, "model")
+    assert default_model.input_offset == pytest.approx(0.5)
+    assert default_model.resolver.share_graph is True
+    assert default_model.resolver.mp_before == 1
+    assert default_model.resolver.layer_count == 2
+    assert default_model.resolver.mp_after == 2
 
 
 def test_scratch_init_is_reproducible_from_config_seed() -> None:
@@ -390,7 +412,7 @@ def test_scratch_init_is_reproducible_from_config_seed() -> None:
     )
 
 
-def test_verify_model_match_lane_hashes_and_legacy_compat() -> None:
+def test_verify_model_match_lane_hashes() -> None:
     device = torch.device("cpu")
     model = _base_model(d_ff=64)
     raw = torch.randint(0, 256, (48, 1, 8, 8), dtype=torch.uint8, generator=torch.Generator().manual_seed(9))
@@ -400,9 +422,6 @@ def test_verify_model_match_lane_hashes_and_legacy_compat() -> None:
     w = task.weights()
     assert "lane_hashes" in w
     verify_model_match(w, model, label="current")
-
-    legacy = {k: v for k, v in w.items() if k != "lane_hashes"}
-    verify_model_match(legacy, model, label="legacy")
 
     corrupted = {**w, "lane_hashes": {k: "0" * 64 for k in w["lane_hashes"]}}
     with pytest.raises(ConfigError, match="lane-table hash mismatch"):
@@ -444,7 +463,6 @@ def test_load_freshest_checkpoint_picks_higher_step(tmp_path: Path) -> None:
     store.fetch_remote_copy = fake_fetch_remote_copy  # type: ignore[method-assign]
     store.fetch = fake_fetch  # type: ignore[method-assign]
 
-    # Case 1: remote (step 200) is newer than stale local (step 50) -> picks remote.
     checkpoint.save({"step": 50, "tag": "local"}, store.local("demo", "last.pt"))
     checkpoint.save({"step": 200, "tag": "remote"}, remote_file)
     res = load_freshest_checkpoint(store, "demo", "last.pt")
@@ -454,7 +472,6 @@ def test_load_freshest_checkpoint_picks_higher_step(tmp_path: Path) -> None:
     assert payload["step"] == 200
     assert payload["tag"] == "remote"
 
-    # Case 2: local (step 300) is newer than older remote (step 200) -> keeps local.
     checkpoint.save({"step": 300, "tag": "local_new"}, store.local("demo", "last.pt"))
     res2 = load_freshest_checkpoint(store, "demo", "last.pt")
     assert res2 is not None
@@ -511,64 +528,48 @@ def test_periodic_upload_failure_warns_and_retries(tmp_path: Path) -> None:
 
     assert result.step == 4
     assert result.reason == "target"
-    # First periodic push failed (leaving best_dirty=True), second periodic push + final push succeeded.
     assert len(pushes) == 3
     assert "best.pt" in pushes[0][0]
     assert "best.pt" in pushes[1][0]
 
 
-def test_optimizer_decay_split_and_legacy_1group_migration() -> None:
-    from lpap.runtime.optim import make_optimizer
-
+def test_grouped_optimizer_decay_split_and_shared_graph_dedup() -> None:
     device = torch.device("cpu")
-    model = _base_model(d_ff=64)
+    model = _base_model(d_ff=64, share_graph=True)
     raw = torch.randint(0, 256, (48, 1, 8, 8), dtype=torch.uint8, generator=torch.Generator().manual_seed(9))
     cfg = load(TrainConfig, "train", {"batch_size": 8, "compile": False, "weight_decay": 0.01, "seed": 3})
     task = LPAPTask(model, cfg, ImageSet(raw, device), device=device)
 
-    assert len(task.optimizer.param_groups) == 2
-    decay_ids = {id(p) for p in task.optimizer.param_groups[0]["params"]}
-    no_decay_ids = {id(p) for p in task.optimizer.param_groups[1]["params"]}
-    assert task.optimizer.param_groups[0]["weight_decay"] == pytest.approx(0.01)
-    assert task.optimizer.param_groups[1]["weight_decay"] == pytest.approx(0.0)
-    assert decay_ids.isdisjoint(no_decay_ids)
-    assert decay_ids | no_decay_ids == {id(p) for p in task.all_params}
+    all_opt_ids: list[int] = []
+    decay_ids: set[int] = set()
+    no_decay_ids: set[int] = set()
+    for g in task.optimizer.param_groups:
+        ids = [id(p) for p in g["params"]]
+        all_opt_ids.extend(ids)
+        if g["weight_decay"] > 0.0:
+            decay_ids.update(ids)
+        else:
+            no_decay_ids.update(ids)
 
-    # Scalars, biases (including 2-D probe_head.bias), norms, and priors must have zero decay.
+    # Every unique parameter appears in the optimizer exactly once (shared_graph is deduplicated).
+    assert len(all_opt_ids) == len(set(all_opt_ids))
+    assert set(all_opt_ids) == {id(p) for p in task.all_params}
+    assert decay_ids.isdisjoint(no_decay_ids)
+
+    # Per-group base LRs match TrainConfig.lr.
+    by_name = {(g["group"], g["decay"]): g for g in task.optimizer.param_groups}
+    assert by_name[("transform", True)]["base_lr"] == pytest.approx(cfg.lr.transform)
+    assert by_name[("restorer", True)]["base_lr"] == pytest.approx(cfg.lr.restorer)
+    assert by_name[("surr", False)]["base_lr"] == pytest.approx(cfg.lr.surr)
+    assert by_name[("res", True)]["base_lr"] == pytest.approx(cfg.lr.res)
+
+    # Check decay vs no-decay placement.
     for surr in task.surrogates.values():
         assert id(surr.log_tau) in no_decay_ids
-    for res in task.resolvers.values():
-        assert id(res.mu0) in no_decay_ids
-        assert id(res.log_sig0) in no_decay_ids
-        assert id(res.evict_scale) in no_decay_ids
-        assert id(res.log_temp) in no_decay_ids
-        assert id(res.probe_head.bias) in no_decay_ids
-        assert id(res.probe_head.weight) in decay_ids
+    assert task.modules.shared_graph is not None
+    assert id(task.modules.shared_graph.adj_u) in decay_ids
+    assert id(task.modules.shared_graph.adj_s) in decay_ids
+    assert id(task.modules.shared_graph.coord_emb.weight) in decay_ids
     assert task.transform.in_mix.skew_param is not None
     assert id(task.transform.in_mix.skew_param) in decay_ids
     assert id(task.transform.bias) in no_decay_ids
-
-    # Simulate loading a legacy 1-group AdamW state dict into a fresh 2-group task.
-    legacy_opt = make_optimizer(task.all_params, lr=cfg.learning_rate, weight_decay=cfg.weight_decay)
-    loss, _ = task.compute_batch_loss(task.dataset.batch(task.dataset.train[:8]))
-    loss.backward()
-    legacy_opt.step()
-    legacy_state = legacy_opt.state_dict()
-    assert len(legacy_state["param_groups"]) == 1
-
-    # Capture per-parameter exp_avg from the legacy optimizer for verification.
-    expected_exp_avg = {id(p): legacy_opt.state[p]["exp_avg"].clone() for p in task.all_params}
-    migrated = LPAPTask(
-        model,
-        cfg,
-        task.dataset,
-        init_weights=task.weights(),
-        init_optimizer=legacy_state,
-        device=device,
-    )
-    assert len(migrated.optimizer.param_groups) == 2
-    assert migrated.optimizer.param_groups[0]["weight_decay"] == pytest.approx(0.01)
-    assert migrated.optimizer.param_groups[1]["weight_decay"] == pytest.approx(0.0)
-    for orig_p, new_p in zip(task.all_params, migrated.all_params, strict=True):
-        assert migrated.optimizer.state[new_p]["step"] == 1
-        assert torch.equal(migrated.optimizer.state[new_p]["exp_avg"], expected_exp_avg[id(orig_p)])

@@ -32,14 +32,16 @@ def test_orthogonal_mix_is_exact_orthogonal_at_init_and_after_perturbation() -> 
 def test_reversible_transform_exact_inverse_nonlinear_and_volume_preserving() -> None:
     torch.manual_seed(7)
     d = 16
-    tx = ReversibleTransform(d, block_count=3, d_ff=32)
-    x = torch.randn(6, d)
+    tx = ReversibleTransform(d, block_count=3, d_ff=32, input_offset=0.5)
+    x = torch.rand(6, d)  # [0, 1] image-like signals
 
-    # Step 0: orthogonal delocalization + exact identity round-trip.
+    # Step 0: centered orthogonal delocalization + exact identity round-trip.
     e0 = tx(x)
-    assert torch.allclose(e0.norm(dim=-1), x.norm(dim=-1), atol=1e-5)
+    assert torch.allclose(e0.norm(dim=-1), (x - 0.5).norm(dim=-1), atol=1e-5)
     assert not torch.allclose(e0, x, atol=1e-2)
     assert torch.allclose(tx.inverse(e0), x, atol=1e-5)
+    # Uniform 0.5 image maps to exact 0 energy at step 0 (eliminates DC bias).
+    assert torch.allclose(tx(torch.full((2, d), 0.5)), torch.zeros(2, d), atol=1e-6)
 
     # Perturb every learnable weight (coupling MLPs, orthogonal mixes, bias).
     with torch.no_grad():
