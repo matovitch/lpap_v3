@@ -13,12 +13,15 @@ lpap did not pan out, but it showed how strong the top-k autoencoder approach is
 
 ## Model
 
-- An encoder maps each tile `x_t` to two d-dimensional vectors: a proration vector `w_t ∈ [0,1]^d` and an update vector `u_t`.
+- An update function maps the current tile `x_t`, its Hilbert position `t` and the previous state `s_{t−1}` to two d-dimensional vectors: a proration vector `w_t ∈ [0,1]^d` (sigmoid) and an update vector `u_t`.
 - The recurrent state `s_t ∈ R^d` is **dense with a fixed dimension d**, independent of any k. It moves toward the update by the prorated amount:
 
   `s_t = (1 − w_t) ⊙ s_{t−1} + w_t ⊙ u_t`
 
+- The initial state `s_0` is zeros.
+- Because `w_t` and `u_t` depend on `s_{t−1}`, this is a true gated RNN (GRU-like), trained with backpropagation through time. No parallel scan. With at most 15 steps, full BPTT is cheap, so no truncation.
 - A decoder reads a state and predicts the next tile `x̂_{t+1}`.
+- The top-k acts as a bottleneck only. This is not an autoencoder in the reconstruction sense, and there is no loss on reconstructing the current tile.
 
 ## Training
 
@@ -26,6 +29,10 @@ lpap did not pan out, but it showed how strong the top-k autoencoder approach is
 - The truncated versions are **side branches only**: they are decoded and scored, but the recurrence always carries the full dense `s_t`.
 - The top-k losses exist only to shape the geometry of the latent space. They push the most useful information into the largest coordinates, so the space ends up ordered by importance. They do not define the dimension of `s_t`.
 - The objective is next-tile prediction, not reconstruction of the current tile.
+- Training is joint: encoder, recurrence and decoder are trained together end to end.
+- Loss: pixel L2 to start.
+- Every prefix counts: a prefix of length t predicts tile t+1, for t = 1…15. Tile 16 is simply the longest prefix and serves as the evaluation (PSNR).
+- Prefix lengths are sampled per example. Start with a uniform distribution. A curriculum that shifts the length distribution from short to long prefixes during training is an option if uniform struggles.
 
 ## Inference
 
@@ -35,10 +42,23 @@ lpap did not pan out, but it showed how strong the top-k autoencoder approach is
 
 Show that a top-k-shaped latent space is a good working memory for a recurrent model, not just a good compression code. As a side result, measure how quality degrades when only k coordinates of the state are kept.
 
-## Open points
+## Data plan
 
-1. **Frozen vs joint training.** *[default: joint]* The state is the AE latent, so the encoder, the recurrence and the decoder train together.
-2. **Loss type.** *[default: pixel L2 as a first baseline]* Then try something less blurry, such as a per-pixel likelihood or a perceptual loss, because L2 inpainting tends toward a smooth average.
-3. **Loss on every step vs only the last.** *[default: every step]* Predict tile t+1 for t = 1…15, giving 15 signals per image. Tile 16 is the evaluation.
-4. **Do `w_t` and `u_t` depend only on `x_t`?** *[default: yes]* That allows a fast parallel scan (minGRU or Mamba style). Letting them depend on `s_{t−1}` adds expressiveness but makes the computation strictly sequential.
-5. **Dataset and baselines.** *[default: grayscale CelebA or downscaled ImageNet at 64×64]* Use random flips or rotations so tile 16 is not always the same corner. Baselines: copy the neighboring tile, a GRU, and a small transformer over the 15 tiles.
+- Downsampled ImageNet 64×64, full dataset from the start: [benjamin-paine/imagenet-1k-64x64](https://huggingface.co/datasets/benjamin-paine/imagenet-1k-64x64) (about 1.28M training images, about 1.9 GB of compressed parquet). Decoded to grayscale uint8, the training set is about 1.28M × 4096 B ≈ 5.2 GB.
+- Convert to grayscale and preprocess once into a compact array format (details to be decided).
+- Augmentation: the 8 symmetries of the square (rotations and flips), which also change which part of the image lands on tile 16.
+- Baselines: copy the neighboring tile, a GRU, a small transformer over the prefix.
+
+## Decisions (2027-01-01)
+
+1. Joint training, no reconstruction loss.
+2. L2 loss first.
+3. Loss on every prefix (next-tile prediction).
+4. `w_t`, `u_t` are functions of the state and the tile, trained with full BPTT; zero initial state; uniform prefix lengths first, curriculum later if needed.
+5. Full downsampled ImageNet 64×64, grayscale, with dihedral augmentation.
+
+## Still open
+
+- Size of d (suggestion: 512–1024) and the set of k values (suggestion: spread out, for example 32, 128, 512).
+- Data preparation format and pipeline.
+- Whether to feed the Hilbert position t explicitly (suggested: yes).
