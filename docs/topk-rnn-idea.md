@@ -21,7 +21,7 @@ lpap did not pan out, but it showed how strong the top-k autoencoder approach is
   `s_t = (1 − e_t) ⊙ s_{t−1} + v_t`
 
   (This replaces the earlier convex blend `(1 − w_t) ⊙ s_{t−1} + w_t ⊙ u_t`, so erasing and writing are decoupled, as in LSTM forget/input gates or Mamba/RetNet decay.)
-- Safeguards against unbounded growth: `v_t` bounded with a tanh; eraser bias initialized so `e_t` starts around 0.1–0.2.
+- Eraser bias initialized so `e_t` starts around 0.1–0.2. No tanh on `v_t`: with at most 15 steps, RMS normalization before the decoder and LayerNorm in the update MLP, growth is harmless; add a bound only if training is unstable.
 - Normalization: the state is divided by its RMS (one scalar per sample) before the top-k branches and the decoder; the recurrence carries the raw state. This replaces the scale control that lpap_v3 got from its volume-preserving reversible transform. A per-sample scalar does not change which coordinates top-k selects.
 - The initial state `s_0` is zeros.
 - Because `e_t` and `v_t` depend on `s_{t−1}`, this is a true gated RNN (LSTM-like), trained with backpropagation through time. No parallel scan. With at most 15 steps, full BPTT is cheap, so no truncation.
@@ -69,7 +69,7 @@ Show that a top-k-shaped latent space is a good working memory for a recurrent m
 5. Full downsampled ImageNet 64×64, grayscale, no augmentation for now.
 6. Tiles are 1D Hilbert-ordered vectors of 256 pixels; the architecture is signal agnostic (MLPs only, no 2D prior).
 7. d = 1024, with the same top-k pairs as before: k = 128, 256, 512 and lossless.
-8. Update rule: eraser + unweighted writing vector, `s_t = (1 − e_t) ⊙ s_{t−1} + v_t`, with tanh on `v_t` and RMS normalization of the state before top-k and decoder.
+8. Update rule: eraser + unweighted writing vector, `s_t = (1 − e_t) ⊙ s_{t−1} + v_t`, no tanh on `v_t`, and RMS normalization of the state before top-k and decoder.
 9. Drop the reversible design; the lossless branch loss is not expected to reach 0.
 10. No fix for uneven coordinate usage for now; only monitor dead latents.
 
