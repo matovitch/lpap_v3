@@ -11,7 +11,7 @@ lpap did not pan out, but it showed how strong the top-k autoencoder approach is
 - 64×64 grayscale images, each split into 16 tiles of 16×16 pixels.
 - Tiles are ordered along a 4×4 Hilbert curve, so consecutive tiles stay next to each other in the image. Each image becomes a sequence of 16 tokens `x_1 … x_16`.
 - Inside each tile, the 256 pixels are flattened along a 16×16 Hilbert curve into a 1D vector.
-- The architecture is permutation agnostic: no image or 2D prior (no convolutions). Every tile is just a 256-dim vector.
+- The architecture is signal agnostic: MLPs only, no convolutions, no image or 2D prior. Every tile is just a 256-dim vector. (For an MLP the within-tile Hilbert order is only a storage convention; the between-tile Hilbert order matters because it sets which neighbors the RNN has seen.)
 
 ## Model
 
@@ -58,7 +58,7 @@ Show that a top-k-shaped latent space is a good working memory for a recurrent m
 3. Loss on every prefix (next-tile prediction).
 4. `w_t`, `u_t` are functions of the state and the tile, trained with full BPTT; zero initial state; uniform prefix lengths first, curriculum later if needed.
 5. Full downsampled ImageNet 64×64, grayscale, no augmentation for now.
-6. Tiles are 1D Hilbert-ordered vectors of 256 pixels; the architecture is permutation agnostic with no 2D prior.
+6. Tiles are 1D Hilbert-ordered vectors of 256 pixels; the architecture is signal agnostic (MLPs only, no 2D prior).
 7. d = 1024, with the same top-k pairs as before: k = 128, 256, 512 and lossless.
 
 ## Still open
