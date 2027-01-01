@@ -48,7 +48,7 @@ Show that a top-k-shaped latent space is a good working memory for a recurrent m
 
 - Downsampled ImageNet 64×64, full dataset from the start: [benjamin-paine/imagenet-1k-64x64](https://huggingface.co/datasets/benjamin-paine/imagenet-1k-64x64) (about 1.28M training images, about 1.9 GB of compressed parquet). Decoded to grayscale uint8, the training set is about 1.28M × 4096 B ≈ 5.2 GB.
 - Convert to grayscale and preprocess once into a compact array format (details to be decided).
-- Augmentation: the 8 symmetries of the square (rotations and flips), which also change which part of the image lands on tile 16.
+- No augmentation for now: the dataset is diverse and every prefix is trained, not only tile 16.
 - Baselines: copy the neighboring tile, a GRU, a small transformer over the prefix.
 
 ## Decisions (2027-01-01)
@@ -57,7 +57,7 @@ Show that a top-k-shaped latent space is a good working memory for a recurrent m
 2. L2 loss first.
 3. Loss on every prefix (next-tile prediction).
 4. `w_t`, `u_t` are functions of the state and the tile, trained with full BPTT; zero initial state; uniform prefix lengths first, curriculum later if needed.
-5. Full downsampled ImageNet 64×64, grayscale, with dihedral augmentation.
+5. Full downsampled ImageNet 64×64, grayscale, no augmentation for now.
 6. Tiles are 1D Hilbert-ordered vectors of 256 pixels; the architecture is permutation agnostic with no 2D prior.
 7. d = 1024, with the same top-k pairs as before: k = 128, 256, 512 and lossless.
 
