@@ -10,6 +10,8 @@ lpap did not pan out, but it showed how strong the top-k autoencoder approach is
 
 - 64×64 grayscale images, each split into 16 tiles of 16×16 pixels.
 - Tiles are ordered along a 4×4 Hilbert curve, so consecutive tiles stay next to each other in the image. Each image becomes a sequence of 16 tokens `x_1 … x_16`.
+- Inside each tile, the 256 pixels are flattened along a 16×16 Hilbert curve into a 1D vector.
+- The architecture is permutation agnostic: no image or 2D prior (no convolutions). Every tile is just a 256-dim vector.
 
 ## Model
 
@@ -25,7 +27,7 @@ lpap did not pan out, but it showed how strong the top-k autoencoder approach is
 
 ## Training
 
-- At each step, the decoder gets several versions of `s_t`: its top-k truncations for a few values of k (for example 128, 256, 512) plus the full state ("lossless"). Each version gets its own next-tile loss, and all the losses are summed in parallel, as in lpap_v2.
+- At each step, the decoder gets several versions of `s_t`: its top-k truncations for k = 128, 256, 512 plus the full state ("lossless"). Each version gets its own next-tile loss, and all the losses are summed in parallel, as in lpap_v2.
 - The truncated versions are **side branches only**: they are decoded and scored, but the recurrence always carries the full dense `s_t`.
 - The top-k losses exist only to shape the geometry of the latent space. They push the most useful information into the largest coordinates, so the space ends up ordered by importance. They do not define the dimension of `s_t`.
 - The objective is next-tile prediction, not reconstruction of the current tile.
@@ -56,9 +58,10 @@ Show that a top-k-shaped latent space is a good working memory for a recurrent m
 3. Loss on every prefix (next-tile prediction).
 4. `w_t`, `u_t` are functions of the state and the tile, trained with full BPTT; zero initial state; uniform prefix lengths first, curriculum later if needed.
 5. Full downsampled ImageNet 64×64, grayscale, with dihedral augmentation.
+6. Tiles are 1D Hilbert-ordered vectors of 256 pixels; the architecture is permutation agnostic with no 2D prior.
+7. d = 1024, with the same top-k pairs as before: k = 128, 256, 512 and lossless.
 
 ## Still open
 
-- Size of d (suggestion: 512–1024) and the set of k values (suggestion: spread out, for example 32, 128, 512).
 - Data preparation format and pipeline.
 - Whether to feed the Hilbert position t explicitly (suggested: yes).
