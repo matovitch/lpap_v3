@@ -24,7 +24,7 @@ lpap did not pan out, but it showed how strong the top-k autoencoder approach is
 - Safeguards against unbounded growth: `v_t` bounded with a tanh; eraser bias initialized so `e_t` starts around 0.1–0.2.
 - Normalization: the state is divided by its RMS (one scalar per sample) before the top-k branches and the decoder; the recurrence carries the raw state. This replaces the scale control that lpap_v3 got from its volume-preserving reversible transform. A per-sample scalar does not change which coordinates top-k selects.
 - The initial state `s_0` is zeros.
-- Because `w_t` and `u_t` depend on `s_{t−1}`, this is a true gated RNN (GRU-like), trained with backpropagation through time. No parallel scan. With at most 15 steps, full BPTT is cheap, so no truncation.
+- Because `e_t` and `v_t` depend on `s_{t−1}`, this is a true gated RNN (LSTM-like), trained with backpropagation through time. No parallel scan. With at most 15 steps, full BPTT is cheap, so no truncation.
 - A decoder reads a state and predicts the next tile `x̂_{t+1}`.
 - No reversible / invertible design: the lpap trick of an exactly invertible lossless branch (error 0) no longer applies, because the target (the next tile) is not determined by the past and the tile (256) and state (1024) sizes differ.
 - The top-k acts as a bottleneck only. This is not an autoencoder in the reconstruction sense, and there is no loss on reconstructing the current tile.
